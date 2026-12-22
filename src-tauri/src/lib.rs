@@ -450,6 +450,7 @@ pub fn run() {
 
     app.run(|_app, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+            win32::anim_suppress::restore();
             if matches!(event, RunEvent::Exit) {
                 win32::exit_log("run loop exit");
                 // Global hooks go before the process: each is removed on the thread that set it.
@@ -457,7 +458,6 @@ pub fn run() {
                 win32::win_key::set_enabled(_app, None);
                 sentinel::stop();
             }
-            win32::anim_suppress::restore();
             taskbar::restore_for_exit();
             win32::arm_exit_watchdog();
         }

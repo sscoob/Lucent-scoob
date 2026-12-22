@@ -1,8 +1,7 @@
 //! WinEvent callbacks only enqueue facts. A coordinator compares real HWND state and
 //! coalesces shell bursts. Blocking PrintWindow calls never run on either hook or the renderer.
 use super::{
-    anim_suppress::{self, TransitionGuard},
-    apps_enum,
+    anim_suppress, apps_enum,
     genie::{self, Rf, Style},
     genie_funnel::{self as cache, Snap},
     motion::{self, Kind, Request},
@@ -19,7 +18,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM},
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
@@ -38,9 +37,19 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 pub fn allowed() -> bool {
-    anim_suppress::enabled()
-        && !window_manager::overlays_hidden()
-        && !matches!(unsafe{SHQueryUserNotificationState()},Ok(s) if s==QUNS_RUNNING_D3D_FULL_SCREEN || s==QUNS_PRESENTATION_MODE)
+    static SHELL: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::Mutex::new(None);
+    if !anim_suppress::enabled() || window_manager::overlays_hidden() {
+        return false;
+    }
+    let mut cached = SHELL.lock();
+    if let Some((at, ok)) = *cached
+        && at.elapsed() < Duration::from_millis(350)
+    {
+        return ok;
+    }
+    let ok = !matches!(unsafe { SHQueryUserNotificationState() }, Ok(s) if s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE);
+    *cached = Some((Instant::now(), ok));
+    ok
 }
 
 fn eligible(class: &str, ex: u32, owned: bool, own: bool, cloaked: bool, r: Rf) -> bool {
@@ -69,36 +78,66 @@ fn eligible(class: &str, ex: u32, owned: bool, own: bool, cloaked: bool, r: Rf) 
         )
 }
 
-pub fn is_animatable_window(h: HWND, r: Rf) -> bool {
+pub fn animatable_pid(h: HWND, r: Rf) -> Option<u32> {
     unsafe {
         if GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() {
-            return false;
+            return None;
         }
         let pid = apps_enum::window_pid(h);
-        eligible(
-            &window_manager::class_name(h),
-            GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
-            GetWindow(h, GW_OWNER).is_ok(),
-            pid == 0 || pid == std::process::id(),
-            apps_enum::is_cloaked(h),
-            r,
-        )
+        valid_root(h, pid, r).then_some(pid)
+    }
+}
+
+fn valid_root(h: HWND, pid: u32, r: Rf) -> bool {
+    pid != 0 && pid != std::process::id() && layer_eligible(h, &window_manager::class_name(h), r) && !apps_enum::is_cloaked(h)
+}
+
+// Callers check visibility, ownership by Lucent and cloaking once.
+pub(super) fn layer_eligible(h: HWND, class: &str, r: Rf) -> bool {
+    unsafe { eligible(class, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32, GetWindow(h, GW_OWNER).is_ok(), false, false, r) }
+}
+
+fn switchable(h: HWND) -> bool {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        style & (WS_POPUP.0 | WS_CHILD.0) == 0
+            && GetWindow(h, GW_OWNER).is_err()
+            && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0
+            && IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
+            && !IsHungAppWindow(h).as_bool()
+            && window_manager::class_name(h) != "#32770"
     }
 }
 
 enum Event {
+    Wake,
+    Click(POINT, bool),
+    Resize(isize),
     Window(u32, isize),
     Prepare(isize),
     Chord(usize),
-    Picture(isize, u64, Option<Arc<Snap>>, bool),
+    Picture(isize, u64, Option<Arc<Snap>>),
 }
 fn post(event: Event) {
     if anim_suppress::enabled()
+        && genie::style() != Style::Instant
         && let Some(tx) = EVENTS.get()
         && tx.try_send(event).is_err()
     {
         MISSED.store(true, Ordering::Relaxed);
     }
+}
+pub fn wake() {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.try_send(Event::Wake);
+    }
+}
+pub fn click(pt: POINT, down: bool) {
+    post(Event::Click(pt, down))
+}
+pub fn resize(h: HWND) {
+    post(Event::Resize(h.0 as isize))
 }
 pub fn prepare(h: HWND) {
     post(Event::Prepare(h.0 as isize))
@@ -107,7 +146,7 @@ pub fn chord(id: usize) {
     post(Event::Chord(id))
 }
 unsafe extern "system" fn callback(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
-    if object == 0 && child == 0 && !hwnd.is_invalid() {
+    if matches!(event, EVENT_SYSTEM_SWITCHSTART | EVENT_SYSTEM_SWITCHEND) || (object == 0 && child == 0 && !hwnd.is_invalid()) {
         post(Event::Window(event, hwnd.0 as isize));
     }
 }
@@ -120,51 +159,34 @@ pub fn start() {
     if EVENTS.set(tx).is_err() {
         return;
     }
-    if std::thread::Builder::new()
-        .name("lucent-events".into())
-        .spawn(move || coordinate(rx))
-        .is_err()
-    {
+    if std::thread::Builder::new().name("lucent-events".into()).spawn(move || coordinate(rx)).is_err() {
         return;
     }
     let (startup, ack) = mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("lucent-winevent".into())
-        .spawn(move || unsafe {
-            let ranges = [
-                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-                (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-            ];
-            let hooks = ranges.map(|(a, b)| {
-                SetWinEventHook(
-                    a,
-                    b,
-                    None,
-                    Some(callback),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            });
-            if hooks.iter().all(|h| !h.0.is_null()) {
-                READY.store(true, Ordering::Release);
-                let _ = startup.send(());
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                READY.store(false, Ordering::Release);
-                anim_suppress::restore();
+    let _ = std::thread::Builder::new().name("lucent-winevent".into()).spawn(move || unsafe {
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND),
+        ];
+        let hooks = ranges.map(|(a, b)| SetWinEventHook(a, b, None, Some(callback), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+        if hooks.iter().all(|h| !h.0.is_null()) {
+            READY.store(true, Ordering::Release);
+            let _ = startup.send(());
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            for hook in hooks {
-                let _ = UnhookWinEvent(hook);
-            }
-        });
+            READY.store(false, Ordering::Release);
+            anim_suppress::restore();
+        }
+        for hook in hooks {
+            let _ = UnhookWinEvent(hook);
+        }
+    });
     let _ = ack.recv_timeout(Duration::from_secs(2));
 }
 
@@ -192,19 +214,15 @@ struct Capture {
     full: bool,
 }
 fn capture_worker(rx: mpsc::Receiver<Capture>) {
+    let mut buffer = cache::CaptureBuffer::default();
     for c in rx {
         let h = HWND(c.key as _);
-        let snap = if allowed()
-            && apps_enum::window_pid(h) == c.pid
-            && genie::visible_bounds(h) == Some(c.rect)
-            && !apps_enum::is_cloaked(h)
-            && is_animatable_window(h, c.rect)
-        {
-            cache::capture(h, c.rect)
+        let snap = if allowed() && animatable_pid(h, c.rect) == Some(c.pid) && genie::visible_bounds(h) == Some(c.rect) {
+            buffer.capture(h, c.rect, c.full)
         } else {
             None
         };
-        post(Event::Picture(c.key, c.id, snap, c.full));
+        post(Event::Picture(c.key, c.id, snap));
     }
 }
 
@@ -214,17 +232,14 @@ struct Window {
     zoomed: bool,
     iconic: bool,
     dragging: bool,
-    dirty: Option<Instant>,
+    probe: Option<(Instant, u8)>,
     pending: Option<(u64, Instant)>,
     opening: Option<Instant>,
-    _guard: Option<TransitionGuard>,
+    restored: Option<Instant>,
 }
 fn jumped(a: Rf, b: Rf) -> bool {
     let (w, h) = (a.r - a.l, a.b - a.t);
-    ((b.r - b.l) - w).abs() >= 0.2 * w
-        || ((b.b - b.t) - h).abs() >= 0.2 * h
-        || (b.l - a.l).abs() >= 0.2 * w
-        || (b.t - a.t).abs() >= 0.2 * h
+    ((b.r - b.l) - w).abs() >= 0.2 * w || ((b.b - b.t) - h).abs() >= 0.2 * h || (b.l - a.l).abs() >= 0.2 * w || (b.t - a.t).abs() >= 0.2 * h
 }
 fn transition(old: bool, iconic: bool, zoom_change: bool, dragging: bool, a: Rf, b: Rf) -> Option<Kind> {
     if old != iconic {
@@ -264,6 +279,7 @@ impl Batch {
     }
 }
 
+#[derive(Default)]
 struct Coordinator {
     windows: HashMap<isize, Window>,
     workers: Vec<SyncSender<Capture>>,
@@ -273,37 +289,30 @@ struct Coordinator {
     scan: Option<Instant>,
     desktop: Option<Instant>,
     hidden: HashMap<isize, u32>,
+    last_fg: Option<isize>,
+    switched: Option<Instant>,
+    switcher: Option<Instant>,
+    caption: Option<isize>,
+    expiry: Option<Instant>,
 }
 impl Coordinator {
     fn capture(&mut self, key: isize, full: bool) {
         let Some(w) = self.windows.get_mut(&key) else { return };
-        if genie::style() == Style::Instant
-            || w.iconic
-            || w.dragging
-            || w.pending.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2))
-        {
+        if genie::style() == Style::Instant || w.iconic || w.dragging || w.pending.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2)) {
             return;
         }
         self.serial += 1;
         let id = self.serial;
-        let mut job = Capture {
-            key,
-            pid: w.pid,
-            id,
-            rect: w.rect,
-            full,
-        };
+        let mut job = Capture { key, pid: w.pid, id, rect: w.rect, full };
         for i in 0..self.workers.len() {
             match self.workers[(i + id as usize) % self.workers.len()].try_send(job) {
                 Ok(()) => {
                     w.pending = Some((id, Instant::now()));
-                    w.dirty = None;
                     return;
                 }
                 Err(mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j)) => job = j,
             }
         }
-        w.dirty = Some(Instant::now() + Duration::from_millis(250));
     }
 
     fn queue(&mut self, key: isize, kind: Kind) {
@@ -313,22 +322,9 @@ impl Coordinator {
         }
         let h = HWND(key as _);
         let win = w.rect;
-        let source = if let Kind::Morph(old) = kind { old } else { win };
-        let snap = cache::recall(key, w.pid, source);
-        let icon = if matches!(kind, Kind::Dock(_)) {
-            genie::target(h, win)
-        } else {
-            win
-        };
-        let req = Request {
-            key,
-            pid: w.pid,
-            kind,
-            win,
-            icon,
-            snap,
-            local: false,
-        };
+        let snap = if matches!(kind, Kind::Switch | Kind::Morph(_)) { None } else { cache::recall(key, w.pid, win) };
+        let icon = if matches!(kind, Kind::Dock(_)) { genie::target(h, win) } else { win };
+        let req = Request { key, pid: w.pid, kind, win, icon, snap, local: false };
         if matches!(kind, Kind::Dock(_) | Kind::Close) {
             self.batch.push(req, Instant::now());
         } else {
@@ -337,17 +333,70 @@ impl Coordinator {
     }
 
     fn observe(&mut self, event: u32, key: isize) {
+        let now = Instant::now();
+        if event == EVENT_SYSTEM_SWITCHSTART {
+            self.switcher = Some(now);
+            return;
+        }
+        if event == EVENT_SYSTEM_SWITCHEND {
+            self.switcher = Some(now);
+            self.observe(EVENT_SYSTEM_FOREGROUND, unsafe { GetForegroundWindow() }.0 as isize);
+            return;
+        }
+        let previous_pid = self.windows.get(&key).filter(|w| !w.iconic).map(|w| w.pid);
+        if (event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_SYSTEM_MINIMIZESTART) && !cache::recent(key, Duration::from_millis(150)) {
+            self.capture(key, true);
+        }
+        self.update(event, key);
+        if event != EVENT_SYSTEM_FOREGROUND
+            || !self.windows.contains_key(&key)
+            || unsafe { GetForegroundWindow() }.0 as isize != key
+            || !switchable(HWND(key as _))
+        {
+            return;
+        }
+        let previous = self.last_fg.replace(key);
+        let Some(prev) = previous.filter(|k| *k != key) else { return };
+        let switching = self.switcher.take().is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if previous_pid != Some(self.windows[&key].pid)
+            || !self.windows.contains_key(&prev)
+            || !switching && self.switched.is_some_and(|t| t.elapsed() < Duration::from_millis(65))
+        {
+            return;
+        }
+        for k in [key, prev] {
+            let w = &self.windows[&k];
+            let h = HWND(k as _);
+            if w.iconic
+                || w.dragging
+                || w.opening.is_some()
+                || w.restored.is_some_and(|t| t.elapsed() < BATCH)
+                || motion::direction(h).is_some()
+                || (k == prev && (!switchable(h) || apps_enum::window_pid(h) != w.pid || apps_enum::is_cloaked(h)))
+            {
+                return;
+            }
+        }
+        self.switched = Some(now);
+        self.queue(key, Kind::Switch);
+    }
+
+    fn update(&mut self, event: u32, key: isize) {
         let h = HWND(key as _);
         let now = Instant::now();
         if event == EVENT_SYSTEM_FOREGROUND {
             let class = window_manager::class_name(h);
             if matches!(class.as_str(), "WorkerW" | "Progman") {
+                self.last_fg = None;
                 self.desktop = Some(now);
                 self.scan = Some(now + BATCH);
                 return;
             }
         }
-        if event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE && !unsafe { IsWindowVisible(h).as_bool() } {
+        if event == EVENT_OBJECT_HIDE && (!self.windows.contains_key(&key) || unsafe { IsWindowVisible(h).as_bool() }) {
+            return;
+        }
+        if event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE {
             if self.windows.get(&key).is_some_and(|w| !w.iconic) {
                 self.queue(key, Kind::Close);
             }
@@ -360,6 +409,7 @@ impl Coordinator {
         }
         if event == EVENT_SYSTEM_MOVESIZESTART {
             if let Some(w) = self.windows.get_mut(&key) {
+                w.probe = None;
                 w.dragging = true
             }
             return;
@@ -367,35 +417,21 @@ impl Coordinator {
         if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
             self.scan.get_or_insert(now + BATCH);
         }
-        if unsafe { GetAncestor(h, GA_ROOT) } != h {
+        if unsafe { GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() } {
             return;
         }
         let iconic = unsafe { IsIconic(h).as_bool() };
         let pid = apps_enum::window_pid(h);
         let zoomed = unsafe { IsZoomed(h).as_bool() };
         let old = self.windows.get(&key);
-        let rect = if iconic {
-            old.map(|w| w.rect).or_else(|| genie::restored_bounds(h))
-        } else {
-            genie::visible_bounds(h)
-        };
+        let rect = if iconic { old.map(|w| w.rect).or_else(|| genie::restored_bounds(h)) } else { genie::visible_bounds(h) };
         let Some(rect) = rect else { return };
-        if !is_animatable_window(h, rect) {
+        if !valid_root(h, pid, rect) {
             if old.is_some() {
                 self.windows.remove(&key);
                 cache::forget(key);
             }
             return;
-        }
-        if event == EVENT_OBJECT_SHOW
-            && !iconic
-            && let Some(w) = self.windows.get_mut(&key)
-            && !w.iconic
-            && w.opening.is_none()
-            && !cache::recent(key, Duration::from_secs(10))
-        {
-            w.opening = Some(now);
-            w.dirty = Some(now + Duration::from_millis(55));
         }
         let Some(w) = self.windows.get_mut(&key).filter(|w| w.pid == pid) else {
             let desktop_restore = self.hidden.remove(&key) == Some(pid) && !iconic;
@@ -409,9 +445,9 @@ impl Coordinator {
                     iconic,
                     dragging: false,
                     pending: None,
-                    dirty: Some(now + Duration::from_millis(if opening { 55 } else { 150 })),
+                    probe: None,
                     opening: opening.then_some(now),
-                    _guard: TransitionGuard::new(h),
+                    restored: desktop_restore.then_some(now),
                 },
             );
             if desktop_restore || (event == EVENT_SYSTEM_MINIMIZEEND && !iconic) {
@@ -423,25 +459,18 @@ impl Coordinator {
             }
             return;
         };
-        let kind = transition(w.iconic, iconic, w.zoomed != zoomed, w.dragging, w.rect, rect);
+        // A release against the top edge can maximize before MOVESIZEEND arrives.
+        let dragging = w.dragging && !(event == EVENT_SYSTEM_MOVESIZEEND && w.zoomed != zoomed);
+        let kind = transition(w.iconic, iconic, w.zoomed != zoomed, dragging, w.rect, rect);
         if event == EVENT_SYSTEM_MOVESIZEEND {
             w.dragging = false;
+            // The shell sometimes applies the snap just after the drag finishes.
+            w.probe = Some((now + Duration::from_millis(16), 3));
         }
-        if let Some(t) = w.opening
-            && t.elapsed() > Duration::from_millis(400)
-        {
+        if iconic {
             w.opening = None;
-        }
-        if !iconic
-            && w.opening.is_none()
-            && (w.rect != rect
-                || w.iconic
-                || matches!(
-                    event,
-                    EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_NAMECHANGE | EVENT_SYSTEM_MOVESIZEEND
-                ))
-        {
-            w.dirty = Some(now + Duration::from_millis(150));
+        } else if w.iconic {
+            w.restored = Some(now);
         }
         w.rect = rect;
         w.iconic = iconic;
@@ -461,7 +490,6 @@ impl Coordinator {
 
     fn rescan(&mut self, prewarm: bool) {
         let keys = z_order();
-        // A shell visibility change can arrive without an object event.
         let gone: Vec<_> = self.windows.keys().filter(|k| !keys.contains(k)).copied().collect();
         for key in gone {
             self.observe(EVENT_OBJECT_HIDE, key);
@@ -470,10 +498,7 @@ impl Coordinator {
         for &key in &keys {
             self.observe(0, key);
         }
-        let visible: Vec<_> = keys
-            .into_iter()
-            .filter(|k| self.windows.get(k).is_some_and(|w| !w.iconic))
-            .collect();
+        let visible: Vec<_> = keys.into_iter().filter(|k| self.windows.get(k).is_some_and(|w| !w.iconic)).collect();
         if prewarm {
             for (i, &k) in visible.iter().take(LIMIT).enumerate() {
                 if !cache::recent(k, Duration::from_millis(120)) {
@@ -481,16 +506,64 @@ impl Coordinator {
                 }
             }
         }
-        if self.batch.due.is_none()
-            && !visible.is_empty()
-            && !self.desktop.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
-        {
+        if self.batch.due.is_none() && !visible.is_empty() && !self.desktop.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
             self.order = visible;
+        }
+    }
+
+    // Only check the affected window, and stop after the shell has settled.
+    fn probe(&mut self, key: isize) {
+        if self.windows.get(&key).is_some_and(|w| w.dragging) {
+            return;
+        }
+        self.observe(0, key);
+        if let Some(w) = self.windows.get_mut(&key) {
+            w.probe = Some((Instant::now() + Duration::from_millis(16), 3));
+        }
+    }
+
+    fn caption_click(&mut self, pt: POINT, down: bool) {
+        if !down {
+            if let Some(key) = self.caption.take() {
+                self.probe(key);
+            }
+            return;
+        }
+        self.caption = None;
+        // Skip hit tests for ordinary content clicks outside every known caption.
+        if !self.windows.values().any(|w| {
+            !w.iconic && pt.x as f32 >= w.rect.l && pt.x as f32 <= w.rect.r && pt.y as f32 >= w.rect.t - 16. && pt.y as f32 <= w.rect.t + 160.
+        }) {
+            return;
+        }
+        unsafe {
+            let hwnd = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            let key = hwnd.0 as isize;
+            let mut frame = RECT::default();
+            if !self.windows.contains_key(&key) || GetWindowRect(hwnd, &mut frame).is_err() {
+                return;
+            }
+            let scale = super::os::dpi_for_window(hwnd).max(96) as f32 / 96.;
+            if pt.y < frame.top || pt.y >= frame.top + (44. * scale) as i32 {
+                return;
+            }
+            self.caption = Some(key);
+            if genie::in_min_slot(frame, pt.x, pt.y, scale) {
+                let mut hit = 0;
+                let xy = LPARAM(((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize);
+                let _ = SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), xy, SMTO_ABORTIFHUNG, 12, Some(&mut hit));
+                if hit == HTMINBUTTON as usize {
+                    self.capture(key, true);
+                }
+            }
         }
     }
 
     fn event(&mut self, event: Event) {
         match event {
+            Event::Wake => (),
+            Event::Click(pt, down) => self.caption_click(pt, down),
+            Event::Resize(key) => self.probe(key),
             Event::Window(id, key) => self.observe(id, key),
             Event::Prepare(key) => {
                 self.observe(0, key);
@@ -500,31 +573,40 @@ impl Coordinator {
                 if id == 1 {
                     self.desktop = Some(Instant::now());
                 }
-                if id == 4 {
-                    self.capture(unsafe { GetForegroundWindow() }.0 as isize, true)
+                if id >= 4 {
+                    let key = unsafe { GetForegroundWindow() }.0 as isize;
+                    if id == 4 && !unsafe { IsZoomed(HWND(key as _)).as_bool() } {
+                        self.capture(key, true);
+                    }
+                    self.probe(key);
+                    return;
                 } else {
                     self.rescan(true);
                 }
                 self.scan = Some(Instant::now() + BATCH);
             }
-            Event::Picture(key, id, snap, full) => {
+            Event::Picture(key, id, snap) => {
                 let Some(w) = self.windows.get_mut(&key) else { return };
                 if w.pending.map(|t| t.0) != Some(id) {
                     return;
                 }
                 w.pending = None;
                 if let Some(snap) = snap.filter(|s| s.fits(w.rect)) {
-                    cache::remember(key, w.pid, snap, full);
-                    if w.opening.take().is_some_and(|t| t.elapsed() < Duration::from_millis(400)) && !w.iconic {
-                        self.queue(key, Kind::Open);
-                    }
-                } else if w.opening.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
-                    w.dirty = Some(Instant::now() + BATCH);
-                } else {
-                    w.opening = None;
+                    cache::remember(key, w.pid, snap);
                 }
             }
         }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.windows
+            .values()
+            .flat_map(|w| [w.probe.map(|p| p.0), w.opening.map(|t| t + BATCH)])
+            .flatten()
+            .chain(self.scan)
+            .chain(self.batch.due)
+            .chain(self.expiry)
+            .min()
     }
 
     fn tick(&mut self, now: Instant) {
@@ -539,7 +621,7 @@ impl Coordinator {
                     if r.kind == Kind::Close && unsafe { IsWindow(Some(HWND(r.key as _))).as_bool() } {
                         self.hidden.insert(r.key, r.pid);
                         if let Some(snap) = r.snap.clone() {
-                            cache::remember(r.key, r.pid, snap, true);
+                            cache::remember(r.key, r.pid, snap);
                         }
                         r.kind = Kind::Dock(false);
                         r.icon = genie::target(HWND(r.key as _), r.win);
@@ -550,33 +632,28 @@ impl Coordinator {
                 motion::submit(batch);
             }
         }
-        if genie::style() == Style::Instant {
-            return;
-        }
-        let pending: Vec<_> = self
-            .windows
-            .iter()
-            .filter_map(|(&k, w)| {
-                w.opening
-                    .filter(|t| t.elapsed() >= Duration::from_millis(90) && !w.iconic)
-                    .map(|_| k)
-            })
-            .collect();
-        for k in pending {
-            if let Some(w) = self.windows.get_mut(&k) {
-                w.opening = None
+        let mut due = Vec::new();
+        for (&key, w) in &mut self.windows {
+            if let Some((at, n)) = w.probe
+                && now >= at
+            {
+                w.probe = (n > 1).then(|| (now + Duration::from_millis(if n == 3 { 48 } else { 120 }), n - 1));
+                due.push((key, false));
             }
-            self.queue(k, Kind::Open);
+            if w.opening.is_some_and(|t| now >= t + BATCH) {
+                w.opening = None;
+                if !w.iconic {
+                    due.push((key, true));
+                }
+            }
         }
-        let fg = unsafe { GetForegroundWindow() }.0 as isize;
-        let mut dirty: Vec<_> = self
-            .windows
-            .iter()
-            .filter_map(|(&key, w)| (!w.iconic && !w.dragging && w.dirty.is_some_and(|at| at <= now)).then_some(key))
-            .collect();
-        dirty.sort_by_key(|k| (*k != fg, self.order.iter().position(|v| v == k).unwrap_or(usize::MAX)));
-        for k in dirty.into_iter().take(LIMIT) {
-            self.capture(k, k == fg || self.order.iter().take(2).any(|v| *v == k));
+        self.expiry = cache::expire();
+        for (key, open) in due {
+            if open {
+                self.queue(key, Kind::Open);
+            } else {
+                self.observe(0, key);
+            }
         }
     }
 }
@@ -590,79 +667,67 @@ fn coordinate(rx: mpsc::Receiver<Event>) {
     let workers = (0..2)
         .filter_map(|i| {
             let (tx, rx) = mpsc::sync_channel(5);
-            std::thread::Builder::new()
-                .name(format!("lucent-snapshot-{i}"))
-                .spawn(move || capture_worker(rx))
-                .ok()?;
+            std::thread::Builder::new().name(format!("lucent-snapshot-{i}")).spawn(move || capture_worker(rx)).ok()?;
             Some(tx)
         })
         .collect();
-    let mut c = Coordinator {
-        workers,
-        windows: HashMap::new(),
-        order: Vec::new(),
-        batch: Batch::default(),
-        scan: None,
-        desktop: None,
-        hidden: HashMap::new(),
-        serial: 0,
-    };
+    let mut c = Coordinator { workers, ..Default::default() };
     let mut active = false;
     let mut generation = anim_suppress::generation();
-    let mut refresh = Instant::now();
     loop {
-        let event = rx.recv_timeout(Duration::from_millis(if !active {
-            100
-        } else if c.batch.due.is_some() {
-            5
-        } else {
-            30
-        }));
-        if !anim_suppress::enabled() || generation != anim_suppress::generation() {
+        let event = match c.deadline() {
+            None => rx.recv().ok(),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())).ok(),
+        };
+        let enabled = anim_suppress::enabled() && genie::style() != Style::Instant;
+        if !enabled || generation != anim_suppress::generation() {
             generation = anim_suppress::generation();
-            if active {
-                c.windows.clear();
-                c.batch = Batch::default();
-                c.order.clear();
-                c.desktop = None;
-                c.hidden.clear();
-                cache::clear();
-                active = false;
+            c.windows.clear();
+            c.batch = Batch::default();
+            c.order.clear();
+            c.scan = None;
+            c.expiry = None;
+            c.desktop = None;
+            c.hidden.clear();
+            c.caption = None;
+            c.switched = None;
+            c.switcher = None;
+            cache::clear();
+            active = false;
+            if !enabled {
+                continue;
             }
-            continue;
         }
         if !active {
-            c.rescan(true);
-            active = true
+            c.rescan(false);
+            c.last_fg = Some(unsafe { GetForegroundWindow() }.0 as isize);
+            active = true;
         }
-        if let Ok(event) = event {
+        if let Some(event) = event {
             c.event(event);
         }
         for e in rx.try_iter().take(128) {
             c.event(e);
         }
-        let now = Instant::now();
-        c.tick(now);
-        if now >= refresh {
-            refresh = now + Duration::from_secs(2);
-            c.rescan(false);
-            let fg = unsafe { GetForegroundWindow() }.0 as isize;
-            if genie::style() != Style::Instant && !cache::recent(fg, Duration::from_secs(1)) {
-                c.capture(fg, true);
-            }
-        }
+        c.tick(Instant::now());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const R: Rf = Rf {
-        l: 0.,
-        t: 0.,
-        r: 120.,
-        b: 80.,
-    };
+    const R: Rf = Rf { l: 0., t: 0., r: 120., b: 80. };
+    #[test]
+    fn idle_has_no_deadline() {
+        let mut c = Coordinator::default();
+        assert_eq!(c.deadline(), None);
+        let now = Instant::now();
+        c.scan = Some(now + BATCH);
+        c.batch.due = Some(now);
+        assert_eq!(c.deadline(), Some(now));
+        c.batch.take(&[]);
+        assert_eq!(c.deadline(), c.scan);
+    }
     #[test]
     fn eligibility() {
         let app = |ex, owned| eligible("Editor", ex, owned, false, false, R);
@@ -671,19 +736,10 @@ mod tests {
         assert!(!app(WS_EX_NOACTIVATE.0, false));
         assert!(!app(0, true));
         assert!(app(WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0, true));
-        for class in window_manager::SHELL_CLASSES
-            .iter()
-            .copied()
-            .chain(["IME", "tooltips_class32", "#32768"])
-        {
+        for class in window_manager::SHELL_CLASSES.iter().copied().chain(["IME", "tooltips_class32", "#32768"]) {
             assert!(!eligible(class, 0, false, false, false, R));
         }
-        for (own, cloak, w, h) in [
-            (true, false, 120., 80.),
-            (false, true, 120., 80.),
-            (false, false, 119., 80.),
-            (false, false, 120., 79.),
-        ] {
+        for (own, cloak, w, h) in [(true, false, 120., 80.), (false, true, 120., 80.), (false, false, 119., 80.), (false, false, 120., 79.)] {
             assert!(!eligible("Editor", 0, false, own, cloak, Rf { r: w, b: h, ..R }));
         }
     }
@@ -700,15 +756,7 @@ mod tests {
     fn batch_coalesces_in_z_order_and_cancels_opposites() {
         let mut b = Batch::default();
         let now = Instant::now();
-        let req = |key, r| Request {
-            key,
-            kind: Kind::Dock(r),
-            pid: 9,
-            win: R,
-            icon: R,
-            snap: None,
-            local: false,
-        };
+        let req = |key, r| Request { key, kind: Kind::Dock(r), pid: 9, win: R, icon: R, snap: None, local: false };
         for i in 1..=12 {
             b.push(req(i, false), now);
         }

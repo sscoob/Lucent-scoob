@@ -236,6 +236,7 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
         let index: usize = window.label()[5..].parse().unwrap_or(usize::MAX);
         if index == 0 || index > others.len() {
             super::genie::forget_dock(window.label());
+            graphics::dxgi_capture::drop_extra(window.label());
             HIT_REGIONS.lock().remove(window.label());
             OVERLAY_READY.lock().retain(|l| l != window.label());
             let _ = window.destroy();
@@ -1096,6 +1097,7 @@ pub fn show_no_activate(window: &WebviewWindow) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        if window.label().starts_with("dock-") { graphics::dxgi_capture::wake(); }
     }
 }
 
@@ -1839,10 +1841,12 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             }
                             match machine.step(auto_on, s, Instant::now()) {
                                 Some(AutoHideEffect::StartHide) => {
+                                    graphics::dxgi_capture::extra_tucked(&label, true);
                                     let _ = app.emit("dock:autohide-extra", (label, true));
                                 }
                                 Some(AutoHideEffect::Reveal) => {
                                     show_no_activate(&window);
+                                    graphics::dxgi_capture::extra_tucked(&label, false);
                                     let _ = app.emit("dock:autohide-extra", (label, false));
                                 }
                                 _ => {}

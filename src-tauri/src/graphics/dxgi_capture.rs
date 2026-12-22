@@ -2,7 +2,7 @@
 //!
 //! * Only the dock's bounding rectangle is copied (CopySubresourceRegion into a small staging
 //!   texture), never the full desktop.
-//! * Zero per-frame heap allocations: one staging `ID3D11Texture2D` and one pixel buffer are
+//! * Two alternating dock staging textures and one pixel buffer are
 //!   allocated up front and reused; they are only re-created when the dock rect changes size.
 //!   Rows are copied as-is (BGRA): the WebGL shader swizzles, so there is no per-pixel CPU work.
 //! * Idle gating: frames whose `AccumulatedFrames` is zero, that only moved the cursor, or whose
@@ -32,8 +32,8 @@
 //!   the glass (frames that must be taken then, on open / move, get the pointer box painted over).
 //! * « Verre liquide sur tous les écrans » (off by default): each extra dock (`dock-1`…, one per other
 //!   monitor) gets its own thread, D3D device and duplication of its own output (`extra_loop`), excluded
-//!   from capture like the main dock, served as `glass://capture?dock=<label>`. Same idle gating, at most 15 fps; it polls
-//!   every 250 ms instead of parking while its dock is hidden. Off: threads end, exclusions are dropped.
+//!   from capture like the main dock, served as `glass://capture?dock=<label>`. Same idle gating, at most 15 fps; it parks
+//!   until visibility or settings change. Off: threads end, exclusions are dropped.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -138,7 +138,7 @@ fn set_status(s: &str) {
     }
 }
 
-fn wake() {
+pub(crate) fn wake() {
     let _guard = WAKE.0.lock();
     WAKE.1.notify_all();
 }
@@ -268,9 +268,22 @@ static EXTRAS: Lazy<Mutex<HashMap<String, Arc<ExtraSlot>>>> = Lazy::new(|| Mutex
 
 struct ExtraSlot {
     hwnd: isize,
+    tucked: AtomicBool,
     rect: Mutex<RECT>,
     frame: Mutex<FrameBuffer>,
     force: AtomicBool,
+}
+
+pub(crate) fn extra_tucked(label: &str, hidden: bool) {
+    if let Some(slot) = EXTRAS.lock().get(label) {
+        slot.tucked.store(hidden, Ordering::Release);
+    }
+    wake();
+}
+
+pub(crate) fn drop_extra(label: &str) {
+    EXTRAS.lock().remove(label);
+    wake();
 }
 
 pub fn set_extra_enabled(enabled: bool) {
@@ -283,6 +296,7 @@ pub fn set_extra_enabled(enabled: bool) {
     for slot in slots {
         set_affinity(slot.hwnd, WDA_NONE);
     }
+    wake();
 }
 
 /// An extra dock reported its pill (screen px): start its capture, or move it.
@@ -300,9 +314,10 @@ pub fn set_extra_rect(app: &AppHandle, label: &str, hwnd: isize, rect: RECT) {
         return;
     }
     // New dock, or its window was rebuilt (monitor change): a fresh slot; the old thread sees it replaced.
-    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true) });
+    let slot = Arc::new(ExtraSlot { hwnd, tucked: AtomicBool::new(false), rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true) });
     map.insert(label.to_string(), slot.clone());
     drop(map);
+    wake();
     let (app, label) = (app.clone(), label.to_string());
     let _ = std::thread::Builder::new().name(format!("lucent-dxgi-{label}")).spawn(move || extra_loop(app, label, slot));
 }
@@ -328,8 +343,9 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
             return;
         }
         // Nothing to draw: not liquid glass, snapshot mode, or the dock hidden (fullscreen on its screen).
-        let glass = ENABLED.load(Ordering::SeqCst) && !SNAPSHOT.load(Ordering::SeqCst);
-        let active = glass && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let visible = || ENABLED.load(Ordering::SeqCst) && !SNAPSHOT.load(Ordering::SeqCst)
+            && !slot.tucked.load(Ordering::Acquire) && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let active = visible();
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
         if set_affinity(slot.hwnd, if active { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) && active {
             // DWM applies the exclusion on a later composition: a capture now would still contain the dock.
@@ -340,7 +356,10 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
         if !active {
             capture = None;
             slot.force.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(250));
+            let mut guard = WAKE.0.lock();
+            if !visible() && EXTRAS.lock().get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                WAKE.1.wait(&mut guard);
+            }
             continue;
         }
         let rect = *slot.rect.lock();
@@ -368,10 +387,14 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
         let force = slot.force.load(Ordering::SeqCst);
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        match unsafe { cap.duplication.AcquireNextFrame(if force { 100 } else { ACQUIRE_TIMEOUT_MS }, &mut info, &mut resource) } {
+        match unsafe { cap.duplication.AcquireNextFrame(if force { 100 } else if cap.pending.is_some() { 5 } else { ACQUIRE_TIMEOUT_MS }, &mut info, &mut resource) } {
             Ok(()) => failures = 0,
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if !force && let Ok(Some(seq)) = cap.finish_pending(&slot.frame) {
+                    let _ = app.emit_to(label.as_str(), "glass:frame", seq);
+                }
                 if force {
+                    cap.pending = None;
                     // Static desktop: the frame held is still current, republished if the pill fits in it (see
                     // `republish`). Otherwise a new duplication, whose first frame is the whole image.
                     match cap.dock_read.and_then(|read| republish(&slot.frame, &read, &pill)) {
@@ -395,8 +418,7 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
         if let Some(texture) = resource.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
             let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
             if force || (presented && cap.region_changed(&info, &watch)) {
-                if let Ok(seq) = cap.read_region(&texture, &local, inner_rect(&local, &pill), 0, &slot.frame) {
-                    cap.dock_read = Some(local);
+                if let Ok(seq) = cap.read_region(&texture, &local, inner_rect(&local, &pill), force, &slot.frame) {
                     if force {
                         slot.force.store(false, Ordering::SeqCst);
                     }
@@ -404,6 +426,8 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
                         let _ = app.emit_to(label.as_str(), "glass:frame", seq);
                     }
                 }
+            } else if let Ok(Some(seq)) = cap.finish_pending(&slot.frame) {
+                let _ = app.emit_to(label.as_str(), "glass:frame", seq);
             }
         }
         drop(resource);
@@ -412,7 +436,7 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
         }
         // Extra docks refresh at the eco rate: behind an animated wallpaper (Wallpaper Engine) each live screen
         // re-reads, sends and re-blurs a frame every tick, measured ~40 % of one core at 30 fps (debug build).
-        let budget = Duration::from_millis(1000 / ECO_MAX_FPS);
+        let budget = cap.budget(ECO_MAX_FPS);
         if let Some(rest) = budget.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -523,13 +547,23 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) {
     wake();
 }
 
+pub(crate) static MUSIC: AtomicBool = AtomicBool::new(false);
+
+fn read_budget(fps: u64, unchanged: u8, moved: bool, music: bool) -> Duration {
+    Duration::from_millis(if music && !moved && unchanged >= 3 { 100 } else { 1000 / fps })
+}
+
 struct Capture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     desktop: RECT,
-    /// One reused staging texture per region (0 = dock, 1 = Settings window).
-    staging: [Option<(ID3D11Texture2D, u32, u32)>; 2],
+    /// Dock slots 0 and 2 alternate. Settings has its own texture at 1.
+    staging: [Option<(ID3D11Texture2D, u32, u32)>; 3],
+    next_slot: usize,
+    pending: Option<(ID3D11Texture2D, RECT, [u32; 4])>,
+    unchanged: u8,
+    moved: bool,
     metadata: Vec<u8>,
     /// Settings frame being built; swapped with the published buffer (no per-frame allocation).
     scratch: Vec<u8>,
@@ -592,7 +626,7 @@ impl Capture {
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
             let duplication = output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
-            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), scratch: Vec::new(), dock_read: None })
+            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None, None], next_slot: 0, pending: None, unchanged: 0, moved: false, metadata: Vec::new(), scratch: Vec::new(), dock_read: None })
         }
     }
 
@@ -607,6 +641,7 @@ impl Capture {
 
     /// True if any dirty or move rect of the current frame touches `local`.
     fn region_changed(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, local: &RECT) -> bool {
+        self.moved = false;
         let size = info.TotalMetadataBufferSize as usize;
         if size == 0 {
             return false;
@@ -624,6 +659,7 @@ impl Capture {
                 let count = required as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
                 let moves = std::slice::from_raw_parts(self.metadata.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT, count);
                 if moves.iter().any(|m| intersects(&m.DestinationRect, local)) {
+                    self.moved = true;
                     return true;
                 }
             }
@@ -667,6 +703,12 @@ impl Capture {
         Ok(tex)
     }
 
+    // During a wave, let DXGI accumulate repeated damage instead of dropping any
+    // desktop changes. A move, a new pixel or a forced frame restores normal speed.
+    fn budget(&self, fps: u64) -> Duration {
+        read_budget(fps, self.unchanged, self.moved, MUSIC.load(Ordering::Relaxed))
+    }
+
     /// Copy the dock region into the shared, reused frame buffer. Returns the new sequence number,
     /// or `None` when the pixels are identical to the frame already published.
     ///
@@ -674,10 +716,11 @@ impl Capture {
     /// DWM report the dock rect as dirty even though the dock is excluded from the captured image,
     /// so without it every published frame would trigger a repaint, which triggers a "changed"
     /// frame, and so on at `MAX_FPS` forever.
-    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], force: bool, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
         let w = (local.right - local.left) as u32;
         let h = (local.bottom - local.top) as u32;
-        let staging = self.staging_for(slot, w, h)?;
+        let staging = self.staging_for(self.next_slot, w, h)?;
+        self.next_slot ^= 2;
         let region = D3D11_BOX {
             left: local.left as u32,
             top: local.top as u32,
@@ -688,8 +731,32 @@ impl Capture {
         };
         unsafe {
             self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
+            self.context.Flush();
+        }
+        let old = self.pending.replace((staging, *local, inner));
+        // A forced placement/snapshot must publish the new region before the caller parks.
+        if force {
+            self.unchanged = 0;
+            self.finish_pending(target)
+        } else if let Some((tex, rect, inner)) = old {
+            self.publish(tex, rect, inner, target)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn finish_pending(&mut self, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+        let Some((tex, rect, inner)) = self.pending.take() else { return Ok(None) };
+        self.publish(tex, rect, inner, target)
+    }
+
+    fn publish(&mut self, staging: ID3D11Texture2D, rect: RECT, inner: [u32; 4], target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+        let w = (rect.right - rect.left) as u32;
+        let h = (rect.bottom - rect.top) as u32;
+        unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            self.dock_read = Some(rect);
             let row_bytes = w as usize * 4;
             let mut frame = target.lock();
             let src = mapped.pData as *const u8;
@@ -697,8 +764,10 @@ impl Capture {
             let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
             if same_size && frame.bgra.chunks_exact(row_bytes).enumerate().all(|(y, old)| old == row(y)) {
                 self.context.Unmap(&staging, 0);
+                self.unchanged = self.unchanged.saturating_add(1);
                 return Ok(None);
             }
+            self.unchanged = 0;
             // No-op (no allocation) unless the dock rect changed size.
             frame.bgra.resize(row_bytes * h as usize, 0);
             for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
@@ -888,10 +957,14 @@ pub fn start(app: AppHandle) {
                     continue;
                 }
                 let forced = dock_force || panel_force;
-                let timeout = if forced { 100 } else { ACQUIRE_TIMEOUT_MS };
+                let timeout = if forced { 100 } else if cap.pending.is_some() { 5 } else { ACQUIRE_TIMEOUT_MS };
                 match unsafe { cap.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) } {
                     Ok(()) => failures = 0,
                     Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        if !dock_force && let Ok(Some(seq)) = cap.finish_pending(&LATEST) {
+                            let _ = app.emit_to("dock", "glass:frame", seq);
+                        }
+                        if dock_force { cap.pending = None; }
                         // Static desktop: the frame held is still current, republished if the new pill fits in it.
                         // (Snapshot mode needs its real capture: the exclusion flips around it.)
                         if dock_force && !panel_force && !SNAPSHOT.load(Ordering::SeqCst) {
@@ -930,9 +1003,8 @@ pub fn start(app: AppHandle) {
                     // After a republish the frame still holds the older region: a change in either refreshes it.
                     let watch = cap.dock_read.map_or(local, |read| union(&read, &local));
                     if dock_force || (presented && cap.region_changed(&info, &watch)) {
-                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST) {
+                        match cap.read_region(texture, &local, inner_rect(&local, &pill), dock_force, &LATEST) {
                             Ok(seq) => {
-                                cap.dock_read = Some(local);
                                 if dock_force {
                                     FORCE_FULL.store(false, Ordering::SeqCst);
                                 }
@@ -947,6 +1019,8 @@ pub fn start(app: AppHandle) {
                             }
                             Err(err) => set_status(&format!("error: {err}")),
                         }
+                    } else if let Ok(Some(seq)) = cap.finish_pending(&LATEST) {
+                        let _ = app.emit_to("dock", "glass:frame", seq);
                     }
                 }
                 if let (Some(texture), Some((local, rect))) = (texture.as_ref(), panel_region) {
@@ -991,7 +1065,8 @@ pub fn start(app: AppHandle) {
                 // Cap the loop at MAX_FPS whether or not a region changed: changes elsewhere on screen
                 // (video, scrolling) would otherwise wake this thread at the refresh rate. DXGI
                 // accumulates dirty rects across the frames skipped meanwhile.
-                let frame_budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+                let fps = if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS };
+                let frame_budget = if panel_region.is_some() { Duration::from_millis(1000 / fps) } else { cap.budget(fps) };
                 let spent = started.elapsed();
                 if spent < frame_budget {
                     std::thread::sleep(frame_budget - spent);
@@ -1004,6 +1079,14 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_backoff_requires_repeated_identical_pixels_and_no_move() {
+        assert_eq!(read_budget(30, 3, false, true).as_millis(), 100);
+        assert_eq!(read_budget(30, 3, true, true).as_millis(), 33);
+        assert_eq!(read_budget(30, 0, false, true).as_millis(), 33);
+        assert_eq!(read_budget(30, 4, false, false).as_millis(), 33);
+    }
 
     #[test]
     fn the_dock_is_only_excluded_from_capture_while_its_live_glass_shows() {

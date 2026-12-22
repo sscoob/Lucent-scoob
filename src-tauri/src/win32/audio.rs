@@ -390,6 +390,7 @@ fn list_devices(enumerator: &IMMDeviceEnumerator, default_id: &str) -> Vec<Audio
 }
 
 struct Bound {
+    meter: Option<IAudioMeterInformation>,
     device: IMMDevice,
     endpoint: IAudioEndpointVolume,
     callback: IAudioEndpointVolumeCallback,
@@ -411,7 +412,8 @@ fn bind_default(enumerator: &IMMDeviceEnumerator) -> Option<Bound> {
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         let callback: IAudioEndpointVolumeCallback = VolumeCallback.into();
         endpoint.RegisterControlChangeNotify(&callback).ok()?;
-        Some(Bound { endpoint, callback, device_id: device_id(&device), device_name: device_name(&device), device })
+        let meter = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
+        Some(Bound { meter, endpoint, callback, device_id: device_id(&device), device_name: device_name(&device), device })
     }
 }
 
@@ -593,7 +595,7 @@ fn music_peak(meters: &[IAudioMeterInformation]) -> f32 {
     meters.iter().filter_map(|m| unsafe { m.GetPeakValue().ok() }).fold(0.0, f32::max).clamp(0.0, 1.0)
 }
 
-const FRAME: Duration = Duration::from_millis(25);
+const FRAME: Duration = Duration::from_micros(1_000_000 / 30);
 
 struct Music {
     source: String,
@@ -667,14 +669,18 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     super::memory::request_trim(Duration::from_secs(2));
 
     let mut music: Option<Music> = None;
+    let mut silent = false;
     loop {
         let (command, reply) = if let (Some(active), Some(device)) = (&mut music, &bound) {
             // Commands must neither starve frames nor wait behind a capture sleep.
             if active.last.elapsed() >= FRAME {
                 let bands = active.frame(device);
-                if let Some(app) = APP.get() {
-                    let _ = app.emit("media:spectrum", bands);
+                let zero = bands == [0; spectrum::BANDS];
+                crate::graphics::dxgi_capture::MUSIC.store(!zero, std::sync::atomic::Ordering::Relaxed);
+                if !(zero && silent) && let Some(app) = APP.get() {
+                    super::window_manager::emit_to_docks(app, "media:spectrum", bands);
                 }
+                silent = zero;
             }
             match rx.recv_timeout(FRAME.saturating_sub(active.last.elapsed())) {
                 Ok(request) => request,
@@ -688,7 +694,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
         if let Command::Probe(source, reply) = command {
             let audible = bound.as_ref().is_some_and(|b| {
                 // Skip the session enumeration while the endpoint is silent.
-                let peak = unsafe { b.device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).and_then(|m| m.GetPeakValue()) };
+                let peak = b.meter.as_ref().and_then(|m| unsafe { m.GetPeakValue().ok() });
                 peak.unwrap_or(0.0) > 0.002 && music_peak(&music_meters(&b.device, &source, false)) > 0.002
             });
             let _ = reply.send(audible);
@@ -696,6 +702,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
         }
         let rebind = matches!(command, Command::Rebind | Command::SetDefault(_));
         if rebind {
+            crate::graphics::dxgi_capture::MUSIC.store(false, std::sync::atomic::Ordering::Relaxed);
             music = None; // Stop and release the old client before replacing the device.
         }
         if matches!(command, Command::Music) {
@@ -710,7 +717,10 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
                         music = Some(Music::start(b, id));
                     }
                 }
-                _ => music = None,
+                _ => {
+                    crate::graphics::dxgi_capture::MUSIC.store(false, std::sync::atomic::Ordering::Relaxed);
+                    music = None;
+                }
             }
             continue;
         }

@@ -71,8 +71,12 @@ impl Style {
             (Style::Genie, true) => 500,
             _ => NORMAL_MS,
         };
-        (base * SPEED_MS.load(Ordering::Relaxed) / NORMAL_MS) as u64
+        scaled(base)
     }
+}
+
+pub(super) fn scaled(ms: u32) -> u64 {
+    (ms * SPEED_MS.load(Ordering::Relaxed) / NORMAL_MS) as u64
 }
 
 /// Animation length of a speed preset ("fast" | "normal" | "smooth"), unknown = normal.
@@ -258,6 +262,13 @@ pub(crate) fn opacity(p: f32) -> u8 {
 /// Pop / Glide are eased on `p²`, which reads as an ease-in when minimizing and a soft deceleration when restoring.
 /// Windows is linear in `p`: its run eases time instead (`Style::ease`).
 pub fn layout(style: Style, win: Rf, icon: Rf, p: f32, n: usize) -> (Vec<Strip>, u8) {
+    if let Some((dst, alpha)) = flat_layout(style, win, icon, p) {
+        return (vec![Strip { v0: 0., v1: 1., dst }], alpha);
+    }
+    (strips(win, icon, p, n), opacity(p))
+}
+
+pub(super) fn flat_layout(style: Style, win: Rf, icon: Rf, p: f32) -> Option<(Rf, u8)> {
     let q = p * p;
     let fade = (255.0 * (1.0 - q)).round() as u8;
     let (cx, cy, w, h) = ((win.l + win.r) / 2.0, (win.t + win.b) / 2.0, win.r - win.l, win.b - win.t);
@@ -265,20 +276,20 @@ pub fn layout(style: Style, win: Rf, icon: Rf, p: f32, n: usize) -> (Vec<Strip>,
         Style::Pop => {
             let s = 1.0 - 0.08 * q;
             let dst = Rf { l: cx - 0.5 * w * s, t: cy - 0.5 * h * s, r: cx + 0.5 * w * s, b: cy + 0.5 * h * s };
-            (vec![Strip { v0: 0.0, v1: 1.0, dst }], fade)
+            Some((dst, fade))
         }
         Style::Glide => {
             let toward = if (icon.t + icon.b) / 2.0 >= cy { 1.0 } else { -1.0 };
             let dy = toward * 0.18 * h * q;
-            (vec![Strip { v0: 0.0, v1: 1.0, dst: Rf { t: win.t + dy, b: win.b + dy, ..win } }], fade)
+            Some((Rf { t: win.t + dy, b: win.b + dy, ..win }, fade))
         }
         Style::Windows => {
             let s = lerp(1.0, WIN11_SCALE, p);
             let (x, y) = (lerp(cx, (icon.l + icon.r) / 2.0, p), lerp(cy, (icon.t + icon.b) / 2.0, p));
             let dst = Rf { l: x - 0.5 * w * s, t: y - 0.5 * h * s, r: x + 0.5 * w * s, b: y + 0.5 * h * s };
-            (vec![Strip { v0: 0.0, v1: 1.0, dst }], (255.0 * (1.0 - p)).round() as u8)
+            Some((dst, (255.0 * (1.0 - p)).round() as u8))
         }
-        Style::Genie | Style::Instant => (strips(win, icon, p, n), opacity(p)),
+        Style::Genie | Style::Instant => None,
     }
 }
 
@@ -304,7 +315,8 @@ pub fn configure(app: &tauri::AppHandle, settings: &crate::storage::settings::Se
     } else {
         super::anim_suppress::restore();
     }
-    set_title_bar_hook(super::anim_suppress::enabled());
+    super::win_events::wake();
+    set_title_bar_hook(super::anim_suppress::enabled() && style() != Style::Instant);
     super::win_key::refresh(app);
 }
 
@@ -331,8 +343,7 @@ pub fn restore(hwnd: HWND, icon: Option<RECT>) {
 /// The WinEvent coordinator animates the actual resulting bounds, including app overrides.
 pub fn resize(hwnd: HWND, command: u32) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
-    prepare(hwnd);
-    let _guard = super::anim_suppress::TransitionGuard::new(hwnd);
+    super::win_events::resize(hwnd);
     unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)) }.map_err(|e| e.to_string())
 }
 
@@ -495,7 +506,7 @@ impl Overlay {
 
     /// Foreign processes can reject DWMWA_CLOAK. Recompose the layers behind an arriving
     /// window in our own overlay. Killing Lucent tears down the entire cover automatically.
-    pub(super) fn backdrop(source: HWND, win: Rf, exclude: &[isize]) -> Option<Self> {
+    pub(super) fn backdrop(source: HWND, win: Rf, exclude: &[isize], limit: usize) -> Option<Self> {
         use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow, IsWindowVisible};
         let mut overlay = Self::empty(win, win, Style::Instant)?;
         let mut layers = Vec::new();
@@ -523,11 +534,14 @@ impl Overlay {
                 }
                 let class = super::window_manager::class_name(h);
                 let desktop = matches!(class.as_str(), "WorkerW" | "Progman");
-                if !desktop && (layers.len() >= 12 || !super::win_events::is_animatable_window(h, Rf::from_rect(r))) {
+                if !desktop && !super::win_events::layer_eligible(h, &class, Rf::from_rect(r)) {
                     continue;
                 }
                 let crop = |x, y| RECT { left: l - x, top: t - y, right: rgt - x, bottom: b - y };
                 layers.push((h, crop(r.left, r.top), crop(area.left, area.top)));
+                if layers.len() >= limit || (l == area.left && t == area.top && rgt == area.right && b == area.bottom) {
+                    break;
+                }
             }
             for (h, src, dst) in layers.into_iter().rev() {
                 let Ok(id) = DwmRegisterThumbnail(overlay.hwnd, h) else { continue };
@@ -565,6 +579,20 @@ impl Overlay {
         }
     }
 
+    pub(super) fn retarget(&mut self, source: HWND, from: Rf, to: Rf) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        let Some(frame) = source_frame(source) else { return false };
+        let (x, y) = (from.l.min(to.l).floor(), from.t.min(to.t).floor());
+        let (w, h) = (from.r.max(to.r).ceil() - x, from.b.max(to.b).ceil() - y);
+        if unsafe { SetWindowPos(self.hwnd, None, x as _, y as _, w as _, h as _, SWP_NOACTIVATE | SWP_NOZORDER) }.is_err() {
+            return false;
+        }
+        self.origin = (x, y);
+        self.src_frame = frame;
+        self.win = to;
+        true
+    }
+
     pub(super) fn raise(hwnd: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
         unsafe {
@@ -583,13 +611,18 @@ impl Overlay {
     fn frame(&self, p: f32) {
         self.draw(p, None);
     }
-    pub(super) fn draw(&self, p: f32, rect: Option<(Rf, u8)>) {
+    pub(super) fn draw(&self, p: f32, rect: Option<(Rf, u8)>) -> bool {
         let (fx, fy, fw, fh) = self.src_frame;
         let (ox, oy) = self.origin;
-        let (list, alpha) = if let Some((dst, alpha)) = rect {
-            (vec![Strip { v0: 0., v1: 1., dst }], alpha)
+        let single;
+        let strips;
+        let (list, alpha) = if let Some((dst, alpha)) = rect.or_else(|| flat_layout(self.style, self.win, self.icon, p)) {
+            single = [Strip { v0: 0., v1: 1., dst }];
+            (single.as_slice(), alpha)
         } else {
-            layout(self.style, self.win, self.icon, p, self.thumbs.len())
+            let (v, a) = layout(self.style, self.win, self.icon, p, self.thumbs.len());
+            strips = v;
+            (strips.as_slice(), a)
         };
         for (s, &id) in list.iter().zip(&self.thumbs) {
             // DWM filters each scaled thumbnail with a soft, partly transparent edge, so touching strips
@@ -615,9 +648,10 @@ impl Overlay {
                 fSourceClientAreaOnly: BOOL::from(false),
             };
             unsafe {
-                let _ = DwmUpdateThumbnailProperties(id, &props);
+                if DwmUpdateThumbnailProperties(id, &props).is_err() { return false; }
             }
         }
+        true
     }
 
     /// Runs the animation to its end, vsynced on DWM (`reverse`: icon -> window).
@@ -809,11 +843,10 @@ pub(super) fn target(hwnd: HWND, win: Rf) -> Rf {
     Rf::from_rect(resolve(&DOCKS.lock(), mon, hwnd.0 as isize, &keys, *EDGE.lock()))
 }
 
-/// Could `(x, y)` be the minimize button of a window that draws its own caption buttons (answers "client")?
-/// A wrong guess only primes a snapshot. A real WinEvent confirms the action.
-fn in_min_slot(frame: RECT, x: i32, y: i32, scale: f32) -> bool {
+/// Restrict the minimize hit test to the standard caption slot.
+pub(super) fn in_min_slot(frame: RECT, x: i32, y: i32, scale: f32) -> bool {
     let px = |v: f32| (v * scale).round() as i32;
-    y >= frame.top && y < frame.top + px(40.0) && x >= frame.right - px(4.0 * 46.0) && x < frame.right - px(24.0)
+    y >= frame.top && y < frame.top + px(36.0) && x >= frame.right - px(138.0) && x < frame.right - px(92.0)
 }
 
 /// Hook thread id: 0 = no hook, `HOOK_STARTING` = spawned, not running yet.
@@ -852,7 +885,7 @@ pub fn set_title_bar_hook(enabled: bool) {
         }
         let instance = GetModuleHandleW(None).unwrap_or_default();
         if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance.into()), 0) {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -869,18 +902,11 @@ pub fn set_title_bar_hook(enabled: bool) {
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GA_ROOT, GetAncestor, HC_ACTION, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WindowFromPoint,
+        CallNextHookEx, HC_ACTION, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP,
     };
-    if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONDOWN && super::anim_suppress::enabled() {
-        unsafe {
-            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            let hwnd = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            let scale = super::os::dpi_for_window(hwnd).max(96) as f32 / 96.0;
-            let mut frame = RECT::default();
-            if GetWindowRect(hwnd, &mut frame).is_ok() && in_min_slot(frame, pt.x, pt.y, scale) {
-                prepare(hwnd);
-            }
-        }
+    if code == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+        let pt = unsafe { (*(lp.0 as *const MSLLHOOKSTRUCT)).pt };
+        super::win_events::click(pt, wp.0 as u32 == WM_LBUTTONDOWN);
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
@@ -1030,15 +1056,13 @@ mod tests {
     }
 
     #[test]
-    fn the_minimize_slot_covers_the_caption_buttons_but_close() {
+    fn minimize_slot_excludes_tabs_maximize_and_close() {
         let frame = RECT { left: 100, top: 50, right: 1100, bottom: 800 };
-        // 100 %: the zone spans 916..1076 in the top 40 px.
         assert!(in_min_slot(frame, 980, 60, 1.0)); // Windows-sized minimize (962..1008)
-        assert!(in_min_slot(frame, 1029, 54, 1.0)); // Riot Client minimize, 71 px from the right edge
+        assert!(!in_min_slot(frame, 1029, 54, 1.0)); // maximize
         assert!(!in_min_slot(frame, 1090, 60, 1.0)); // close
         assert!(!in_min_slot(frame, 900, 60, 1.0)); // left of the buttons
         assert!(!in_min_slot(frame, 980, 95, 1.0)); // below the title bar
-        // 150 %: the zone spans 824..1064 in the top 60 px.
         assert!(in_min_slot(frame, 900, 100, 1.5));
         assert!(!in_min_slot(frame, 1070, 60, 1.5));
         assert!(!in_min_slot(frame, 900, 111, 1.5));
@@ -1103,6 +1127,20 @@ mod tests {
     /// `cargo test --lib live_genie -- --ignored --nocapture`.
     unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows DWM session"]
+    fn hidden_live_thumbnail() {
+        let src = Overlay::empty(WIN, WIN, Style::Instant).unwrap();
+        let mut overlay = Overlay::new(src.hwnd, WIN, WIN, Style::Pop).unwrap();
+        assert_eq!(overlay.thumbs.len(), 1);
+        assert!(overlay.draw(0., Some((WIN, 199))));
+        let changed = Rf { l: WIN.l - 40., t: WIN.t + 20., ..WIN };
+        assert!(overlay.retarget(src.hwnd, WIN, changed));
+        for alpha in [255, 128, 0] {
+            assert!(overlay.draw(1., Some((changed, alpha))));
+        }
     }
 
     #[test]

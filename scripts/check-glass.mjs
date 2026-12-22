@@ -3,6 +3,23 @@ import assert from "node:assert/strict";
 import { MAG_PEAK, magnifyScale, maxIconScale, springStep } from "../src/lib/magnify.ts";
 import { SIZES, brightDiffusion, frostPreset } from "../src/engine/ThemeEngine.ts";
 
+import { glassPads, MusicWaves } from "../src/lib/ambient.ts";
+for (const [edge, inward] of Object.entries({ top: "bottom", bottom: "top", left: "right", right: "left" })) {
+  for (const [side, pad] of Object.entries(glassPads[edge])) assert.equal(pad, side === inward ? 56 : 24);
+}
+const waves = new MusicWaves();
+for (const count of [4, 12, 20]) {
+  waves.count = count;
+  waves.bands.fill(1);
+  for (let i = 1; i < count; i += 2) waves.bands[i] = 0;
+  const lut = waves.updateLut();
+  assert.equal(lut.length, 256);
+  assert.equal(lut[0], 0);
+  assert.equal(lut.at(-1), 0);
+  assert.ok(lut.every((v) => v >= 0 && v <= 1));
+  for (let i = 0; i < count; i++) assert.ok(Math.abs(lut[Math.round(255 * (i + 1) / (count + 1))] - waves.bands[i]) < 0.01);
+}
+
 // Magnification profile: 1.34x hovered, 0.84x / 0.92x neighbours, 1x beyond.
 assert.equal(MAG_PEAK, 1.34);
 assert.equal(magnifyScale(0), 1.34);

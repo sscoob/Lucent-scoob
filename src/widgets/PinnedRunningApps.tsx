@@ -184,11 +184,13 @@ function AppButton(props: {
       .catch((e) => onError(errorMessage(e)));
 
   // The click minimizes when this window is in front: its genie snapshot starts on the press.
-  const press = () => {
-    if (app.windows.length === 1 && !app.windows[0].isMinimized && getHub().settings?.macosWindowAnimation !== false) {
-      void ipc.geniePrepare(app.windows[0].hwnd).catch(() => undefined);
+  const prepare = (win: (typeof app.windows)[number]) => {
+    if (!win.isMinimized && getHub().settings?.macosWindowAnimation !== false) {
+      void ipc.geniePrepare(win.hwnd).catch(() => undefined);
     }
   };
+
+  const press = () => { if (app.windows.length === 1) prepare(app.windows[0]); };
 
   // Wheel: this app's own mixer volume. A stopped app keeps the dock's horizontal scroll.
   const [chip, setChip] = useState<number | "none" | null>(null);
@@ -379,6 +381,7 @@ function AppButton(props: {
         {app.windows.map((w) => (
           <button
             key={w.hwnd}
+            onPointerDown={() => prepare(w)}
             className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
             onClick={() => {
               setMenu(false);
@@ -462,6 +465,8 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   dragRef.current = drag;
   const press = useRef<{ x: number; y: number; id: string; started: boolean; release: (() => void) | null } | null>(null);
   const swallowClick = useRef(false);
+  const swallowTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(swallowTimer.current), []);
   const upRef = useRef<() => void>(() => undefined);
   const shownIds = shown.map((a) => a.id);
   const handlers: DragHandlers = {
@@ -510,7 +515,8 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       if (!p?.started) return;
       p.release?.();
       swallowClick.current = true;
-      window.setTimeout(() => (swallowClick.current = false), 400);
+      window.clearTimeout(swallowTimer.current);
+      swallowTimer.current = window.setTimeout(() => (swallowClick.current = false), 400);
       const d = dragRef.current;
       setDrag(null);
       if (!d || d.from === d.to) return;
@@ -581,7 +587,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           const icons: [number, ScreenRect][] = [];
           const exeIcons: [string, ScreenRect][] = [];
           for (const a of genie ? apps : []) {
-            const el = document.querySelector('[data-app-id="' + CSS.escape(a.id) + '"] [data-mag-icon]');
+            const el = stripRef.current?.querySelector('[data-app-id="' + CSS.escape(a.id) + '"] [data-mag-icon]');
             if (!el) continue;
             const rect = toScreen(el.getBoundingClientRect(), origin);
             for (const w of a.windows) icons.push([w.hwnd, rect]);
@@ -611,12 +617,15 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   appsRef.current = apps;
   useEffect(() => {
     if (preview) return;
-    const hit = (p: { x: number; y: number }) =>
-      document.elementFromPoint(p.x / devicePixelRatio, p.y / devicePixelRatio)?.closest<HTMLElement>("[data-app-id]")?.dataset.appId ?? null;
+    const scale = () => cachedOrigin?.scale ?? window.devicePixelRatio;
+    const hit = (p: { x: number; y: number }) => {
+      const el = document.elementFromPoint(p.x / scale(), p.y / scale())?.closest<HTMLElement>("[data-app-id]");
+      return el && stripRef.current?.contains(el) ? el.dataset.appId ?? null : null;
+    };
     const onStrip = (p: { x: number; y: number }) => {
       const r = stripRef.current?.getBoundingClientRect();
-      const x = p.x / devicePixelRatio;
-      const y = p.y / devicePixelRatio;
+      const x = p.x / scale();
+      const y = p.y / scale();
       // A little slack: the bar's padding around the icons counts too.
       return !!r && x >= r.left - 24 && x <= r.right + 24 && y >= r.top - 24 && y <= r.bottom + 24;
     };
@@ -652,10 +661,17 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   useEffect(() => {
     let alive = true;
     let pending = false;
+    let queued = false;
+    let refresh = 0;
     const load = () => {
       // No 1.5 s window enumeration while slid away (fullscreen app or auto-hide). `slidAway` re-runs
       // this effect, so the list is read the moment the dock comes back, not up to 1.5 s into view.
-      if (pending || getHub().fullscreen) return;
+      if (!alive || getHub().fullscreen) return;
+      if (pending) {
+        queued = true;
+        return;
+      }
+      queued = false;
       pending = true;
       ipc
         .listApps()
@@ -669,14 +685,21 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           setApps(next);
         })
         .catch((e) => alive && setError(errorMessage(e)))
-        .finally(() => (pending = false));
+        .finally(() => {
+          pending = false;
+          if (queued && alive) load();
+        });
     };
     load();
     const timer = window.setInterval(load, 1500);
-    const off = subscribe("apps:foreground", () => window.setTimeout(load, 60));
+    const off = subscribe("apps:foreground", () => {
+      window.clearTimeout(refresh);
+      refresh = window.setTimeout(load, 60);
+    });
     return () => {
       alive = false;
       window.clearInterval(timer);
+      window.clearTimeout(refresh);
       off();
     };
   }, [preview, reloadKey, slidAway]);

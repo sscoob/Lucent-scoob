@@ -25,12 +25,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use super::genie::{Rf, Shape, Style, layout, opacity};
+use super::genie::{Rf, Shape, Style, flat_layout, opacity};
 
 /// `PW_RENDERFULLCONTENT`: also captures DirectX / Chromium / UWP content (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
 /// Hard cap for the cache, including mipmaps.
-const CACHE_BYTES: usize = 128 * 1024 * 1024;
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// One mip level: premultiplied BGRA, top-down.
 struct Level {
@@ -51,7 +51,7 @@ impl Snap {
         while let Some(next) = levels.last().filter(|l| l.w >= 16 && l.h >= 16).map(half) {
             levels.push(next);
         }
-        Snap { levels, original: (w,h) }
+        Snap { levels, original: (w, h) }
     }
 
     /// Same size (within 10 %) as the window frame `win`: a picture of a resized window is not reused.
@@ -124,13 +124,15 @@ pub fn clear() {
     SNAPS.lock().clear();
 }
 
-pub fn remember(key: isize, pid: u32, mut snap: Arc<Snap>, full: bool) {
-    if !full
-        && let Some(s) = Arc::get_mut(&mut snap)
-        && s.levels.len() > 1
-    {
-        s.levels.remove(0);
-    }
+const MAX_AGE: Duration = Duration::from_secs(30);
+
+pub fn expire() -> Option<Instant> {
+    let mut cache = SNAPS.lock();
+    cache.retain(|e| e.at.elapsed() < MAX_AGE);
+    cache.first().map(|e| e.at + MAX_AGE)
+}
+
+pub fn remember(key: isize, pid: u32, snap: Arc<Snap>) {
     let bytes = snap.levels.iter().map(|l| l.px.len() * 4).sum();
     if bytes > CACHE_BYTES {
         return;
@@ -139,7 +141,7 @@ pub fn remember(key: isize, pid: u32, mut snap: Arc<Snap>, full: bool) {
     cache.retain(|e| e.key != key);
     cache.push(Entry { key, pid, snap, bytes, at: Instant::now() });
     let mut total: usize = cache.iter().map(|e| e.bytes).sum();
-    while total > CACHE_BYTES || cache.len() > 32 {
+    while total > CACHE_BYTES || cache.len() > 8 {
         total -= cache.remove(0).bytes;
     }
 }
@@ -150,7 +152,7 @@ pub fn recent(key: isize, age: Duration) -> bool {
 
 pub fn recall(key: isize, pid: u32, win: Rf) -> Option<Arc<Snap>> {
     let cache = SNAPS.lock();
-    let e = cache.iter().find(|e| e.key == key && e.pid == pid)?;
+    let e = cache.iter().find(|e| e.key == key && e.pid == pid && e.at.elapsed() < MAX_AGE)?;
     e.snap.fits(win).then(|| e.snap.clone())
 }
 
@@ -196,7 +198,9 @@ struct Dib {
 
 impl Dib {
     fn new(w: i32, h: i32) -> Option<Self> {
-        if w <= 0 || h <= 0 || i64::from(w)*i64::from(h) > 24_000_000 { return None; }
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 24_000_000 {
+            return None;
+        }
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -267,14 +271,18 @@ fn unobscured(hwnd: HWND, r: RECT) -> bool {
         if GetForegroundWindow() != hwnd || IsIconic(hwnd).as_bool() {
             return false;
         }
+        let ignored = |h: HWND| {
+            super::apps_enum::window_pid(h) == std::process::id() || GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0
+        };
         for y in [(r.top + r.bottom) / 2, r.top + 12, r.bottom - 12] {
             for x in [(r.left + r.right) / 2, r.left + 12, r.right - 12] {
-                if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
+                let hit = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+                if hit != hwnd && !ignored(hit) {
                     return false;
                 }
             }
         }
-        // Also reject small and click-through overlays between the sample points.
+        // Check for obstructing windows between the sample points.
         let mut above = GetWindow(hwnd, GW_HWNDPREV);
         for _ in 0..512 {
             let Ok(h) = above else { return true };
@@ -286,6 +294,7 @@ fn unobscured(hwnd: HWND, r: RECT) -> bool {
                 && a.right > r.left
                 && a.top < r.bottom
                 && a.bottom > r.top
+                && !ignored(h)
                 && !super::apps_enum::is_cloaked(h)
             {
                 return false;
@@ -309,81 +318,183 @@ fn mask(px: &mut [u32], w: usize, h: usize, radius: usize) {
     }
 }
 
-pub fn capture(hwnd: HWND, vis: Rf) -> Option<Arc<Snap>> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsHungAppWindow, IsZoomed};
-    let mut wr = RECT::default();
-    unsafe {
-        let mut affinity = 0;
-        if IsHungAppWindow(hwnd).as_bool() || (GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != 0) {
-            return None;
-        }
-        GetWindowRect(hwnd, &mut wr).ok()?;
-    }
-    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-    let (ox, oy) = ((vis.l.round() as i32 - wr.left).max(0), (vis.t.round() as i32 - wr.top).max(0));
-    let (sw, sh) = ((vis.r - vis.l).round() as i32, (vis.b - vis.t).round() as i32);
-    if ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0 || ox + sw > ww || oy + sh > wh {
-        return None;
-    }
-    let dib = Dib::new(ww, wh)?;
-    let crop = || {
-        let mut px = Vec::with_capacity((sw * sh) as usize);
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-            let full = std::slice::from_raw_parts(dib.bits, (ww * wh) as usize);
-            for row in 0..sh {
-                let start = ((oy + row) * ww + ox) as usize;
-                px.extend_from_slice(&full[start..start + sw as usize]);
+#[derive(Default)]
+pub(super) struct CaptureBuffer(Option<(Dib, i32, i32)>);
+
+fn crop_pixels(src: &[u32], stride: usize, w: usize, h: usize, full: bool) -> Level {
+    let step = if full { 1 } else { 2 };
+    let mut px = Vec::with_capacity((w / step) * (h / step));
+    for y in 0..h / step {
+        let row = &src[y * step * stride..];
+        if full {
+            px.extend_from_slice(&row[..w]);
+        } else {
+            for x in (0..w - 1).step_by(2) {
+                px.push(mix(mix(row[x], row[x + 1], 128), mix(row[stride + x], row[stride + x + 1], 128), 128));
             }
         }
-        px
-    };
-    let mut px = if unsafe { PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() } { crop() } else { Vec::new() };
-    if blank(&px) {
-        if !unobscured(hwnd, wr) {
+    }
+    Level { w: w / step, h: h / step, px }
+}
+
+impl CaptureBuffer {
+    pub fn capture(&mut self, hwnd: HWND, vis: Rf, full: bool) -> Option<Arc<Snap>> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsHungAppWindow, IsZoomed};
+        let mut wr = RECT::default();
+        unsafe {
+            let mut affinity = 0;
+            if IsHungAppWindow(hwnd).as_bool() || (GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != 0) {
+                return None;
+            }
+            GetWindowRect(hwnd, &mut wr).ok()?;
+        }
+        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+        let (ox, oy) = ((vis.l.round() as i32 - wr.left).max(0), (vis.t.round() as i32 - wr.top).max(0));
+        let (sw, sh) = ((vis.r - vis.l).round() as i32, (vis.b - vis.t).round() as i32);
+        if ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0 || ox + sw > ww || oy + sh > wh {
             return None;
         }
+        if sw < 2 || sh < 2 {
+            return None;
+        }
+        let (cw, ch) = self.0.as_ref().map_or((0, 0), |(_, w, h)| (*w, *h));
+        if ww > cw || wh > ch {
+            let (w, h) = (ww.max(cw), wh.max(ch));
+            self.0 = Some((Dib::new(w, h)?, w, h));
+        }
+        let (dib, stride, height) = self.0.as_ref()?;
+        let len = (*stride * *height) as usize;
+        // PrintWindow may only paint part of the new window. Never reuse another app's pixels.
         unsafe {
-            let screen = GetDC(None);
-            let ok = BitBlt(dib.dc, 0, 0, ww, wh, Some(screen), wr.left, wr.top, SRCCOPY).is_ok();
-            ReleaseDC(None, screen);
-            if !ok || !unobscured(hwnd, wr) {
+            std::ptr::write_bytes(dib.bits, 0, (*stride * wh) as usize);
+        }
+        let crop = || unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            let src = std::slice::from_raw_parts(dib.bits, len);
+            crop_pixels(&src[(oy * *stride + ox) as usize..], *stride as usize, sw as usize, sh as usize, full)
+        };
+        let mut level = if unsafe { PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() } {
+            crop()
+        } else {
+            Level { w: 0, h: 0, px: Vec::new() }
+        };
+        if blank(&level.px) {
+            if !unobscured(hwnd, wr) {
+                return None;
+            }
+            unsafe {
+                let screen = GetDC(None);
+                let ok = BitBlt(dib.dc, 0, 0, ww, wh, Some(screen), wr.left, wr.top, SRCCOPY).is_ok();
+                ReleaseDC(None, screen);
+                if !ok || !unobscured(hwnd, wr) {
+                    return None;
+                }
+            }
+            level = crop();
+            if blank(&level.px) {
                 return None;
             }
         }
-        px = crop();
-        if blank(&px) {
-            return None;
+        let Level { w, h, mut px } = level;
+        // GDI's BGRX has undefined alpha. Preserve a valid premultiplied surface, otherwise
+        // reconstruct coverage at the corners (maximized windows have square corners).
+        if !px.iter().any(|p| p >> 24 == 255)
+            || px.iter().any(|&p| {
+                let a = p >> 24;
+                (p & 255) > a || ((p >> 8) & 255) > a || ((p >> 16) & 255) > a
+            })
+        {
+            for p in &mut px {
+                *p |= 0xff00_0000;
+            }
         }
-    }
-    // GDI's BGRX has undefined alpha. Preserve a valid premultiplied surface, otherwise
-    // reconstruct coverage at the corners (maximized windows have square corners).
-    if !px.iter().any(|p| p >> 24 == 255)
-        || px.iter().any(|&p| {
-            let a = p >> 24;
-            (p & 255) > a || ((p >> 8) & 255) > a || ((p >> 16) & 255) > a
-        })
-    {
-        for p in &mut px {
-            *p |= 0xff00_0000;
+        if !unsafe { IsZoomed(hwnd).as_bool() } {
+            mask(&mut px, w, h, (super::os::dpi_for_window(hwnd).max(96) / if full { 12 } else { 24 }) as usize);
         }
+        let mut snap = Snap::new(w, h, px);
+        snap.original = (sw as usize, sh as usize);
+        Some(Arc::new(snap))
     }
-    if !unsafe { IsZoomed(hwnd).as_bool() } {
-        mask(&mut px, sw as usize, sh as usize, (super::os::dpi_for_window(hwnd).max(96) / 12) as usize);
-    }
-    Some(Arc::new(Snap::new(sw as usize, sh as usize, px)))
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-static POOL: Lazy<Vec<std::sync::mpsc::Sender<Job>>> = Lazy::new(|| {
+#[derive(Clone, Copy)]
+struct Rows {
+    shape: Shape,
+    rect: Option<(Rf, u8)>,
+    span: Option<(f32, f32)>,
+    draw_t: i32,
+    draw_b: i32,
+    ox: f32,
+    oy: f32,
+    w: i32,
+    h: i32,
+}
+impl Rows {
+    fn run(self, snap: &Snap, first: i32, chunk: &mut [u32]) -> (i32, i32) {
+        let Self { shape, rect, span, draw_t, draw_b, ox, oy, w, h } = self;
+        let row_at = move |y: f32| match rect {
+            Some((d, _)) => Some(((y - d.t) / (d.b - d.t), d.l, d.r)),
+            None => row_of(&shape, y),
+        };
+        // One screen row: cleared if it was drawn last frame, then drawn if the funnel covers it.
+        let do_row = move |snap: &Snap, row: i32, line: &mut [u32]| -> bool {
+            let base = &snap.levels[0];
+            line.fill(0);
+            let Some((span_t, span_b)) = span else { return false };
+            if row < draw_t || row >= draw_b {
+                return false;
+            }
+            let y = oy + row as f32;
+            // Top / bottom edges: the part of this pixel row inside the funnel.
+            let cover_y = ((y + 1.0).min(span_b) - y.max(span_t)).clamp(0.0, 1.0);
+            if cover_y <= 0.0 {
+                return false;
+            }
+            let Some((v, l, r)) = row_at((y + 0.5).clamp(span_t + 1e-3, span_b - 1e-3)) else { return false };
+            let (l, r) = (l - ox, r - ox);
+            if r - l < 0.25 {
+                return false;
+            }
+            // Source px per screen px, across and down (the whole window is squeezed into the span).
+            let squeeze = (base.w as f32 / (r - l)).max(base.h as f32 / (span_b - span_t));
+            draw_row(snap, line, v, l, r, squeeze, cover_y);
+            true
+        };
+        let (mut t, mut b) = (h, 0);
+        for (k, line) in chunk.chunks_exact_mut(w as usize).enumerate() {
+            let row = first + k as i32;
+            if do_row(snap, row, line) {
+                t = t.min(row);
+                b = b.max(row + 1);
+            }
+        }
+        (t, b)
+    }
+}
+type Reply = (usize, i32, i32, Vec<u32>);
+struct Job {
+    plan: Rows,
+    snap: Arc<Snap>,
+    first: i32,
+    index: usize,
+    pixels: Vec<u32>,
+    reply: std::sync::mpsc::SyncSender<Reply>,
+}
+impl Job {
+    fn run(mut self) {
+        let (t, b) = self.plan.run(&self.snap, self.first, &mut self.pixels);
+        let _ = self.reply.send((self.index, t, b, self.pixels));
+    }
+}
+static POOL: Lazy<Vec<std::sync::mpsc::SyncSender<Job>>> = Lazy::new(|| {
     (1..workers())
         .filter_map(|i| {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(1);
             std::thread::Builder::new()
                 .name(format!("lucent-rows-{i}"))
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
+                    for job in rx {
+                        job.run();
                     }
                 })
                 .ok()
@@ -405,6 +516,7 @@ pub struct Funnel {
     drawn: std::cell::Cell<(i32, i32)>,
     /// Genie draws the funnel. A single-piece style draws its `layout` rectangle.
     pub(super) style: Style,
+    replies: (std::sync::mpsc::SyncSender<Reply>, std::sync::mpsc::Receiver<Reply>),
     scratch: std::cell::RefCell<Vec<Vec<u32>>>,
 }
 
@@ -446,9 +558,10 @@ impl Funnel {
             win,
             icon,
             snap,
-            drawn: std::cell::Cell::new((0, h)),
+            drawn: std::cell::Cell::new((h, 0)),
             style: Style::Genie,
             scratch: Default::default(),
+            replies: std::sync::mpsc::sync_channel(4),
         })
     }
 
@@ -484,82 +597,38 @@ impl Funnel {
         let shape = Shape::at(self.win, self.icon, p);
 
         // Single-piece styles: one rectangle, every row maps linearly onto the whole source.
-        let flat = matches!(self.style, Style::Pop | Style::Glide | Style::Windows).then(|| layout(self.style, self.win, self.icon, p, 1));
-        let rect = override_rect.or_else(|| flat.as_ref().map(|(s, a)| (s[0].dst, *a)));
+        let rect = override_rect.or_else(|| flat_layout(self.style, self.win, self.icon, p));
         let span = match rect {
             Some((d, _)) => (d.b - d.t >= 0.5).then_some((d.t, d.b)),
             None => span(&shape),
         };
-        let row_at = move |y: f32| match rect {
-            Some((d, _)) => Some(((y - d.t) / (d.b - d.t), d.l, d.r)),
-            None => row_of(&shape, y),
-        };
         // Rows to draw this frame; every row in [lo, hi) is either cleared (drawn last frame) or drawn.
         let (draw_t, draw_b) = span.map_or((0, 0), |(t, b)| (((t - oy).floor() as i32).max(0), ((b - oy).ceil() as i32).min(h)));
         let (lo, hi) = (prev_t.max(0).min(draw_t), prev_b.min(h).max(draw_b));
-        // One screen row: cleared if it was drawn last frame, then drawn if the funnel covers it.
-        let do_row = move |snap: &Snap, row: i32, line: &mut [u32]| -> bool {
-            let base = &snap.levels[0];
-            line.fill(0);
-            let Some((span_t, span_b)) = span else { return false };
-            if row < draw_t || row >= draw_b {
-                return false;
-            }
-            let y = oy + row as f32;
-            // Top / bottom edges: the part of this pixel row inside the funnel.
-            let cover_y = ((y + 1.0).min(span_b) - y.max(span_t)).clamp(0.0, 1.0);
-            if cover_y <= 0.0 {
-                return false;
-            }
-            let Some((v, l, r)) = row_at((y + 0.5).clamp(span_t + 1e-3, span_b - 1e-3)) else { return false };
-            let (l, r) = (l - ox, r - ox);
-            if r - l < 0.25 {
-                return false;
-            }
-            // Source px per screen px, across and down (the whole window is squeezed into the span).
-            let squeeze = (base.w as f32 / (r - l)).max(base.h as f32 / (span_b - span_t));
-            draw_row(snap, line, v, l, r, squeeze, cover_y);
-            true
-        };
         // Rows are independent: split them over the cores (a 1440p frame is ~3.7 M bilinear pixels).
         let (top, bottom) = if hi > lo {
             let rows = (hi - lo) as usize;
             let threads = (POOL.len() + 1).min(rows * w as usize / 150_000).max(1);
             let per = rows.div_ceil(threads);
             let band = &mut buf[(lo * w) as usize..(hi * w) as usize];
-            let run = move |snap: &Snap, first: i32, chunk: &mut [u32]| {
-                let (mut t, mut b) = (h, 0);
-                for (k, line) in chunk.chunks_exact_mut(w as usize).enumerate() {
-                    let row = first + k as i32;
-                    if do_row(snap, row, line) {
-                        t = t.min(row);
-                        b = b.max(row + 1);
-                    }
-                }
-                (t, b)
-            };
+            let plan = Rows { shape, rect, span, draw_t, draw_b, ox, oy, w, h };
             // Workers own their buffers. No borrowed DIB pointers outlive a frame or unwind.
             let stride = per * w as usize;
             let mut chunks = band.chunks_mut(stride);
             let first = chunks.next().unwrap();
             let mut scratch = self.scratch.borrow_mut();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = &self.replies;
+            let count = chunks.len();
             for (i, chunk) in chunks.enumerate() {
                 let mut pixels = scratch.pop().unwrap_or_default();
                 pixels.resize(chunk.len(), 0);
-                let snap = self.snap.clone();
-                let reply = tx.clone();
-                let job: Job = Box::new(move || {
-                    let (t, b) = run(&snap, lo + ((i + 1) * per) as i32, &mut pixels);
-                    let _ = reply.send((i, t, b, pixels));
-                });
+                let job = Job { plan, snap: self.snap.clone(), first: lo + ((i + 1) * per) as i32, index: i, pixels, reply: tx.clone() };
                 if let Err(err) = POOL[i].send(job) {
-                    (err.0)();
+                    err.0.run();
                 }
             }
-            drop(tx);
-            let (mut t, mut b) = run(&self.snap, lo, first);
-            for (i, ct, cb, px) in rx {
+            let (mut t, mut b) = plan.run(&self.snap, lo, first);
+            for (i, ct, cb, px) in rx.iter().take(count) {
                 let offset = (i + 1) * stride;
                 band[offset..offset + px.len()].copy_from_slice(&px);
                 scratch.push(px);
@@ -577,8 +646,7 @@ impl Funnel {
 
     /// Pushes the bitmap (only `dirty` rows re-read) with a constant `alpha` over its per-pixel alpha.
     fn present(&self, alpha: u8, dirty: Option<RECT>) -> bool {
-        let blend =
-            BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
         let pos = POINT { x: self.origin.0, y: self.origin.1 };
         let size = SIZE { cx: self.size.0, cy: self.size.1 };
         let src = POINT::default();
@@ -638,7 +706,7 @@ fn draw_row(snap: &Snap, line: &mut [u32], v: f32, l: f32, r: f32, squeeze: f32,
         let j = (i + 1).min(last);
         let fx = ((c >> 8) & 0xFF) as u32;
         let top = mix(row0[i], row0[j], fx);
-        let px = if fy == 0 { top } else { mix(top, mix(row1[i], row1[j], fx), fy) } | 0xFF00_0000;
+        let px = if fy == 0 { top } else { mix(top, mix(row1[i], row1[j], fx), fy) };
         // Partial coverage only on the curved sides (first / last pixel) and the top / bottom rows.
         let cover = if x == x0 || x == x1 - 1 {
             let xf = x as f32;
@@ -689,8 +757,7 @@ pub fn preview(area: Rf, icon: Rf) {
 
 /// Threads a frame may use: the cores minus one for the game / app in front, at most 8.
 fn workers() -> usize {
-    static N: Lazy<usize> =
-        Lazy::new(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 8)));
+    static N: Lazy<usize> = Lazy::new(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4)));
     *N
 }
 
@@ -728,9 +795,7 @@ mod tests {
     fn mid_flight_sides_curve_into_a_funnel() {
         // Halfway, rows nearer the dock are narrower: the sides bend (not two parallel edges).
         let p = 0.5;
-        let widths: Vec<f32> = (0..2000)
-            .filter_map(|y| funnel_row(WIN, ICON, p, y as f32).map(|(_, l, r)| r - l))
-            .collect();
+        let widths: Vec<f32> = (0..2000).filter_map(|y| funnel_row(WIN, ICON, p, y as f32).map(|(_, l, r)| r - l)).collect();
         assert!(widths.len() > 100);
         assert!(widths.first().unwrap() > &(widths.last().unwrap() * 3.0));
         assert!(widths.windows(2).all(|w| w[1] <= w[0] + 0.01), "width must only narrow toward the dock");
@@ -798,9 +863,25 @@ mod tests {
     }
 
     #[test]
+    fn rounded_alpha_survives_sampling() {
+        let mut px = vec![0xffffffff; 32 * 32];
+        mask(&mut px, 32, 32, 8);
+        let snap = Snap::new(32, 32, px);
+        let mut row = [0; 32];
+        draw_row(&snap, &mut row, 0., 0., 32., 1., 1.);
+        assert_eq!(row[0], 0);
+        assert_eq!(row[16], 0xffffffff);
+        assert!(row.iter().any(|p| (1..255).contains(&(p >> 24))));
+    }
+
+    #[test]
     fn background_cache_reuses_original_size_but_not_another_process() {
         let key = -173;
-        remember(key, 18, Snap::sample(800, 600, 0xff3388dd), false);
+        let level = crop_pixels(&vec![0xff3388dd; 820 * 600], 820, 800, 600, false);
+        assert_eq!(level.px.len(), 400 * 300);
+        let mut snap = Snap::new(level.w, level.h, level.px);
+        snap.original = (800, 600);
+        remember(key, 18, Arc::new(snap));
         let snap = recall(key, 18, WIN).unwrap();
         assert_eq!((snap.levels[0].w, snap.levels[0].h), (400, 300));
         assert!(recall(key, 19, WIN).is_none());
@@ -818,16 +899,21 @@ mod tests {
 
 #[cfg(test)]
 mod live {
-    use windows::Win32::Graphics::Gdi::CAPTUREBLT;
     use super::*;
     use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Gdi::CAPTUREBLT;
     use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, HBRUSH};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWMINNOACTIVE, TranslateMessage,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWMINNOACTIVE, TranslateMessage, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
     };
 
-    unsafe extern "system" fn proc_(h: HWND, m: u32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    unsafe extern "system" fn proc_(
+        h: HWND,
+        m: u32,
+        w: windows::Win32::Foundation::WPARAM,
+        l: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
         unsafe { DefWindowProcW(h, m, w, l) }
     }
 
@@ -839,7 +925,10 @@ mod live {
             let screen = GetDC(None);
             let _ = BitBlt(dib.dc, 0, 0, w, h, Some(screen), area.l as i32, area.t as i32, SRCCOPY | CAPTUREBLT);
             ReleaseDC(None, screen);
-            std::slice::from_raw_parts(dib.bits, (w * h) as usize).iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect()
+            std::slice::from_raw_parts(dib.bits, (w * h) as usize)
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                .collect()
         }
     }
 
@@ -872,13 +961,27 @@ mod live {
                 hbrBackground: HBRUSH((COLOR_HIGHLIGHT.0 + 1) as usize as *mut core::ffi::c_void),
                 ..Default::default()
             });
-            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, w!("LucentFunnelTest"), w!("Funnel test"), WS_OVERLAPPEDWINDOW, x0 + 640, 200, 1280, 800, None, None, Some(instance.into()), None).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("LucentFunnelTest"),
+                w!("Funnel test"),
+                WS_OVERLAPPEDWINDOW,
+                x0 + 640,
+                200,
+                1280,
+                800,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .unwrap();
             // Never activated: the user may be playing on the main screen.
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             pump(800);
             let win = super::super::genie::visible_bounds(hwnd).unwrap();
             let icon = Rf { l: (x0 + 1256) as f32, t: 1380.0, r: (x0 + 1304) as f32, b: 1428.0 };
-            let snap = capture(hwnd, win).expect("snapshot");
+            let snap = CaptureBuffer::default().capture(hwnd, win, true).expect("snapshot");
             let funnel = Funnel::new(win, icon, snap).expect("funnel");
             funnel.frame(0.0);
             funnel.show();

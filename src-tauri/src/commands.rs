@@ -48,7 +48,9 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     *state.settings.write() = settings.clone();
     audio::refresh_music();
     crate::diagnostics::settings_saved(&previous, &settings);
-    if previous.macos_window_animation != settings.macos_window_animation {
+    if previous.macos_window_animation != settings.macos_window_animation
+        || (settings.macos_window_animation && previous.window_animation_style != settings.window_animation_style)
+    {
         crate::win32::genie::configure(&app, &settings);
     }
 

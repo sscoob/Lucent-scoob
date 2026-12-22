@@ -35,12 +35,8 @@ import { brightDiffusion, type FrostPreset } from "../engine/ThemeEngine";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isExtraDock, subscribe } from "../lib/ipc";
 import type { DockPosition } from "../types/lucent";
-import { BAND_COUNT, CREST_PX, MusicWaves } from "../lib/ambient";
-import { GLASS_BULGE, getGlassHover, onGlassHover } from "../lib/magnify";
-
-/** Transparent CSS px around the pill inside the canvas: bulge, stretch and drop shadow room. */
-// The native window leaves 470px inward and its idle region includes 100px.
-const PAD = Math.ceil(CREST_PX + GLASS_BULGE + 21 + 2);
+import { CREST_PX, MusicWaves, PAD, glassPads } from "../lib/ambient";
+import { getGlassHover, onGlassHover } from "../lib/magnify";
 
 const VERT = `#version 300 es
 in vec2 a_pos;
@@ -117,7 +113,7 @@ out vec4 o;
 uniform sampler2D u_blur;     // frosted desktop
 uniform sampler2D u_sharp;    // first pyramid level: barely blurred desktop, seen through the rim
 uniform vec2 u_size;          // canvas size in device px
-uniform vec2 u_pad;           // device px of empty canvas left/right (x) and above/below (y) the pill
+uniform vec4 u_pad;          // left, bottom, right, top in device px
 uniform float u_radius;       // corner radius in device px
 uniform float u_dpr;
 uniform vec4 u_tint;          // veil colour + base opacity
@@ -136,8 +132,7 @@ uniform float u_hoverVel;     // CSS px/s
 uniform float u_hoverRadius;  // droplet sigma, device px
 uniform float u_edgeDir;      // +1 docked at the bottom (centre side = up), −1 docked at the top
 uniform vec2 u_wave;          // seconds, smoothed bass + overall energy
-uniform float u_bands[${BAND_COUNT}];
-uniform int u_count;
+uniform sampler2D u_heights;
 uniform vec2 u_gap;           // room at screen edge and end caps, CSS px
 uniform vec2 u_inward;        // unit vector from dock edge toward screen centre
 uniform vec3 u_amb[3];        // the dock's live ambient palette (cover art), eased; [0] tints highlights
@@ -162,7 +157,7 @@ vec3 clear(vec2 uv) { return texture(u_sharp, u_inner.xy + uv * u_inner.zw).rgb;
 
 float sigma() { return max(u_hoverRadius, 1.0); }
 // Cursor x in canvas-centred device px.
-float cursorX() { return u_hoverX - u_size.x * 0.5; }
+float cursorX() { return u_hoverX - (u_size.x + u_pad.x - u_pad.z) * 0.5; }
 
 // Outward swell of the rim (device px): Gaussian droplet of 8.5px minus a wider Gaussian, so
 // capillary pinches (≈ −1.8px at ±2.5σ) flank it. Motion leans it: the trailing side stretches
@@ -175,32 +170,13 @@ float dropletPx(float x) {
   return u_hoverActive * u_dpr * (13.71 * exp(-0.5 * u2) - 5.21 * exp(-0.125 * u2));
 }
 
-// Monotone cubic Hermite interpolation. Flat tangents at extrema give round
-// crests without overshoot. Resting knots just inside the corners pin the ends.
-float knot(int i) {
-  if (i < 0 || i >= u_count) return 0.0;
-  return u_bands[i];
-}
-
-float tangent(float a, float b) {
-  return a * b > 0.0 ? 2.0 * a * b / (a + b) : 0.0;
-}
-
-float waveHeight(vec2 p, vec2 hp, float r) {
-  vec2 axis = abs(u_inward.yx);
-  float span = max(1.0, dot(hp, axis) - r);
-  float x = clamp(0.5 + 0.5 * dot(p, axis) / span, 0.0, 1.0) * float(u_count + 1);
-  int i = int(x) - 1;
-  float t = fract(x);
-  float a = knot(i-1), b = knot(i), c = knot(i+1), d = knot(i+2);
-  float slope = (1.0-t) * tangent(b-a, c-b) - t * tangent(c-b, d-c);
-  return (mix(b, c, t*t*(3.0-2.0*t)) + t*(1.0-t)*slope) * ${CREST_PX}.0 * u_dpr;
-}
-
 // Move only the inward edge. The hover droplet adds its full displacement.
 float sdPill(vec2 p, vec2 hp, float r) {
   if (u_wave.y > 0.0) {
-    float swell = waveHeight(p, hp, r);
+    vec2 axis = abs(u_inward.yx);
+    float span = max(1.0, dot(hp, axis) - r);
+    float x = clamp(0.5 + 0.5 * dot(p, axis) / span, 0.0, 1.0);
+    float swell = texture(u_heights, vec2((x * 255.0 + 0.5) / 256.0, 0.5)).r * ${CREST_PX}.0 * u_dpr;
     p -= 0.5 * swell * u_inward;
     hp += 0.5 * swell * abs(u_inward);
   }
@@ -220,16 +196,21 @@ float sdPill(vec2 p, vec2 hp, float r) {
 }
 
 void main() {
-  vec2 half_size = u_size * 0.5;
-  vec2 hp = half_size - u_pad;
+  vec2 hp = (u_size - u_pad.xy - u_pad.zw) * 0.5;
   vec2 pill_size = hp * 2.0;
-  vec2 p = v_uv * u_size - half_size;
+  vec2 p = v_uv * u_size - u_pad.xy - hp;
   float r = min(u_radius, min(hp.x, hp.y));
   float d = sdPill(p, hp, r);
 
   // Screen derivatives include the slope of both deformations. Correct the
   // bevel width on steep flanks while keeping the outer halo bounded.
   vec2 gradient = vec2(dFdx(d), dFdy(d));
+  float ds = sdPill(p + vec2(0.0, 2.0 * u_dpr), hp, r);
+  float dsw = sdPill(p + vec2(0.0, 5.0 * u_dpr), hp, r);
+  if (d > 20.0 * u_dpr && dsw > 16.0 * u_dpr && ds > 5.0 * u_dpr) {
+    o = vec4(0.0);
+    return;
+  }
   vec2 n = normalize(gradient + 1e-6);
   float outerD = d;
   d /= max(1.0, length(gradient));
@@ -348,8 +329,6 @@ void main() {
   // Two layers like a real object on a surface: a tight contact shadow for separation and a wide,
   // faint, eased penumbra. The single 0.26 slab read as a grey smudge over white windows.
   // Offset + falloff stay inside the canvas pad even with a full crest and droplet.
-  float ds = sdPill(p + vec2(0.0, 2.0 * u_dpr), hp, r);
-  float dsw = sdPill(p + vec2(0.0, 5.0 * u_dpr), hp, r);
   float contact = 0.13 * (1.0 - smoothstep(-1.0 * u_dpr, 5.0 * u_dpr, ds));
   float penumbra = 1.0 - smoothstep(-4.0 * u_dpr, 16.0 * u_dpr, dsw);
   float shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
@@ -421,6 +400,7 @@ class GlassRenderer {
   bulge = 1;
   gap = 10;
   readonly waves = new MusicWaves();
+  private heights: WebGLTexture;
   private gl: WebGL2RenderingContext;
   private down: WebGLProgram;
   private up: WebGLProgram;
@@ -448,6 +428,8 @@ class GlassRenderer {
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, alpha: true, preserveDrawingBuffer: false });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.gl = gl;
+    this.heights = makeTexture(gl, this.waves.lut.length, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, this.waves.lut.length, 1, 0, gl.RED, gl.FLOAT, null);
     this.down = program(gl, KAWASE_DOWN);
     this.up = program(gl, KAWASE_UP);
     this.gauss = program(gl, GAUSS);
@@ -522,16 +504,18 @@ class GlassRenderer {
 
   /** Last blurred half-res texture (reused by hover-only redraws). */
   private blurred: WebGLTexture | null = null;
-  private blurKey = "";
+  private blurredSeq = -1;
+  private blurPreset?: FrostPreset;
   private frameSeq = 0;
 
   /** Blur when the frame / optics / size changed. False until a frame has been uploaded. */
   prepare(frost: FrostPreset): boolean {
     if (!this.source) return false;
-    const key = `${this.frameSeq}|${frost.levels}|${frost.offset}|${frost.gauss}|${this.srcW}x${this.srcH}`;
-    if (key !== this.blurKey || !this.blurred) {
+    const prev = this.blurPreset;
+    if (!this.blurred || this.blurredSeq !== this.frameSeq || prev?.levels !== frost.levels || prev.offset !== frost.offset || prev.gauss !== frost.gauss) {
       this.blurred = this.blur(frost);
-      this.blurKey = key;
+      this.blurredSeq = this.frameSeq;
+      this.blurPreset = frost;
     }
     return true;
   }
@@ -641,7 +625,8 @@ class GlassRenderer {
     gl.uniform1i(u("u_blur"), 0);
     gl.uniform1i(u("u_sharp"), 1);
     gl.uniform2f(u("u_size"), w, h);
-    gl.uniform2f(u("u_pad"), PAD * dpr, PAD * dpr);
+    const pad = glassPads[edge];
+    gl.uniform4f(u("u_pad"), pad.left * dpr, pad.bottom * dpr, pad.right * dpr, pad.top * dpr);
     gl.uniform1f(u("u_radius"), radiusCss * dpr);
     gl.uniform1f(u("u_dpr"), dpr);
     gl.uniform4f(u("u_tint"), frost.tintRgb[0], frost.tintRgb[1], frost.tintRgb[2], frost.tint);
@@ -653,7 +638,7 @@ class GlassRenderer {
     gl.uniform1f(u("u_vibrancy"), frost.vibrancy);
     gl.uniform1f(u("u_lum"), Math.max(0, lum));
     gl.uniform1f(u("u_hoverActive"), hover.active * this.bulge);
-    gl.uniform1f(u("u_hoverX"), (hover.x + PAD) * dpr);
+    gl.uniform1f(u("u_hoverX"), (hover.x + pad.left) * dpr);
     gl.uniform1f(u("u_hoverY"), hover.y);
     gl.uniform1f(u("u_hoverVel"), hover.vel);
     gl.uniform1f(u("u_hoverRadius"), hover.radius * dpr);
@@ -663,8 +648,12 @@ class GlassRenderer {
     const room = vertical ? window.innerHeight - h / dpr : window.innerWidth - w / dpr;
     gl.uniform2f(u("u_gap"), this.gap, PAD + room / 2);
     gl.uniform2f(u("u_wave"), time, this.waves.strength);
-    gl.uniform1fv(u("u_bands[0]"), this.waves.bands);
-    gl.uniform1i(u("u_count"), this.waves.count);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.heights);
+    if (this.waves.strength > 0) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.waves.lut.length, 1, gl.RED, gl.FLOAT, this.waves.updateLut());
+    }
+    gl.uniform1i(u("u_heights"), 2);
     gl.uniform3fv(u("u_amb[0]"), ambient);
     gl.uniform1f(u("u_ambientMix"), ambientMix);
     gl.uniform1f(u("u_tintFill"), tintFill);
@@ -687,6 +676,7 @@ class GlassRenderer {
     }
     this.chain = [];
     this.chainKey = "";
+    gl.deleteTexture(this.heights);
     if (this.source) gl.deleteTexture(this.source);
     this.source = null;
     this.blurred = null;
@@ -1051,12 +1041,12 @@ export function LiquidGlassCanvas(props: {
   }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.edge, props.edgeGap]);
 
   // The canvas covers the pill's border box (the pill border is transparent while glass is live)
-  // plus PAD on every side, where the droplet, the stretched ends and the drop shadow are drawn.
+  const pad = glassPads[props.edge];
   return (
     <canvas
       ref={canvasRef}
       className="pointer-events-none absolute"
-      style={{ left: -1 - PAD, top: -1 - PAD, width: `calc(100% + ${2 + 2 * PAD}px)`, height: `calc(100% + ${2 + 2 * PAD}px)`, transition: "opacity 220ms ease" }}
+      style={{ left: -1 - pad.left, top: -1 - pad.top, width: `calc(100% + ${2 + pad.left + pad.right}px)`, height: `calc(100% + ${2 + pad.top + pad.bottom}px)`, transition: "opacity 220ms ease" }}
       aria-hidden
     />
   );

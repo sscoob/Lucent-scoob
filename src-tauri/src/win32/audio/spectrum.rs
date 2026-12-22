@@ -46,6 +46,14 @@ impl Analyzer {
         self.cursor = (self.cursor + 1) & (self.samples.len() - 1);
     }
 
+    pub(super) fn silence(&mut self, count: usize) {
+        let n = self.samples.len();
+        let first = count.min(n - self.cursor);
+        self.samples[self.cursor..self.cursor + first].fill((0., 0.));
+        self.samples[..(count - first).min(self.cursor)].fill((0., 0.));
+        self.cursor = (self.cursor + count) & (n - 1);
+    }
+
     pub(super) fn power(&mut self) -> Bands {
         let n = self.samples.len();
         let shift = usize::BITS - n.trailing_zeros();
@@ -144,6 +152,20 @@ mod tests {
             fft.push((v, -v));
         }
         fft.power()
+    }
+
+    #[test]
+    fn silent_packets_wrap_like_samples() {
+        let mut a = Analyzer::new(48000);
+        let mut b = Analyzer::new(48000);
+        for count in [1800, 512, 4800] {
+            a.push((1., 1.));
+            b.push((1., 1.));
+            a.silence(count);
+            for _ in 0..count { b.push((0., 0.)); }
+            assert_eq!(a.samples, b.samples);
+            assert_eq!(a.cursor, b.cursor);
+        }
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub struct MediaState {
     pub source_app: String,
     /// The source is the Liner desktop player (drives the badge and artwork click).
     pub is_liner: bool,
-    pub thumbnail: Option<String>,
+    pub thumbnail: Option<std::sync::Arc<str>>,
     pub can_next: bool,
     pub can_previous: bool,
     /// Seek bar: track length and position at `position_at` (Unix ms); 0 when the player reports no timeline.
@@ -109,6 +109,23 @@ pub struct MediaState {
     pub position_ms: i64,
     pub position_at: i64,
     pub can_seek: bool,
+}
+
+impl MediaState {
+    fn changed(&self, previous: &Self) -> bool {
+        // The seek bar extrapolates playback between timeline updates. Still report seeks.
+        let elapsed = if self.status == "Playing" {
+            self.position_at.saturating_sub(previous.position_at).max(0)
+        } else { 0 };
+        let expected = previous.position_ms.saturating_add(elapsed).min(self.duration_ms);
+        if self.position_ms.abs_diff(expected) > if self.status == "Playing" { 1200 } else { 0 } {
+            return true;
+        }
+        let mut comparable = previous.clone();
+        comparable.position_ms = self.position_ms;
+        comparable.position_at = self.position_at;
+        self != &comparable
+    }
 }
 
 struct Request {
@@ -358,12 +375,12 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 struct Cover {
     source: String,
     key: String,
-    data: Option<String>,
-    /// Re-read until this instant even when `data` is set (title often precedes the cover).
+    data: Option<std::sync::Arc<str>>,
+    /// Retry missing or outgoing art quickly during a track change.
     refresh_until: Instant,
     retry_at: Instant,
     /// Previous track's cover, shown until the new one arrives or the hold expires.
-    carried: Option<(String, Instant)>,
+    carried: Option<(std::sync::Arc<str>, Instant)>,
 }
 
 struct HeldMetadata {
@@ -436,7 +453,7 @@ impl Poller {
         self.windowed.clone().unwrap_or_default()
     }
 
-    fn cover_for(&mut self, session: &GlobalSystemMediaTransportControlsSession, state: &MediaState) -> Option<String> {
+    fn cover_for(&mut self, session: &GlobalSystemMediaTransportControlsSession, state: &MediaState) -> Option<std::sync::Arc<str>> {
         let now = Instant::now();
         let key = format!("{}|{}|{}|{}", state.source_app, state.title, state.artist, state.album);
         let same_track = self.cover.as_ref().is_some_and(|c| c.key == key);
@@ -450,14 +467,13 @@ impl Poller {
             self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, retry_at: now, carried });
         }
         let cover = self.cover.as_mut()?;
-        // A browser can keep the previous (or placeholder) art past the initial refresh window.
-        if now < cover.refresh_until || now >= cover.retry_at {
-            cover.retry_at = now + Duration::from_secs(if cover.data.is_some() { 20 } else { 3 });
+        if cover.data.is_none() && now >= cover.retry_at {
+            cover.retry_at = now + Duration::from_secs(if now < cover.refresh_until { 1 } else { 3 });
             if let Some(fresh) = read_thumbnail(session) {
                 // A cover identical to the carried one is the outgoing track's: not "arrived" yet.
-                let stale = cover.carried.as_ref().is_some_and(|(old, _)| *old == fresh) && now < cover.refresh_until;
+                let stale = cover.carried.as_ref().is_some_and(|(old, _)| old.as_ref() == fresh) && now < cover.refresh_until;
                 if !stale {
-                    cover.data = Some(fresh);
+                    cover.data = Some(fresh.into());
                     cover.carried = None;
                 }
             }
@@ -658,10 +674,10 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             Some(m) => poller.snapshot(m),
             None => MediaState::default(),
         };
-        if last_sent.as_ref() != Some(&state) {
-            if let Some(latest) = LATEST.get() {
-                *latest.lock() = state.clone();
-            }
+        if let Some(latest) = LATEST.get() {
+            *latest.lock() = state.clone();
+        }
+        if last_sent.as_ref().is_none_or(|prev| state.changed(prev)) {
             let mut state = state;
             // An unchanged cover (a data URL, often 50-300 KB) stays out of the event: every timeline or play / pause
             // update re-sent it to each webview, which parsed it on its main thread. `coverKept`: keep the one you have.
@@ -697,6 +713,18 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_drift_skips_events_but_seeks_and_pauses_emit() {
+        let a = MediaState { status: "Playing".into(), position_at: 1000, duration_ms: 60000, ..Default::default() };
+        let mut b = MediaState { position_at: 9000, position_ms: 8030, ..a.clone() };
+        assert!(!b.changed(&a));
+        b.position_ms = 19000;
+        assert!(b.changed(&a));
+        b.status = "Paused".into();
+        b.position_ms = 0;
+        assert!(b.changed(&a));
+    }
 
     #[test]
     fn waves_need_playback_and_a_visible_glass_dock() {

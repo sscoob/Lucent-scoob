@@ -100,7 +100,40 @@ const ORDER = [15, 5, 12, 1, 18, 8, 13, 3, 17, 6, 10, 0, 16, 9, 4, 19, 11, 2, 14
 export const BAND_COUNT = ORDER.length;
 export const CREST_PX = 24;
 
+// CSS pixels. Only the edge facing the desktop needs room for a crest.
+export const PAD = 24;
+const INWARD = PAD + CREST_PX + 8;
+export const glassPads = {
+  bottom: { left: PAD, bottom: PAD, right: PAD, top: INWARD },
+  top: { left: PAD, bottom: INWARD, right: PAD, top: PAD },
+  left: { left: PAD, bottom: PAD, right: INWARD, top: PAD },
+  right: { left: INWARD, bottom: PAD, right: PAD, top: PAD },
+};
+
+function tangent(a: number, b: number) {
+  return a * b > 0 ? 2 * a * b / (a + b) : 0;
+}
+
 export class MusicWaves {
+  readonly lut = new Float32Array(256);
+
+  // Monotone cubic Hermite spline with flat extrema and resting end caps.
+  updateLut() {
+    const n = this.lut.length - 1;
+    for (let j = 0; j <= n; j++) {
+      const x = j * (this.count + 1) / n;
+      const i = Math.floor(x) - 1;
+      const t = x - (i + 1);
+      const a = this.bands[i - 1] ?? 0;
+      const b = i < this.count ? this.bands[i] ?? 0 : 0;
+      const c = i + 1 < this.count ? this.bands[i + 1] : 0;
+      const d = i + 2 < this.count ? this.bands[i + 2] : 0;
+      const slope = (1 - t) * tangent(b - a, c - b) - t * tangent(c - b, d - c);
+      this.lut[j] = b + (c - b) * t * t * (3 - 2 * t) + t * (1 - t) * slope;
+    }
+    return this.lut;
+  }
+
   readonly bands = new Float32Array(BAND_COUNT);
   private readonly target = new Float32Array(BAND_COUNT);
   private at = -Infinity;

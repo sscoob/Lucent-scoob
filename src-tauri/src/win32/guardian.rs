@@ -66,6 +66,8 @@ pub fn spawn() {
         return;
     };
     if !ok {
+        let _ = child.kill();
+        let _ = child.wait();
         super::exit_log("Guardian did not signal readiness");
         return;
     }

@@ -93,6 +93,7 @@ pub(super) struct Loopback {
     format: Format,
     analyzer: Analyzer,
     last_packet: Instant,
+    last_power: [f32; BANDS],
 }
 
 impl Loopback {
@@ -126,12 +127,14 @@ impl Loopback {
                 format,
                 analyzer,
                 last_packet: Instant::now(),
+                last_power: [0.; BANDS],
             })
         }
     }
 
     pub(super) fn read(&mut self) -> windows::core::Result<[f32; BANDS]> {
         let f = &self.format;
+        let mut received = false;
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
@@ -140,9 +143,7 @@ impl Loopback {
                     break;
                 }
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    for _ in 0..count {
-                        self.analyzer.push((0., 0.));
-                    }
+                    self.analyzer.silence(count as usize);
                 } else {
                     // GetBuffer owns count complete frames until the matching ReleaseBuffer.
                     let bytes = std::slice::from_raw_parts(data, count as usize * f.stride);
@@ -151,15 +152,17 @@ impl Loopback {
                     }
                 }
                 self.capture.ReleaseBuffer(count)?;
-                self.last_packet = Instant::now();
+                received = true;
             }
         }
         // An idle render endpoint may stop delivering packets altogether.
-        if self.last_packet.elapsed() > Duration::from_millis(45) {
-            Ok([0.; BANDS])
-        } else {
-            Ok(self.analyzer.power())
+        if received {
+            self.last_packet = Instant::now();
+            self.last_power = self.analyzer.power();
+        } else if self.last_packet.elapsed() > Duration::from_millis(45) {
+            self.last_power = [0.; BANDS];
         }
+        Ok(self.last_power)
     }
 }
 

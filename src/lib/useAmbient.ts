@@ -37,19 +37,22 @@ function sample(src: string): Promise<string[]> {
 }
 
 export function useAmbientColors(enabled: boolean): string[] {
-  const media = useHub((s) => s.media);
+  const status = useHub((s) => s.media.status);
+  const available = useHub((s) => s.media.available);
+  const title = useHub((s) => s.media.title);
+  const thumbnail = useHub((s) => s.media.thumbnail);
   const [sampled, setSampled] = useState<typeof cached>(null);
   const [pausedLong, setPausedLong] = useState(false);
-  const playing = media.status === "Playing";
-  const paused = media.status === "Paused";
-  const cover = enabled && media.available && (playing || paused) ? media.thumbnail : null;
+  const playing = status === "Playing";
+  const paused = status === "Paused";
+  const cover = enabled && available && (playing || paused) ? thumbnail : null;
 
   useEffect(() => {
     setPausedLong(false);
     if (!paused) return;
     const timer = window.setTimeout(() => setPausedLong(true), PAUSE_GRACE_MS);
     return () => window.clearTimeout(timer);
-  }, [paused, media.title]);
+  }, [paused, title]);
 
   useEffect(() => {
     if (!cover) {
@@ -63,7 +66,7 @@ export function useAmbientColors(enabled: boolean): string[] {
     };
   }, [cover]);
 
-  if (!enabled || !media.available || (!playing && (!paused || pausedLong))) return [];
+  if (!enabled || !available || (!playing && (!paused || pausedLong))) return [];
   if (cover && sampled?.src === cover) return sampled.colors;
   return playing ? FALLBACK : [];
 }
