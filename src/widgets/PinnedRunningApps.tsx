@@ -17,7 +17,7 @@ import { Popover } from "../components/ui";
 import { WindowPreviewCard } from "../components/WindowPreviewCard";
 import { getHub, useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
-import { canElevate, errorMessage, ipc, subscribe } from "../lib/ipc";
+import { canElevate, errorMessage, ipc, isExtraDock, subscribe } from "../lib/ipc";
 import { patchSettings, usePreview, useSettings } from "../lib/hooks";
 import { exeKey, moveId, orderApps, stepVolume } from "../lib/dockApps";
 import { pushDragCapture } from "../lib/hitRegions";
@@ -89,7 +89,6 @@ type ScreenRect = [number, number, number, number];
 /** The dock's client origin (physical px) and its real CSS -> physical scale: the client width over
  *  `innerWidth`, never `devicePixelRatio` alone (stale or zoomed on mixed-DPI setups). Bounding rects are
  *  viewport coordinates, so this holds in RTL too. */
-let cachedOrigin: { x: number; y: number; scale: number } | undefined;
 async function screenOrigin(): Promise<{ x: number; y: number; scale: number }> {
   const win = getCurrentWindow();
   const [o, s] = await Promise.all([win.innerPosition(), win.innerSize()]);
@@ -175,7 +174,7 @@ function AppButton(props: {
   /** The icon on screen (physical px): where the genie minimizes to and restores from. */
   const iconRect = async (): Promise<ScreenRect | undefined> => {
     const el = ref.current?.querySelector("[data-mag-icon]");
-    const origin = cachedOrigin ?? await screenOrigin().catch(() => null);
+    const origin = await screenOrigin().catch(() => null);
     return el && origin ? toScreen(el.getBoundingClientRect(), origin) : undefined;
   };
   const activate = (hwnd: number) =>
@@ -184,13 +183,11 @@ function AppButton(props: {
       .catch((e) => onError(errorMessage(e)));
 
   // The click minimizes when this window is in front: its genie snapshot starts on the press.
-  const prepare = (win: (typeof app.windows)[number]) => {
-    if (!win.isMinimized && getHub().settings?.macosWindowAnimation !== false) {
-      void ipc.geniePrepare(win.hwnd).catch(() => undefined);
+  const press = () => {
+    if (app.windows.length === 1 && !app.windows[0].isMinimized && getHub().settings?.macosWindowAnimation !== false) {
+      void ipc.geniePrepare(app.windows[0].hwnd).catch(() => undefined);
     }
   };
-
-  const press = () => { if (app.windows.length === 1) prepare(app.windows[0]); };
 
   // Wheel: this app's own mixer volume. A stopped app keeps the dock's horizontal scroll.
   const [chip, setChip] = useState<number | "none" | null>(null);
@@ -381,7 +378,6 @@ function AppButton(props: {
         {app.windows.map((w) => (
           <button
             key={w.hwnd}
-            onPointerDown={() => prepare(w)}
             className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
             onClick={() => {
               setMenu(false);
@@ -465,8 +461,6 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   dragRef.current = drag;
   const press = useRef<{ x: number; y: number; id: string; started: boolean; release: (() => void) | null } | null>(null);
   const swallowClick = useRef(false);
-  const swallowTimer = useRef(0);
-  useEffect(() => () => window.clearTimeout(swallowTimer.current), []);
   const upRef = useRef<() => void>(() => undefined);
   const shownIds = shown.map((a) => a.id);
   const handlers: DragHandlers = {
@@ -515,8 +509,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       if (!p?.started) return;
       p.release?.();
       swallowClick.current = true;
-      window.clearTimeout(swallowTimer.current);
-      swallowTimer.current = window.setTimeout(() => (swallowClick.current = false), 400);
+      window.setTimeout(() => (swallowClick.current = false), 400);
       const d = dragRef.current;
       setDrag(null);
       if (!d || d.from === d.to) return;
@@ -553,54 +546,38 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   const [relaid, setRelaid] = useState(0);
   useEffect(() => {
     const pill = stripRef.current?.closest(".lb-pill");
-    if (preview || !pill) return;
+    if (preview || isExtraDock || !pill) return;
     let timer = 0;
     const observer = new ResizeObserver(() => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => setRelaid((n) => n + 1), 300);
     });
     observer.observe(pill);
-    const invalidate = () => {
-      cachedOrigin = undefined;
-      setRelaid((n) => n + 1);
-    };
-    const win = getCurrentWindow();
-    const listeners = [win.onMoved(invalidate), win.onScaleChanged(invalidate), win.onResized(invalidate)];
     return () => {
-      for (const off of listeners) void off.then((unlisten) => unlisten()).catch(() => undefined);
       observer.disconnect();
       window.clearTimeout(timer);
     };
   }, [preview]);
   useEffect(() => {
-    if (preview || slidAway) return;
+    if (preview || isExtraDock || slidAway) return;
     let alive = true;
     // Bounding rects include the pill's slide transform: wait for the reveal (460 ms) to settle.
     const timer = window.setTimeout(() => {
       void screenOrigin()
         .then((origin) => {
           if (!alive) return;
-          cachedOrigin = origin;
-          const pill = stripRef.current?.closest(".lb-pill");
-          if (!pill) return;
-          const anchor = toScreen(pill.getBoundingClientRect(), origin);
-          const icons: [number, ScreenRect][] = [];
-          const exeIcons: [string, ScreenRect][] = [];
-          for (const a of genie ? apps : []) {
-            const el = stripRef.current?.querySelector('[data-app-id="' + CSS.escape(a.id) + '"] [data-mag-icon]');
-            if (!el) continue;
-            const rect = toScreen(el.getBoundingClientRect(), origin);
-            for (const w of a.windows) icons.push([w.hwnd, rect]);
-            for (const id of new Set([a.exePath, a.id, a.iconKey, a.launchPath])) {
-              if (id) exeIcons.push([id, rect]);
-            }
-          }
-          const key = JSON.stringify([icons, exeIcons, anchor]);
+          const icons = !genie
+            ? []
+            : apps.flatMap((a) => {
+                const el = document.querySelector(`[data-app-id="${CSS.escape(a.id)}"] [data-mag-icon]`);
+                if (!el) return [];
+                const rect = toScreen(el.getBoundingClientRect(), origin);
+                return a.windows.map((w): [number, ScreenRect] => [w.hwnd, rect]);
+              });
+          const key = JSON.stringify(icons);
           if (key === sentIcons.current) return;
           sentIcons.current = key;
-          void ipc.setDockIconRects(icons, exeIcons, anchor).catch(() => {
-            if (sentIcons.current === key) sentIcons.current = "";
-          });
+          void ipc.setDockIconRects(icons).catch(() => undefined);
         })
         .catch(() => undefined);
     }, 500);
@@ -617,15 +594,12 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   appsRef.current = apps;
   useEffect(() => {
     if (preview) return;
-    const scale = () => cachedOrigin?.scale ?? window.devicePixelRatio;
-    const hit = (p: { x: number; y: number }) => {
-      const el = document.elementFromPoint(p.x / scale(), p.y / scale())?.closest<HTMLElement>("[data-app-id]");
-      return el && stripRef.current?.contains(el) ? el.dataset.appId ?? null : null;
-    };
+    const hit = (p: { x: number; y: number }) =>
+      document.elementFromPoint(p.x / devicePixelRatio, p.y / devicePixelRatio)?.closest<HTMLElement>("[data-app-id]")?.dataset.appId ?? null;
     const onStrip = (p: { x: number; y: number }) => {
       const r = stripRef.current?.getBoundingClientRect();
-      const x = p.x / scale();
-      const y = p.y / scale();
+      const x = p.x / devicePixelRatio;
+      const y = p.y / devicePixelRatio;
       // A little slack: the bar's padding around the icons counts too.
       return !!r && x >= r.left - 24 && x <= r.right + 24 && y >= r.top - 24 && y <= r.bottom + 24;
     };
@@ -661,17 +635,10 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   useEffect(() => {
     let alive = true;
     let pending = false;
-    let queued = false;
-    let refresh = 0;
     const load = () => {
       // No 1.5 s window enumeration while slid away (fullscreen app or auto-hide). `slidAway` re-runs
       // this effect, so the list is read the moment the dock comes back, not up to 1.5 s into view.
-      if (!alive || getHub().fullscreen) return;
-      if (pending) {
-        queued = true;
-        return;
-      }
-      queued = false;
+      if (pending || getHub().fullscreen) return;
       pending = true;
       ipc
         .listApps()
@@ -685,21 +652,14 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           setApps(next);
         })
         .catch((e) => alive && setError(errorMessage(e)))
-        .finally(() => {
-          pending = false;
-          if (queued && alive) load();
-        });
+        .finally(() => (pending = false));
     };
     load();
     const timer = window.setInterval(load, 1500);
-    const off = subscribe("apps:foreground", () => {
-      window.clearTimeout(refresh);
-      refresh = window.setTimeout(load, 60);
-    });
+    const off = subscribe("apps:foreground", () => window.setTimeout(load, 60));
     return () => {
       alive = false;
       window.clearInterval(timer);
-      window.clearTimeout(refresh);
       off();
     };
   }, [preview, reloadKey, slidAway]);

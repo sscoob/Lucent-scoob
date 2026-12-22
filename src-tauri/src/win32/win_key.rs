@@ -86,57 +86,31 @@ const OWN_INPUT: usize = 0x5747_4C53; // "WGLS"
 /// Unassigned key tapped before the dock takes the foreground (Windows lets the sender of the last input do it).
 const VK_MASK: u16 = 0xE8;
 /// Helper -> the dock process's `lucent-winkey` thread: a lone Win press, toggle the menu.
-const WM_ANIMATION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x34;
 const WM_OPEN_SEARCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
+/// Re-register the hook so it is called first again (posted 150 ms after a foreground change).
 const WM_REHOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
-static FOREGROUND_WORKER: OnceCell<std::thread::Thread> = OnceCell::new();
-static ELIGIBLE_PID: AtomicU32 = AtomicU32::new(0);
+/// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
+/// sometimes a few hundred ms late.
+const REHOOK_DELAYS: [u64; 2] = [150, 600];
 
 /// Command-line flag of the helper process: `--lucent-winkey <dock process thread id> <dock hwnd> <dock pid>`.
 pub const WINKEY_FLAG: &str = "--lucent-winkey";
 
-unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
-    if event == windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_DESKTOPSWITCH {
-        WIN_DOWN.store(0, Ordering::Relaxed);
-        WIN_CHORD.store(false, Ordering::Relaxed);
-    }
-    ELIGIBLE_PID.store(0, Ordering::Release);
-    if let Some(worker) = FOREGROUND_WORKER.get() { worker.unpark(); }
-}
-
-fn foreground_pid() -> u32 {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)); }
-    pid
-}
-
-// Coalesce focus bursts. Only a WebView focus boundary needs a delayed rehook.
-fn watch_foreground() {
-    use std::time::{Instant, Duration};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostThreadMessageW};
-    let mut focused = false;
-    let mut due: Option<Instant> = None;
-    loop {
-        let dock = unsafe { GetForegroundWindow() }.0 as isize == DOCK.load(Ordering::Relaxed);
-        if dock != focused {
-            focused = dock;
-            due = Some(Instant::now() + Duration::from_millis(180));
-        }
-        let pid = foreground_pid();
-        if pid != 0 && !native_start_open(pid) && foreground_accepts_input(pid) && pid == foreground_pid() {
-            ELIGIBLE_PID.store(pid, Ordering::Release);
-        }
-        if let Some(at) = due {
-            if Instant::now() < at {
-                std::thread::park_timeout(at.saturating_duration_since(Instant::now()));
-                continue;
+/// Helper: foreground changed. Windows calls the most recently installed low-level keyboard hook first, and a
+/// focused WebView2 (the dock with the Lucent menu open) installs its own, which took the Windows key before ours.
+/// Re-registering ours after each foreground change keeps it first.
+unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let tid = HOOK_THREAD.load(Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("lucent-winkey-rehook".into()).spawn(move || {
+        let mut slept = 0;
+        for at in REHOOK_DELAYS {
+            std::thread::sleep(std::time::Duration::from_millis(at - slept));
+            slept = at;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(tid, WM_REHOOK, WPARAM(0), LPARAM(0));
             }
-            due = None;
-            unsafe { let _ = PostThreadMessageW(HOOK_THREAD.load(Ordering::Relaxed), WM_REHOOK, WPARAM(0), LPARAM(0)); }
         }
-        std::thread::park();
-    }
+    });
 }
 
 /// Dock process: its `lucent-winkey` thread. Helper: the hook thread.
@@ -160,25 +134,19 @@ const VK_ESCAPE: u16 = 0x1B;
 /// Start (`Some(dock)`) or stop (`None`) the helper process. Idempotent; the helper is killed by the thread
 /// that started it, and exits on its own when Lucent does.
 pub fn set_enabled(app: &AppHandle, dock: Option<HWND>) {
-    let raw = dock.map_or(0, |h| h.0 as isize);
-    if DOCK.swap(raw, Ordering::SeqCst) != raw { stop(); }
-    refresh(app);
-}
-
-fn stop() {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-    let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
-    if tid != 0 && tid != HOOK_STARTING {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-pub fn refresh(app: &AppHandle) {
     let _ = APP.set(app.clone());
-    let dock = DOCK.load(Ordering::SeqCst);
-    if dock == 0 && (!super::anim_suppress::enabled() || super::genie::style() == super::genie::Style::Instant) { return stop(); }
+    let Some(dock) = dock else {
+        let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
+        if tid != 0 && tid != HOOK_STARTING {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    };
+    let dock = dock.0 as isize;
+    DOCK.store(dock, Ordering::SeqCst);
     if HOOK_THREAD.compare_exchange(0, HOOK_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
@@ -200,12 +168,8 @@ pub fn refresh(app: &AppHandle) {
         });
         match helper {
             Ok(mut helper) => {
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_ANIMATION {
-                        super::win_events::chord(msg.wParam.0);
-                        continue;
-                    }
-                    if msg.message == WM_OPEN_SEARCH && dock != 0 {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_OPEN_SEARCH {
                         let _ = std::thread::Builder::new().name("lucent-winkey-open".into()).spawn(open_search);
                         continue;
                     }
@@ -231,7 +195,7 @@ pub fn run_helper(args: &[String]) {
     use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_USER,
     };
     let num = |i: usize| args.get(i).and_then(|a| a.parse::<i64>().ok());
@@ -250,18 +214,11 @@ pub fn run_helper(args: &[String]) {
         TARGET_THREAD.store(target as u32, Ordering::SeqCst);
         DOCK.store(dock as isize, Ordering::SeqCst);
         // Out of context: posted to this thread's queue, Lucent's own windows included.
-        let listen = |id| SetWinEventHook(id, id, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
-        let desktops = listen(EVENT_SYSTEM_DESKTOPSWITCH);
-        let events = (dock != 0).then(|| listen(EVENT_SYSTEM_FOREGROUND));
-        if dock != 0 {
-            let Ok(worker) = std::thread::Builder::new().name("lucent-focus".into()).spawn(watch_foreground) else { return };
-            let _ = FOREGROUND_WORKER.set(worker.thread().clone());
-            worker.thread().unpark();
-        }
+        let events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let Ok(mut hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance.into()), 0) else { return };
         // This thread must stay free to answer the hook at once: Windows skips (and then drops) a busy one.
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_REHOOK {
                 // New hook first, then drop the old one: no gap where the key would reach Windows.
                 if let Ok(fresh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance.into()), 0) {
@@ -274,23 +231,7 @@ pub fn run_helper(args: &[String]) {
             DispatchMessageW(&msg);
         }
         let _ = UnhookWindowsHookEx(hook);
-        if let Some(hook) = events { let _ = UnhookWinEvent(hook); }
-        let _ = UnhookWinEvent(desktops);
-    }
-}
-
-// A hint only. The shell owns the chord, including its Show Desktop restore set.
-fn animation_chord(win: u32, vk: u32, shift: bool, other: bool) -> Option<usize> {
-    if win == 0 || other {
-        return None;
-    }
-    match (vk, shift) {
-        (0x44, false) => Some(1),
-        (0x4d, false) => Some(2),
-        (0x4d, true) => Some(3),
-        (0x28, false) => Some(4),
-        (0x25..=0x27, false) => Some(5),
-        _ => None,
+        let _ = UnhookWinEvent(events);
     }
 }
 
@@ -300,21 +241,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
-        let mut state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
-        // A secure desktop can consume the release of a replayed chord.
-        if state.chord && info.flags.0 & LLKHF_INJECTED.0 == 0
-            && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(state.down as i32) } >= 0 {
-            state = WinKey::default();
-        }
+        let state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
+        // Only a fresh Win press asks whether the hook may take over (the checks open a process handle).
         let fresh = info.flags.0 & LLKHF_INJECTED.0 == 0 && is_win && pressed && state.down == 0;
         let take_over = fresh && can_take_over();
         let (next, verdict) = state.event(info.vkCode, pressed, info.flags.0, take_over);
         WIN_DOWN.store(next.down, Ordering::SeqCst);
         WIN_CHORD.store(next.chord, Ordering::SeqCst);
-        if pressed && state.down != 0 && info.flags.0 & LLKHF_INJECTED.0 == 0 && matches!(info.vkCode, 0x44 | 0x4d | 0x25..=0x28) {
-            let held = |key| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0 };
-            if !held(info.vkCode as i32) && let Some(chord) = animation_chord(state.down, info.vkCode, held(0x10), held(0x11) || held(0x12)) {
-                let _ = unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::Relaxed), WM_ANIMATION, WPARAM(chord), LPARAM(0)) };
+        #[cfg(debug_assertions)]
+        if is_win || verdict != Verdict::Pass {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("lucent-winkey-probe.log")) {
+                let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+                let _ = writeln!(f, "{:?} helper vk {:#x} down {pressed} fresh {fresh} take_over {take_over} fg {fg:#x} -> {verdict:?}", std::time::SystemTime::now(), info.vkCode);
             }
         }
         match verdict {
@@ -338,16 +277,24 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 /// Win press can reach the foreground window (UIPI drops input into an elevated one).
 fn can_take_over() -> bool {
     let dock = HWND(DOCK.load(Ordering::SeqCst) as *mut core::ffi::c_void);
-    !dock.0.is_null() && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(dock) }.as_bool()
-        && matches!(ELIGIBLE_PID.load(Ordering::Acquire), pid if pid != 0 && pid == foreground_pid())
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(dock) }.as_bool()
+        && !native_start_open()
+        && foreground_accepts_input()
 }
 
 /// Windows' own Start (opened by a Win press over a fullscreen app, which also brings the dock back) is in front:
 /// that press belongs to Windows, which closes Start, so both menus never show at once.
-fn native_start_open(pid: u32) -> bool {
+fn native_start_open() -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
@@ -373,10 +320,11 @@ mod start_host_tests {
     }
 }
 
-fn foreground_accepts_input(pid: u32) -> bool {
+fn foreground_accepts_input() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     unsafe fn elevated(process: HANDLE) -> Option<bool> {
         let mut token = HANDLE::default();
         unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
@@ -390,6 +338,12 @@ fn foreground_accepts_input(pid: u32) -> bool {
         if elevated(GetCurrentProcess()) == Some(true) {
             return true;
         }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return true; // desktop / Start transition: nothing above us
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
         // An elevated process's token cannot be opened from a normal one: that is the answer too.
         let answer = elevated(process) == Some(false);
@@ -487,25 +441,6 @@ mod tests {
 
     fn run(events: &[(u32, bool)]) -> Vec<Verdict> {
         run_from(&mut WinKey::default(), events)
-    }
-
-    #[test]
-    fn desktop_chords_leave_the_lone_win_toggle_intact() {
-        for (key, shift, id) in [(0x26, false, 5), (0x44, false, 1), (0x4d, false, 2), (0x4d, true, 3), (0x28, false, 4)] {
-            assert_eq!(animation_chord(VK_LWIN, key, shift, false), Some(id));
-            assert_eq!(animation_chord(0, key, shift, false), None);
-            assert_eq!(animation_chord(VK_RWIN, key, shift, true), None);
-            let mut state = WinKey::default();
-            let mut keys = vec![(VK_LWIN, true)];
-            if shift {
-                keys.push((SHIFT, true));
-            }
-            keys.extend([(key, true), (key, false), (VK_LWIN, false)]);
-            let v = run_from(&mut state, &keys);
-            assert!(!v.contains(&Verdict::Toggle));
-            assert_eq!(state, WinKey::default());
-            assert_eq!(state.key(VK_RWIN, true, true).0.key(VK_RWIN, false, true).1, Verdict::Toggle);
-        }
     }
 
     #[test]

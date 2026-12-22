@@ -235,7 +235,6 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
     for window in extra_docks(app) {
         let index: usize = window.label()[5..].parse().unwrap_or(usize::MAX);
         if index == 0 || index > others.len() {
-            super::genie::forget_dock(window.label());
             graphics::dxgi_capture::drop_extra(window.label());
             HIT_REGIONS.lock().remove(window.label());
             OVERLAY_READY.lock().retain(|l| l != window.label());
@@ -1122,7 +1121,7 @@ fn monitor_rect_of(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-pub(crate) fn class_name(hwnd: HWND) -> String {
+fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     from_wide(&buf[..len.max(0) as usize])

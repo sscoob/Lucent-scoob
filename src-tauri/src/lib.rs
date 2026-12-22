@@ -45,7 +45,6 @@ pub struct AppState {
 /// Restore the native taskbar and exit the process.
 pub fn restore_and_quit(app: &AppHandle, reason: &str) {
     win32::exit_log(&format!("quit: {reason}"));
-    win32::anim_suppress::restore();
     win32::win_key::set_enabled(app, None);
     taskbar::restore_for_exit();
     win32::arm_exit_watchdog();
@@ -54,15 +53,11 @@ pub fn restore_and_quit(app: &AppHandle, reason: &str) {
 
 /// Emergency hotkey: native taskbar back, persist "native" mode, dock re-centered on primary/bottom.
 fn emergency_restore(app: &AppHandle) {
-    win32::anim_suppress::restore();
     taskbar::restore();
     let state = app.state::<AppState>();
     {
         let mut settings = state.settings.write();
         settings.taskbar_mode = "native".into();
-        settings.macos_window_animation = false;
-        win32::genie::set_title_bar_hook(false);
-        win32::win_key::refresh(app);
         settings.position = "bottom".into();
         settings.monitor = None;
         settings.monitor_pinned = false;
@@ -150,7 +145,6 @@ pub fn run() {
     storage::db::migrate_legacy_data();
 
     win32::install_crash_guards();
-    win32::anim_suppress::repair_from_persisted();
     taskbar::init();
     win32::guardian::spawn();
 
@@ -381,7 +375,6 @@ pub fn run() {
                 }
                 SentinelEvent::SessionEnding => {
                     win32::exit_log("session ending (logoff / shutdown)");
-                    win32::anim_suppress::restore();
                     taskbar::restore();
                 }
                 SentinelEvent::CloseRequested => restore_and_quit(&sentinel_handle, "WM_CLOSE on the sentinel (graceful taskkill)"),
@@ -412,7 +405,8 @@ pub fn run() {
                 }
             }));
 
-            win32::genie::configure(&handle, &settings);
+            win32::genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
+            win32::genie::set_title_bar_hook(settings.macos_window_animation);
             win32::os::set_eco_setting(settings.eco_mode);
             window_manager::start_hit_testing();
             window_manager::start_fullscreen_watch(handle.clone());
@@ -450,7 +444,6 @@ pub fn run() {
 
     app.run(|_app, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
-            win32::anim_suppress::restore();
             if matches!(event, RunEvent::Exit) {
                 win32::exit_log("run loop exit");
                 // Global hooks go before the process: each is removed on the thread that set it.
@@ -463,7 +456,6 @@ pub fn run() {
         }
     });
 
-    win32::anim_suppress::restore();
     taskbar::restore();
     runtime.shutdown_background();
     drop(instance_guard);

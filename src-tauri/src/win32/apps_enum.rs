@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON, GW_OWNER,
     GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICONINFO, IsIconic,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, SwitchToThisWindow, WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR};
@@ -200,7 +200,7 @@ pub fn window_title(hwnd: HWND) -> String {
     }
 }
 
-pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
+fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     unsafe {
         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32)
@@ -250,7 +250,7 @@ fn resolve_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
 }
 
 /// Application User Model ID of a packaged process (None for classic desktop apps). Windows 8+.
-pub(crate) fn process_aumid(pid: u32) -> Option<String> {
+fn process_aumid(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     unsafe {
@@ -277,7 +277,7 @@ const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 
 /// The AUMID a window set for itself, e.g. `Chrome._crx_<id>` for a Chromium web app. Needs COM on this thread.
-pub(crate) fn window_aumid(hwnd: HWND) -> Option<String> {
+fn window_aumid(hwnd: HWND) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -1034,19 +1034,28 @@ pub fn genie_prepare(hwnd_raw: i64) {
 /// Taskbar semantics: focused -> minimize, minimized -> restore + focus, background -> focus.
 /// With `icon` (the dock icon's screen rect), minimize / restore run the genie animation.
 pub fn activate_window(hwnd_raw: i64, icon: Option<[i32; 4]>) -> Result<(), String> {
+    use windows::Win32::Foundation::RECT;
     let hwnd = HWND(hwnd_raw as isize as *mut core::ffi::c_void);
-    let icon = icon.and_then(super::genie::screen_rect);
+    let icon = icon.map(|[left, top, right, bottom]| RECT { left, top, right, bottom }).filter(|r| r.right > r.left && r.bottom > r.top);
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return Err("window no longer exists".into());
         }
         let last_external = sentinel::last_external_foreground();
-        let pending = super::motion::direction(hwnd);
-        if pending.map_or_else(|| IsIconic(hwnd).as_bool(), |restoring| !restoring) {
+        if IsIconic(hwnd).as_bool() {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            super::genie::restore(hwnd, icon);
-        } else if pending.is_some() || last_external == hwnd.0 as isize {
-            super::genie::minimize(hwnd, icon);
+            match icon {
+                Some(r) => super::genie::restore(hwnd, r, focus),
+                None => {
+                    super::genie::restore_window(hwnd);
+                    focus(hwnd);
+                }
+            }
+        } else if last_external == hwnd.0 as isize {
+            match icon {
+                Some(r) => super::genie::minimize(hwnd, r),
+                None => super::genie::minimize_window(hwnd),
+            }
         } else {
             focus(hwnd);
         }
@@ -1387,7 +1396,8 @@ fn activate_packaged(aumid: &str) -> windows::core::Result<u32> {
 }
 
 /// Restore + focus a visible top-level window whose process is `exe`. False when there is none, or
-/// when the target represents a folder or web app.
+/// when Windows refused to restore it (an elevated window): the caller then relaunches, and the
+/// app's own single-instance logic surfaces it.
 fn surface_existing(exe: &str) -> bool {
     // Every folder window is explorer.exe: "open File Explorer" must not just focus one of them.
     if Path::new(exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
@@ -1397,7 +1407,15 @@ fn surface_existing(exe: &str) -> bool {
     let Some(window) = enumerate_windows().into_iter().find(|w| w.app_id.is_none() && w.exe.eq_ignore_ascii_case(exe)) else {
         return false;
     };
-    super::genie::focus(window.hwnd);
+    unsafe {
+        if IsIconic(window.hwnd).as_bool() {
+            let _ = ShowWindow(window.hwnd, SW_RESTORE);
+            if IsIconic(window.hwnd).as_bool() {
+                return false;
+            }
+        }
+    }
+    focus(window.hwnd);
     true
 }
 

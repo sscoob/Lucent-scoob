@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowRect, IsWindowVisible,
+    EnumWindows, GW_OWNER, GetWindow, GetWindowRect, IsIconic, IsWindowVisible, SW_RESTORE, ShowWindow,
 };
 use windows::core::BOOL;
 
@@ -176,7 +176,12 @@ pub fn focus_or_launch() -> Result<OpenOutcome, String> {
     let all = windows();
     if let Some(window) = main_window(&all) {
         let hwnd = HWND(window.hwnd as *mut core::ffi::c_void);
-        super::genie::focus(hwnd);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        apps_enum::focus(hwnd);
         return Ok(OpenOutcome::Focused);
     }
     let target = all

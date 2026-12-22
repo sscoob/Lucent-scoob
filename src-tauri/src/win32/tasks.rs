@@ -5,10 +5,10 @@
 //! Every action only touches a window the dock currently lists (`window_previews::listed`).
 
 use serde::Serialize;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsHungAppWindow, IsZoomed, SC_MAXIMIZE, SC_RESTORE};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsHungAppWindow, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::recent::RecentItem;
@@ -18,7 +18,7 @@ fn hwnd_of(raw: i64) -> HWND {
     HWND(raw as isize as *mut core::ffi::c_void)
 }
 
-/// "minimize" | "restore" | "maximize" (toggles back to restored when already maximized). WM_SYSCOMMAND passes UIPI,
+/// "minimize" | "maximize" (toggles back to restored when already maximized). WM_SYSCOMMAND passes UIPI,
 /// so elevated windows (Task Manager) obey too.
 pub fn window_command(hwnd: i64, action: &str) -> Result<(), String> {
     if !window_previews::listed(hwnd) {
@@ -26,20 +26,12 @@ pub fn window_command(hwnd: i64, action: &str) -> Result<(), String> {
     }
     let h = hwnd_of(hwnd);
     let command = match action {
-        "minimize" => {
-            super::genie::minimize(h, None);
-            return Ok(());
-        }
-        "restore" if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() } => {
-            super::genie::restore(h, None);
-            return Ok(());
-        }
-        "restore" => SC_RESTORE,
+        "minimize" => SC_MINIMIZE,
         "maximize" if unsafe { IsZoomed(h).as_bool() } => SC_RESTORE,
         "maximize" => SC_MAXIMIZE,
         _ => return Err(format!("unknown window action '{action}'")),
     };
-    super::genie::resize(h, command)
+    unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)) }.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

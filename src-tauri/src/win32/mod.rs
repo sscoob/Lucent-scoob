@@ -1,5 +1,3 @@
-pub mod anim_suppress;
-pub mod win_events;
 pub mod app_search;
 pub mod appbar;
 pub mod bluetooth;
@@ -18,7 +16,6 @@ pub mod guardian;
 pub mod liner;
 pub mod media_smtc;
 pub mod memory;
-mod motion;
 pub mod microphone;
 pub mod os;
 pub mod power;
@@ -78,7 +75,6 @@ pub fn exit_log(reason: &str) {
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     exit_log(&format!("console control event {ctrl_type}"));
-    anim_suppress::restore();
     taskbar::restore();
     // FALSE: let the default handler terminate the process after we restored.
     BOOL(0)
@@ -90,7 +86,6 @@ pub fn install_crash_guards() {
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         exit_log(&format!("panic on thread {}: {info}", thread.name().unwrap_or("?")));
-        anim_suppress::restore();
         taskbar::restore();
         previous(info);
     }));
@@ -114,7 +109,6 @@ pub fn arm_exit_watchdog() {
     }
     let _ = std::thread::Builder::new().name("lucent-exit-watchdog".into()).spawn(|| {
         std::thread::sleep(EXIT_GRACE);
-        anim_suppress::restore();
         taskbar::restore();
         unsafe {
             let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);

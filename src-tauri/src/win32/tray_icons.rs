@@ -677,7 +677,6 @@ fn windows_of(pids: &HashSet<u32>) -> Vec<ProcWindow> {
 }
 
 fn bring_to_front(w: &ProcWindow) {
-    if w.iconic && w.visible { return super::genie::restore(w.hwnd, None); }
     unsafe {
         if !w.visible {
             let _ = ShowWindow(w.hwnd, SW_SHOW);

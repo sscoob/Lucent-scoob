@@ -58,10 +58,15 @@ fn state_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("taskbar_state.json"))
 }
 
-fn persist_original(state: u32) -> bool {
-    if MODIFIED.load(Ordering::SeqCst) && read_persisted() == Some(state) { return true; }
-    let (Some(path), Ok(json)) = (state_file(), serde_json::to_vec(&PersistedState { original_state: state })) else { return false };
-    super::guardian::persist(&path, &json)
+fn persist_original(state: u32) {
+    if let Some(path) = state_file() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string(&PersistedState { original_state: state }) {
+            let _ = std::fs::write(path, json);
+        }
+    }
 }
 
 fn clear_persisted() {
@@ -216,7 +221,7 @@ fn capture_original_once() -> u32 {
 }
 
 pub fn apply(mode: TaskbarMode) {
-    if (!super::guardian::ready() || QUITTING.load(Ordering::SeqCst)) && mode != TaskbarMode::Native {
+    if QUITTING.load(Ordering::SeqCst) && mode != TaskbarMode::Native {
         return;
     }
     match mode {
@@ -226,7 +231,7 @@ pub fn apply(mode: TaskbarMode) {
         }
         TaskbarMode::AutoHide => {
             let original = capture_original_once();
-            if !persist_original(original) { return; }
+            persist_original(original);
             MODIFIED.store(true, Ordering::SeqCst);
             CURRENT_MODE.store(1, Ordering::SeqCst);
             show_all();
@@ -234,7 +239,7 @@ pub fn apply(mode: TaskbarMode) {
         }
         TaskbarMode::CompletelyHidden => {
             let original = capture_original_once();
-            if !persist_original(original) { return; }
+            persist_original(original);
             MODIFIED.store(true, Ordering::SeqCst);
             CURRENT_MODE.store(2, Ordering::SeqCst);
             change_state(ABS_AUTOHIDE | (original & ABS_ALWAYSONTOP), false);

@@ -48,11 +48,6 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     *state.settings.write() = settings.clone();
     audio::refresh_music();
     crate::diagnostics::settings_saved(&previous, &settings);
-    if previous.macos_window_animation != settings.macos_window_animation
-        || (settings.macos_window_animation && previous.window_animation_style != settings.window_animation_style)
-    {
-        crate::win32::genie::configure(&app, &settings);
-    }
 
     if previous.taskbar_mode != settings.taskbar_mode {
         taskbar::apply(TaskbarMode::parse(&settings.taskbar_mode));
@@ -79,8 +74,8 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     if previous.language != settings.language {
         crate::refresh_tray_language(&app, &settings.language);
     }
-    crate::win32::genie::set_edge(&settings.position);
     crate::win32::genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
+    crate::win32::genie::set_title_bar_hook(settings.macos_window_animation);
     if !settings.win_key_search && !settings.win_key_menu {
         crate::win32::win_key::set_enabled(&app, None); // never wait on the dock to give Start back
     }
@@ -374,10 +369,11 @@ pub async fn get_app_icon(key: String) -> Result<Option<String>, String> {
 
 /// The dock's app icons on screen, one entry per listed window (title-bar minimize genie target).
 #[tauri::command]
-pub fn set_dock_icon_rects(window: WebviewWindow, icons: Vec<(i64, [i32; 4])>, exe_icons: Vec<(String, [i32; 4])>, anchor: [i32; 4]) {
-    if window_manager::is_dock_label(window.label()) {
-        crate::win32::genie::set_icon_rects(window.label(), icons, exe_icons, anchor);
-    }
+pub fn set_dock_icon_rects(icons: Vec<(i64, [i32; 4])>) {
+    use windows::Win32::Foundation::RECT;
+    crate::win32::genie::set_icon_rects(
+        icons.into_iter().map(|(hwnd, [left, top, right, bottom])| (hwnd as isize, RECT { left, top, right, bottom })).filter(|(_, r)| r.right > r.left && r.bottom > r.top),
+    );
 }
 
 /// `icon`: the dock icon's screen rect [left, top, right, bottom] (physical px) for the genie animation.
