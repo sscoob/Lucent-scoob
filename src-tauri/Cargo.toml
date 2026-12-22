@@ -38,7 +38,6 @@ windows-core = "0.62.2"
 # Already pulled in by `windows` (not re-exported there): IIterable for WinRT queries.
 windows-collections = "0.3.2"
 tauri-plugin-notification = "2"
-tauri-plugin-updater = "2"
 
 
 # Standard size profile (https://tauri.app/concept/size/#cargo-configuration): no packer, no custom

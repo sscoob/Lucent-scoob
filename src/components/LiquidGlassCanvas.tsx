@@ -1,7 +1,7 @@
 // WebGL2 liquid glass: the live desktop behind the dock seen through a curved, refracting capsule.
 //
 // Pipeline (renders only when a new backdrop frame arrives, the canvas resizes, the optics change,
-// the cursor moves over the dock or the adaptive luminance is still easing, never on an idle rAF
+// the cursor moves, music waves play or the adaptive luminance is still easing, never on an idle rAF
 // loop, so a static desktop costs zero GPU work):
 //   upload  glass://capture BGRA  ->  source texture (swizzled to RGB in the first pass)
 //           The live capture includes a 64px margin around the pill (X-Inner says where the pill
@@ -34,6 +34,8 @@ import { useEffect, useRef, useState } from "react";
 import { brightDiffusion, type FrostPreset } from "../engine/ThemeEngine";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isExtraDock, subscribe } from "../lib/ipc";
+import type { DockPosition } from "../types/lucent";
+import { waveStrength } from "../lib/ambient";
 import { MAG_HEADROOM, getGlassHover, onGlassHover } from "../lib/magnify";
 
 /** Transparent CSS px around the pill inside the canvas: bulge, stretch and drop shadow room. */
@@ -132,6 +134,8 @@ uniform float u_hoverY;       // −1 at the screen-edge rim .. +1 at the screen
 uniform float u_hoverVel;     // CSS px/s
 uniform float u_hoverRadius;  // droplet sigma, device px
 uniform float u_edgeDir;      // +1 docked at the bottom (centre side = up), −1 docked at the top
+uniform vec2 u_wave;          // seconds, smoothed output strength (zero when disabled)
+uniform vec2 u_inward;        // unit vector from dock edge toward screen centre
 uniform vec3 u_amb[3];        // the dock's live ambient palette (cover art), eased; [0] tints highlights
 #define u_ambient u_amb[0]
 uniform float u_ambientMix;   // 0 neutral white highlights .. 1 tinted by u_ambient
@@ -169,6 +173,20 @@ float dropletPx(float x) {
 
 // The capsule deformed by the droplet. hp = resting half extents.
 float sdPill(vec2 p, vec2 hp, float r) {
+  // Move only the inward rim. Taper before the corners and keep the full hover droplet.
+  if (u_wave.y > 0.0) {
+    vec2 axis = abs(u_inward.yx);
+    float x = dot(p, axis) / u_dpr;
+    float span = dot(hp, axis) / u_dpr;
+    float taper = smoothstep(0.0, min(span, 56.0), span - abs(x));
+    float t = u_wave.x;
+    float crest = 0.5 + 0.28 * sin(x * 0.029 - t * 3.4)
+                      + 0.14 * sin(x * 0.047 + t * 4.1)
+                      + 0.08 * sin(x * 0.073 - t * 5.6);
+    float swell = taper * u_wave.y * (1.0 + 8.0 * crest * crest) * u_dpr;
+    p -= 0.5 * swell * u_inward;
+    hp += 0.5 * swell * abs(u_inward);
+  }
   float b = dropletPx(p.x);
   float riding = smoothstep(0.1, 0.9, -u_hoverY);   // cursor near the screen-edge rim
   float bc = b * (1.0 - 0.25 * riding);
@@ -308,9 +326,10 @@ void main() {
   float penumbra = 1.0 - smoothstep(-4.0 * u_dpr, 16.0 * u_dpr, dsw);
   float shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
   // Music glow around the deformed capsule (replaces the rectangular CSS box-shadow).
-  float glow = 0.55 * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, d));
+  float glow = (0.55 + 0.10 * u_wave.y) * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, d));
+  vec3 halo = mix(u_ambient, sweep, 1.0 - u_tintFill);
   float outA = shadow + glow - shadow * glow;
-  o = vec4(clamp(col, 0.0, 1.0) * alpha + (1.0 - alpha) * glow * u_ambient, alpha + (1.0 - alpha) * outA);
+  o = vec4(clamp(col, 0.0, 1.0) * alpha + (1.0 - alpha) * glow * halo, alpha + (1.0 - alpha) * outA);
 }`;
 
 interface Target {
@@ -564,7 +583,7 @@ class GlassRenderer {
   }
 
   /** Composite pass only (hover animation, optics, radius, luminance / ambient easing). */
-  composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number): boolean {
+  composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number, strength: number): boolean {
     const gl = this.gl;
     const input = this.blurred;
     const w = this.canvas.width;
@@ -603,7 +622,9 @@ class GlassRenderer {
     gl.uniform1f(u("u_hoverY"), hover.y);
     gl.uniform1f(u("u_hoverVel"), hover.vel);
     gl.uniform1f(u("u_hoverRadius"), hover.radius * dpr);
-    gl.uniform1f(u("u_edgeDir"), hover.edge === "top" ? -1 : 1);
+    gl.uniform1f(u("u_edgeDir"), edge === "top" ? -1 : 1);
+    gl.uniform2f(u("u_inward"), edge === "left" ? 1 : edge === "right" ? -1 : 0, edge === "bottom" ? 1 : edge === "top" ? -1 : 0);
+    gl.uniform2f(u("u_wave"), time, strength);
     gl.uniform3fv(u("u_amb[0]"), ambient);
     gl.uniform1f(u("u_ambientMix"), ambientMix);
     gl.uniform1f(u("u_tintFill"), tintFill);
@@ -712,13 +733,22 @@ export function LiquidGlassCanvas(props: {
   tintFill?: number;
   /** « Effet de bulle » (default on). */
   bulge?: boolean;
+  waves: boolean;
+  edge: DockPosition;
   /** Solid themes (Pure OLED, Frost White, Obsidian): a flat colour replaces the desktop capture. */
   solid?: string;
+  /** A missing first desktop snapshot must not disable music indefinitely. */
+  fallback: boolean;
   onActiveChange: (active: boolean) => void;
 }) {
   const { radius, frost, ambient, onActiveChange, solid } = props;
   const bulgeRef = useRef(props.bulge ?? true);
   bulgeRef.current = props.bulge ?? true;
+  const edgeRef = useRef(props.edge);
+  edgeRef.current = props.edge;
+  const wavesRef = useRef(props.waves);
+  wavesRef.current = props.waves;
+  const meter = useRef({ peak: 0, at: -Infinity });
   const solidRef = useRef(solid);
   solidRef.current = solid;
   const rendererRef = useRef<GlassRenderer | null>(null);
@@ -760,6 +790,7 @@ export function LiquidGlassCanvas(props: {
     let fetched = -1;
     let hasFrame = false;
     let raf = 0;
+    let waveTimer = 0;
     let lum = -1;
     let easedAt = 0;
     let lumCss = "";
@@ -768,6 +799,7 @@ export function LiquidGlassCanvas(props: {
     const amb = [1, 1, 1, 1, 1, 1, 1, 1, 1];
     let ambMix = 0;
     let tintMix = 0;
+    let strength = 0;
 
     const host = canvas.parentElement;
     const mirrorLuminance = () => {
@@ -786,6 +818,7 @@ export function LiquidGlassCanvas(props: {
 
     const draw = (now: number) => {
       raf = 0;
+      window.clearTimeout(waveTimer);
       if (disposed || lost) return;
       // More diffusion over bright backdrops (from the eased luminance), in 0.1 steps so the cached
       // blur pyramid is rebuilt at most ~10 times while the luminance eases.
@@ -807,14 +840,19 @@ export function LiquidGlassCanvas(props: {
         ambMix += ((goal ? 1 : 0) - ambMix) * a;
         const tintGoal = goal ? tintRef.current : 0;
         tintMix += (tintGoal - tintMix) * a;
-        ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix);
+        const { peak, at } = meter.current;
+        strength = wavesRef.current ? waveStrength(strength, peak, now - at, dt) : 0;
+        ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000, strength);
         mirrorLuminance();
         // Keep easing (composite-only frames, ~1 s at most).
         const easing =
           Math.abs(target - lum) > 0.004 ||
           Math.abs(inkGoal - ink) > 0.002 || Math.abs((goal ? 1 : 0) - ambMix) > 0.004 || Math.abs(tintGoal - tintMix) > 0.004 || (goal !== null && goal.some((v, i) => Math.abs(v - amb[i]) > 0.004));
         if (easing) scheduleDraw();
-        else easedAt = 0;
+        else if (wavesRef.current) {
+          // Limit music-only frames on high-refresh monitors. Hover and desktop frames can still preempt.
+          waveTimer = window.setTimeout(scheduleDraw, 12);
+        } else easedAt = 0;
       }
       if (ok !== hasFrame) {
         hasFrame = ok;
@@ -845,6 +883,7 @@ export function LiquidGlassCanvas(props: {
         }
         fetched = seq;
       } catch (err) {
+        fetched = seq; // Wait for the next frame instead of spinning on a failed request.
         console.warn("[lucent] glass frame fetch failed", err);
       } finally {
         inflight = false;
@@ -879,6 +918,7 @@ export function LiquidGlassCanvas(props: {
     const onLost = (e: Event) => {
       e.preventDefault();
       lost = true;
+      window.clearTimeout(waveTimer);
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
       if (hasFrame) {
@@ -906,6 +946,7 @@ export function LiquidGlassCanvas(props: {
 
     return () => {
       disposed = true;
+      window.clearTimeout(waveTimer);
       redraw.current = null;
       rendererRef.current = null;
       off();
@@ -926,8 +967,10 @@ export function LiquidGlassCanvas(props: {
   // Solid source: a small flat frame of the theme's surface colour (BGRA, like the capture).
   useEffect(() => {
     const renderer = rendererRef.current;
-    if (!solid || !renderer) return;
-    const [r, g, b] = cssRgb(solid);
+    if (!renderer) return;
+    // Keep listening for capture frames. The first real upload replaces this provisional surface.
+    if (!solid && (!props.fallback || renderer.luminance >= 0)) return;
+    const [r, g, b] = cssRgb(solid ?? "#16161a");
     renderer.body = [r, g, b];
     const w = 32;
     const h = 16;
@@ -940,13 +983,21 @@ export function LiquidGlassCanvas(props: {
     }
     renderer.upload(w, h, px, [0, 0, w, h]);
     redraw.current?.();
-  }, [solid, generation]);
+  }, [solid, generation, props.fallback]);
+
+  useEffect(() => {
+    if (!props.waves) return;
+    meter.current = { peak: 0, at: -Infinity };
+    return subscribe("media:peak", (peak) => {
+      meter.current = { peak, at: performance.now() };
+    });
+  }, [props.waves]);
 
   // Slider / theme / radius / ambient / bulge changes re-composite the frame already on the GPU.
   useEffect(() => {
     ambientRef.current = ambient.length ? [0, 1, 2].flatMap((i) => cssRgb(ambient[i] ?? ambient[0])) : null;
     redraw.current?.();
-  }, [frost, radius, ambient.join("|"), tintFill, props.bulge]);
+  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.edge]);
 
   // The canvas covers the pill's border box (the pill border is transparent while glass is live)
   // plus PAD on every side, where the droplet, the stretched ends and the drop shadow are drawn.

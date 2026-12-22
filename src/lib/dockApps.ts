@@ -7,7 +7,7 @@ export type AppVolumeStep = (typeof APP_VOLUME_STEPS)[number];
 /** Executable key shared by window lists, audio sessions and SMTC ids: "C:\x\Spotify.exe" -> "spotify". */
 export function exeKey(name: string): string {
   const base = (name.split("!").pop() ?? name).split(/[\\/]/).pop() ?? "";
-  return base.toLowerCase().replace(/\.exe$/, "");
+  return base.toLowerCase().split("._crx_")[0].replace(/\.exe$/, "");
 }
 
 /** One wheel notch: up = louder. An unknown step falls back to 5; the result stays in 0..100. */

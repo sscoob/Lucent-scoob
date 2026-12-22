@@ -229,13 +229,15 @@ export function DockContainer() {
   const liveHere = !isExtraDock || ((settings?.glassAllMonitors ?? false) && !(settings?.captureVisible ?? false));
   const solid = theme.usesGlassShader && liveHere ? undefined : theme.surface;
   const music = useAmbientColors(settings?.musicAmbiance ?? false);
+  const playing = useHub((s) => s.media.available && s.media.status === "Playing");
+  const waves = theme.usesGlassShader && bulgeOn && !!settings?.musicAmbiance && playing && !fullscreen && !settings.ecoMode;
   // Pure OLED Black and the app-icon themes: the shader keeps the bulge but paints the bar flat in theme.surface
   // (the icon's tile colour), with no tint, rim, glint or haze that would shift it.
   const flat = theme.id === "black" || APP_ICON_THEMES.includes(theme.id);
   // Cover-art colours while music plays (Ambiance Musique), the chosen glass tint otherwise.
   // Flat themes take no glass tint; with Ambiance Musique the cover colours glow over their tile (CSS .lb-ambient),
   // the shader still paints the tile flat.
-  const ambient = flat ? (music.length > 0 ? music : GLASS_TINTS.clear) : music.length > 0 ? music : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
+  const ambient = music.length ? music : flat ? GLASS_TINTS.clear : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
   // Inverted on purpose (user request): the slider at 50 % gives the 200 % effect and the reverse; the label is unchanged.
   const refraction = 1 / Math.min(2, Math.max(0.5, settings?.glassRefraction ?? 1));
   const frost = useMemo(() => {
@@ -284,7 +286,7 @@ export function DockContainer() {
   // ------------------------------------------------------------ liquid glass capture rect
 
   useEffect(() => {
-    if (!glass || !liveHere) return;
+    if (!theme.usesGlassShader || clear || !liveHere || fullscreen) return;
     const pill = pillRef.current;
     if (!pill) return;
     let sent: number[] | null = null;
@@ -318,7 +320,7 @@ export function DockContainer() {
       off();
       window.clearInterval(t);
     };
-  }, [glass, liveHere, position, settings?.size]);
+  }, [theme.usesGlassShader, clear, liveHere, fullscreen, position, settings?.size]);
 
   // ------------------------------------------------------------ strip edge fade
 
@@ -715,6 +717,7 @@ export function DockContainer() {
         data-outline={settings?.barOutline === false ? "off" : undefined}
         data-ambient={ambient.length > 0 ? "on" : "off"}
         data-glass={glass && glassActive ? (solid ? "solid" : "live") : undefined}
+        data-glass-ambient={glass && glassActive && !flat ? "shader" : undefined}
         style={pillStyle}
         onWheel={onWheel}
         onPointerDown={onPointerDown}
@@ -728,10 +731,13 @@ export function DockContainer() {
             key={solid ? "solid" : "live"}
             radius={dockRadius}
             frost={frost}
-            ambient={flat ? GLASS_TINTS.clear : solid ? music : ambient}
+            ambient={flat ? GLASS_TINTS.clear : ambient}
+            waves={waves}
+            edge={position}
             tintFill={music.length > 0 ? 0 : 1}
             bulge={bulgeOn}
             solid={solid}
+            fallback={frameLate && waves}
             onActiveChange={setGlassActive}
           />
         )}

@@ -664,11 +664,11 @@ html[data-hidden="true"] *::after {
   /* The white type keeps its soft shadow; dark ink needs none. */
   text-shadow: 0 1px 3px rgb(0 0 0 / calc(0.65 * (1 - var(--glass-contrast-boost, 0))));
 }
-.lb-pill[data-glass="live"][data-ambient="on"]:not(.lb-clear) {
+.lb-pill[data-glass-ambient="shader"][data-ambient="on"]:not(.lb-clear) {
   /* The shader draws the music tint and glow inside / around the deformed capsule. */
   box-shadow: none;
 }
-.lb-pill[data-glass="live"] .lb-ambient {
+.lb-pill[data-glass-ambient="shader"] .lb-ambient {
   display: none;
 }
 .lb-pill[data-glass="live"] svg {

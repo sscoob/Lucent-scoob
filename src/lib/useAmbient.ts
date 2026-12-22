@@ -1,11 +1,11 @@
 // Ambiance Musique colors for the dock: the playing track's cover sampled on an offscreen canvas.
-// Empty (neutral look) when the mode is off, nothing plays, the cover is missing or colorless, or
-// playback has been paused for longer than PAUSE_GRACE_MS.
+// Missing, unreadable or neutral art gets a fallback while playing, never a blank dock.
 
 import { useEffect, useState } from "react";
 import { useHub } from "../engine/DataHub";
-import { dominantColors, oklchCss } from "./ambient";
+import { dominantColors, musicPalette } from "./ambient";
 
+const FALLBACK = musicPalette([]);
 const SAMPLE = 32;
 const PAUSE_GRACE_MS = 30_000;
 /** Last cover -> colors, so the same track never re-samples. */
@@ -15,25 +15,30 @@ function sample(src: string): Promise<string[]> {
   if (cached?.src === src) return Promise.resolve(cached.colors);
   return new Promise((resolve) => {
     const img = new Image();
+    if (/^https?:/i.test(src)) img.crossOrigin = "anonymous";
     img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = SAMPLE;
-      canvas.height = SAMPLE;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return resolve([]);
-      ctx.drawImage(img, 0, 0, SAMPLE, SAMPLE);
-      const colors = dominantColors(ctx.getImageData(0, 0, SAMPLE, SAMPLE).data).map(oklchCss);
-      cached = { src, colors };
-      resolve(colors);
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = SAMPLE;
+        canvas.height = SAMPLE;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return resolve(FALLBACK);
+        ctx.drawImage(img, 0, 0, SAMPLE, SAMPLE);
+        const colors = musicPalette(dominantColors(ctx.getImageData(0, 0, SAMPLE, SAMPLE).data));
+        cached = { src, colors };
+        resolve(colors);
+      } catch {
+        resolve(FALLBACK); // A tainted canvas throws on readback.
+      }
     };
-    img.onerror = () => resolve([]);
+    img.onerror = () => resolve(FALLBACK);
     img.src = src;
   });
 }
 
 export function useAmbientColors(enabled: boolean): string[] {
   const media = useHub((s) => s.media);
-  const [colors, setColors] = useState<string[]>([]);
+  const [sampled, setSampled] = useState<typeof cached>(null);
   const [pausedLong, setPausedLong] = useState(false);
   const playing = media.status === "Playing";
   const paused = media.status === "Paused";
@@ -48,15 +53,17 @@ export function useAmbientColors(enabled: boolean): string[] {
 
   useEffect(() => {
     if (!cover) {
-      setColors([]);
+      setSampled(null);
       return;
     }
     let alive = true;
-    void sample(cover).then((c) => alive && setColors(c));
+    void sample(cover).then((colors) => alive && setSampled({ src: cover, colors }));
     return () => {
       alive = false;
     };
   }, [cover]);
 
-  return pausedLong ? [] : colors;
+  if (!enabled || !media.available || (!playing && (!paused || pausedLong))) return [];
+  if (cover && sampled?.src === cover) return sampled.colors;
+  return playing ? FALLBACK : [];
 }

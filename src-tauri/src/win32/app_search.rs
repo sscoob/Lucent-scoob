@@ -832,15 +832,20 @@ mod tests {
 mod control_panel_probe {
     use super::*;
 
-    /// Shell items with no `.lnk` (Control Panel) are indexed and found by their localized name.
+    /// Some Windows installations also have a Start Menu shortcut. It wins name deduplication.
     #[test]
     fn control_panel_is_in_the_index() {
+        let (name, id) = scan_apps_folder().into_iter()
+            .find(|(_, id)| id.eq_ignore_ascii_case("Microsoft.Windows.ControlPanel"))
+            .expect("Control Panel is listed in the AppsFolder");
         let entries = build_index();
-        let cp = entries.iter().find(|e| e.hit.path.eq_ignore_ascii_case(&format!("{APPS_FOLDER_PREFIX}Microsoft.Windows.ControlPanel")));
-        let cp = cp.expect("Control Panel is listed in the AppsFolder");
-        let hits = rank(&entries, &cp.hit.name, MAX_RESULTS);
-        assert!(hits.iter().any(|h| h.path == cp.hit.path), "{} is searchable", cp.hit.name);
-        eprintln!("control panel: {} -> {}", cp.hit.name, cp.hit.path);
+        let hits = rank(&entries, &name, MAX_RESULTS);
+        let matching: Vec<_> = hits.iter().filter(|hit| fold(&hit.name) == fold(&name)).collect();
+        assert_eq!(matching.len(), 1, "{name} should be searchable exactly once");
+        let cp = matching[0];
+        assert!(cp.path.eq_ignore_ascii_case(&format!("{APPS_FOLDER_PREFIX}{id}"))
+            || (cp.kind == AppKind::Shortcut && cp.path.to_ascii_lowercase().ends_with(".lnk") && Path::new(&cp.path).is_file()),
+            "unexpected Control Panel target: {}", cp.path);
         eprintln!("index size: {}", entries.len());
     }
 }

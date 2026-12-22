@@ -5,7 +5,7 @@
 //! callbacks. Tauri commands talk to it over a channel; it answers with the fresh state.
 //!
 //! * `IAudioEndpointVolumeCallback` pushes external changes (media keys, the volume flyout,
-//!   Liner, the mixer) to the dock as `audio:state` immediately; nothing is polled.
+//!   Liner, the mixer) to the dock as `audio:state` immediately; only music peaks are sampled.
 //! * `IMMNotificationClient` re-binds the endpoint when the default output device changes or a
 //!   device appears / disappears.
 //! * Switching the default output uses the shell's `IPolicyConfig` (the interface the Sound
@@ -22,7 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{
-    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl, IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
@@ -170,6 +170,8 @@ enum Command {
     SetDefault(String),
     /// Default device changed / devices added or removed (from the notification client).
     Rebind,
+    Music(Option<String>),
+    Probe(String, Sender<bool>),
     /// Per-app mixer (replies on its own channel).
     Sessions(Sender<Result<Vec<AppAudio>, String>>),
     SetAppVolume(u32, u32, Sender<Result<Vec<AppAudio>, String>>),
@@ -427,7 +429,7 @@ fn read_state(enumerator: &IMMDeviceEnumerator, bound: Option<&Bound>) -> AudioS
 }
 
 /// Every session on the device with its volume control.
-fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
+fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume, IAudioSessionControl2)>, String> {
     let own = std::process::id();
     let mut out = Vec::new();
     unsafe {
@@ -456,6 +458,7 @@ fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVo
                     muted: volume.GetMute().map(|m| m.as_bool()).unwrap_or(false),
                 },
                 volume,
+                control2,
             ));
         }
     }
@@ -464,7 +467,7 @@ fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVo
 
 fn read_sessions(bound: Option<&Bound>) -> Result<Vec<AppAudio>, String> {
     let b = bound.ok_or("no audio output device")?;
-    let raw: Vec<RawSession> = device_sessions(&b.device)?.into_iter().map(|(r, _)| r).collect();
+    let raw: Vec<RawSession> = device_sessions(&b.device)?.into_iter().map(|(r, _, _)| r).collect();
     Ok(group_sessions(&raw, apps_enum::friendly_name))
 }
 
@@ -472,8 +475,8 @@ fn read_sessions(bound: Option<&Bound>) -> Result<Vec<AppAudio>, String> {
 fn for_app_group(bound: Option<&Bound>, pid: u32, f: impl Fn(&ISimpleAudioVolume) -> windows::core::Result<()>) -> Result<(), String> {
     let b = bound.ok_or("no audio output device")?;
     let sessions = device_sessions(&b.device)?;
-    let target = sessions.iter().find(|(r, _)| r.pid == pid && !r.expired).map(|(r, _)| group_key(r)).ok_or("this app has no audio session")?;
-    for (r, volume) in sessions.iter().filter(|(r, _)| !r.expired && group_key(r) == target) {
+    let target = sessions.iter().find(|(r, _, _)| r.pid == pid && !r.expired).map(|(r, _, _)| group_key(r)).ok_or("this app has no audio session")?;
+    for (r, volume, _) in sessions.iter().filter(|(r, _, _)| !r.expired && group_key(r) == target) {
         f(volume).map_err(|e| format!("session {}: {e}", r.pid))?;
     }
     Ok(())
@@ -535,10 +538,55 @@ fn apply(enumerator: &IMMDeviceEnumerator, bound: &mut Option<Bound>, command: C
                 };
                 b.endpoint.SetMute(target, &LUCENT_CONTEXT).map_err(|e| e.to_string())?;
             }
-            Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..) => {}
+            Command::Music(_) | Command::Probe(..) | Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..) => {}
         }
     }
     Ok(())
+}
+
+/// Called at the SMTC poll rate. All COM objects stay on the audio thread.
+pub fn monitor_music(source: Option<&str>) {
+    notify(Command::Music(source.map(str::to_owned)));
+}
+
+/// Slow-path evidence for stale playback status. Never infer playback from system-wide sound.
+pub fn player_audible(source: &str) -> bool {
+    let (tx, rx) = mpsc::channel();
+    notify(Command::Probe(source.to_owned(), tx));
+    rx.recv_timeout(Duration::from_millis(40)).unwrap_or(false)
+}
+
+fn player_key(id: &str) -> String {
+    let name = id.rsplit(['!', '\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let host = name.split("._crx_").next().unwrap_or_default();
+    host.strip_suffix(".exe").unwrap_or(host).to_owned()
+}
+
+/// A meter reads only peak magnitude, never PCM or microphone data. Prefer the player over
+/// the whole mix so a notification does not drown out a quiet track.
+fn music_meters(device: &IMMDevice, source: &str, allow_mix: bool) -> Vec<IAudioMeterInformation> {
+    let key = player_key(source);
+    let mut meters = Vec::new();
+    if let Ok(sessions) = device_sessions(device) {
+        for (raw, _, control) in sessions {
+            if raw.active && !raw.is_system && !key.is_empty() && player_key(&raw.exe) == key {
+                if let Ok(meter) = control.cast::<IAudioMeterInformation>() {
+                    meters.push(meter);
+                }
+            }
+        }
+    }
+    // Packaged apps and some drivers expose no matching session meter.
+    if allow_mix && meters.is_empty() {
+        if let Ok(meter) = unsafe { device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) } {
+            meters.push(meter);
+        }
+    }
+    meters
+}
+
+fn music_peak(meters: &[IAudioMeterInformation]) -> f32 {
+    meters.iter().filter_map(|m| unsafe { m.GetPeakValue().ok() }).fold(0.0, f32::max).clamp(0.0, 1.0)
 }
 
 fn run(rx: Receiver<(Command, Option<Reply>)>) {
@@ -567,7 +615,42 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     // Core Audio DLLs and per-device property stores are loaded once at startup; return the pages.
     super::memory::request_trim(Duration::from_secs(2));
 
-    for (command, reply) in rx {
+    let mut meters = Vec::new();
+    loop {
+        let (command, reply) = if meters.is_empty() {
+            let Ok(request) = rx.recv() else { break };
+            request
+        } else {
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(app) = APP.get() {
+                        let _ = app.emit("media:peak", music_peak(&meters));
+                    }
+                    continue;
+                }
+            }
+        };
+        if let Command::Probe(source, reply) = command {
+            let audible = bound.as_ref().is_some_and(|b| {
+                // Skip the session enumeration while the endpoint is silent.
+                let peak = unsafe { b.device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).and_then(|m| m.GetPeakValue()) };
+                peak.unwrap_or(0.0) > 0.002 && music_peak(&music_meters(&b.device, &source, false)) > 0.002
+            });
+            let _ = reply.send(audible);
+            continue;
+        }
+        if let Command::Music(source) = command {
+            meters = match (&bound, source) {
+                (Some(b), Some(id)) => music_meters(&b.device, &id, true),
+                _ => Vec::new(),
+            };
+            continue;
+        }
+        if matches!(command, Command::Rebind | Command::SetDefault(_)) {
+            meters.clear();
+        }
         if matches!(command, Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..)) {
             apply_session_command(bound.as_ref(), command);
             continue;
@@ -597,6 +680,14 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_app_ids_match_browser_meters() {
+        assert_eq!(player_key("Brave._crx_abc"), player_key(r"C:\Browser\brave.exe"));
+        assert_eq!(player_key("SpotifyAB.SpotifyMusic_xyz!Spotify"), "spotify");
+        assert_ne!(player_key("Chrome._crx_xyz"), player_key("brave.exe"));
+        assert_eq!(music_peak(&[]), 0.0);
+    }
 
     #[test]
     fn percent_conversion_matches_the_windows_flyout() {
@@ -640,9 +731,28 @@ mod tests {
         assert!(!groups.iter().any(|g| g.pids.contains(&30)));
     }
 
-    /// Real per-app mixer on this machine: every listed app can be set to its own current level
-    /// and mute state (no audible change) and reads back the same.
     #[test]
+    fn default_output_and_session_meters_are_readable() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.expect("MMDeviceEnumerator");
+        let Some(bound) = bind_default(&enumerator) else { return };
+        let state = read_state(&enumerator, Some(&bound));
+        assert!(state.available && state.volume <= 100);
+        assert!(state.devices.iter().any(|d| d.is_default && d.id == state.device_id));
+        for app in read_sessions(Some(&bound)).expect("enumerate sessions") {
+            assert!(app.is_system || !app.name.is_empty());
+            let meters = music_meters(&bound.device, &app.exe, false);
+            let peak = music_peak(&meters);
+            if app.active && !app.is_system {
+                eprintln!("active app={}, session meters={}, peak={peak:.4}", player_key(&app.exe), meters.len());
+            }
+            assert!((0.0..=1.0).contains(&peak));
+        }
+    }
+
+    /// Group volume is the loudest session, so writing it back can change quieter sessions.
+    #[test]
+    #[ignore = "writes real app volumes and mute states"]
     fn wasapi_sessions_round_trip() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -667,9 +777,8 @@ mod tests {
         assert!(for_app_group(Some(&bound), u32::MAX, |_| Ok(())).is_err(), "unknown pid is rejected");
     }
 
-    /// Real WASAPI round-trip on the default output, without audibly changing anything: the
-    /// current volume and mute state are written back as they are and read again.
     #[test]
+    #[ignore = "changes default output for all roles and can unmute the device"]
     fn wasapi_endpoint_volume_round_trip() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

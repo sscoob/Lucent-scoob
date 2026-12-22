@@ -444,9 +444,16 @@ mod tests {
         }
     }
 
-    /// Real displays on this machine. Writes each display's *current* value back (no visible
-    /// change), proving the read/write path without altering the user's brightness.
     #[test]
+    fn real_display_percentages_are_in_range() {
+        for display in list() {
+            assert!(display.percent <= 100);
+        }
+        assert!(set("ddc:nope:0", 50).is_err());
+    }
+
+    #[test]
+    #[ignore = "writes to real displays, including rounded DDC values"]
     fn real_displays_round_trip_their_current_brightness() {
         let displays = list();
         for d in &displays {
@@ -455,6 +462,5 @@ mod tests {
             let after = set(&d.id, d.percent).expect("write current brightness back");
             assert!(after.percent.abs_diff(d.percent) <= 2, "{} -> {}", d.percent, after.percent);
         }
-        assert!(set("ddc:nope:0", 50).is_err());
     }
 }

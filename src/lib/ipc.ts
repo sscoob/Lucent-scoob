@@ -109,8 +109,6 @@ export const ipc = {
   setWinKeySearch: (enabled: boolean) => invoke<void>("set_win_key_search", { enabled }),
   /** The page handled lone Windows key press `press`: without it the backend gives the key back to Windows. */
   winKeyAck: (press: number) => invoke<void>("winkey_ack", { press }),
-  /** `null`: this is the latest version; else the version now downloading (it installs and relaunches Lucent). */
-  checkForUpdate: () => invoke<string | null>("check_for_update"),
   launchApp: (path: string) => invoke<void>("launch_app", { path }),
   /** « Nouvelle fenêtre »: starts the app again (a browser with its new-window switch), never focuses the open one. */
   launchNewWindow: (path: string) => invoke<void>("launch_new_window", { path }),
@@ -259,6 +257,7 @@ export interface AppEvents {
   "layout:changed": { source: string; layout: LayoutItem[] };
   "provider:update": ProviderResult;
   "telemetry:sample": TelemetrySample;
+  "media:peak": number;
   /** `coverKept`: the cover did not change and was left out (`thumbnail` is null); keep the current one. */
   "media:state": MediaState & { coverKept?: boolean };
   "clipboard:changed": ClipItem[];
@@ -305,12 +304,15 @@ export function broadcast<K extends keyof AppEvents>(event: K, payload: AppEvent
 }
 
 /** Subscribe inside a React effect: returns a cleanup that handles the async unlisten. */
-export function subscribe<K extends keyof AppEvents>(event: K, handler: (payload: AppEvents[K]) => void): () => void {
+export function subscribe<K extends keyof AppEvents>(event: K, handler: (payload: AppEvents[K]) => void, ready?: () => void): () => void {
   let disposed = false;
   let unlisten: UnlistenFn | null = null;
-  void on(event, handler).then((fn) => {
-    if (disposed) fn();
-    else unlisten = fn;
+  void on(event, (payload) => {
+    if (!disposed) handler(payload);
+  }).then((fn) => {
+    if (disposed) return fn();
+    unlisten = fn;
+    ready?.();
   });
   return () => {
     disposed = true;

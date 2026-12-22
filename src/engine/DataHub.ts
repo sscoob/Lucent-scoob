@@ -127,14 +127,18 @@ function emitCalendarTick(): void {
 export function startHub(options: { calendarTicks?: boolean } = {}): () => void {
   const cleanups: Array<() => void> = [];
 
-  void ipc.getSettings().then((settings) => setHub({ settings, position: settings.position }));
-  void ipc.getProviders().then((list) => list.forEach(acceptProvider));
-  void ipc.mediaState().then((media) => {
-    setHub({ media });
-    bus.emit("media:state", media);
-  });
+  let closed = false;
+  cleanups.push(() => { closed = true; });
+  void ipc.getProviders().then((list) => { if (!closed) list.forEach(acceptProvider); });
 
-  cleanups.push(subscribe("settings:changed", (settings) => setHub({ settings, position: settings.position })));
+  // Register first. A delayed snapshot must never overwrite a newer event (or a remounted window).
+  const acceptSettings = (settings: Settings) => setHub({ settings, position: settings.position });
+  cleanups.push(subscribe("settings:changed", acceptSettings, () => {
+    const previous = state.settings;
+    void ipc.getSettings().then((settings) => {
+      if (!closed && state.settings === previous) acceptSettings(settings);
+    });
+  }));
   cleanups.push(subscribe("provider:update", acceptProvider));
   cleanups.push(
     subscribe("telemetry:sample", (sample) => {
@@ -149,13 +153,24 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
       bus.emit("telemetry:sample", sample);
     }),
   );
+  const acceptMedia = (media: MediaState) => {
+    setHub({ media });
+    bus.emit("media:state", media);
+  };
+  const refreshMedia = () => {
+    const previous = state.media;
+    void ipc.mediaState().then((media) => {
+      if (!closed && state.media === previous) acceptMedia(media);
+    });
+  };
   cleanups.push(
     subscribe("media:state", ({ coverKept, ...incoming }) => {
-      // The backend leaves an unchanged cover out of the event: keep the one already here.
-      const media = coverKept ? { ...incoming, thumbnail: state.media.thumbnail } : incoming;
-      setHub({ media });
-      bus.emit("media:state", media);
-    }),
+      const old = state.media;
+      const reuse = coverKept && old.sourceApp === incoming.sourceApp && old.title === incoming.title && old.artist === incoming.artist;
+      acceptMedia(reuse ? { ...incoming, thumbnail: old.thumbnail } : incoming);
+      // A new webview or a missed track change can leave us without the omitted cover.
+      if (coverKept && !state.media.thumbnail) refreshMedia();
+    }, refreshMedia),
   );
   cleanups.push(
     subscribe("dock:position-changed", (position) => {

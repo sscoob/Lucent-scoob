@@ -46,7 +46,7 @@ function hueGap(a: number, b: number): number {
 
 /**
  * Up to `max` dominant colors of an RGBA buffer, most prominent first. Vivid pixels weigh more than
- * dull ones; an empty array means the cover has no usable color (fall back to the neutral look).
+ * dull ones; an empty array means the cover has no usable color (use the playback fallback).
  */
 export function dominantColors(rgba: ArrayLike<number>, max = 3): Oklch[] {
   const bins = Array.from({ length: BINS }, () => ({ w: 0, l: 0, c: 0, x: 0, y: 0 }));
@@ -83,4 +83,20 @@ export function dominantColors(rgba: ArrayLike<number>, max = 3): Oklch[] {
 
 export function oklchCss(color: Oklch): string {
   return `oklch(${(color.l * 100).toFixed(1)}% ${color.c.toFixed(3)} ${color.h.toFixed(1)})`;
+}
+
+/** Preserve cover hues, lifting muted art and extending a single colour across the dock. */
+export function musicPalette(colors: Oklch[]): string[] {
+  const primary = colors[0] ?? { l: OUT_L, c: MAX_OUT_C, h: 40 };
+  const palette = colors.length ? [...colors] : [primary, { ...primary, h: 310 }, { ...primary, h: 255 }];
+  if (palette.length === 1) palette.push({ ...primary, h: (primary.h + 325) % 360 });
+  if (palette.length === 2) palette.push({ ...primary, h: (primary.h + 35) % 360 });
+  return palette.map((color) => oklchCss({ ...color, c: Math.max(0.13, color.c) }));
+}
+
+/** Normalise render peaks with fast attack and slower decay. Keep moving without a meter. */
+export function waveStrength(previous: number, peak: number, ageMs: number, dt: number): number {
+  const level = ageMs < 200 && Number.isFinite(peak) ? Math.sqrt(Math.max(0, Math.min(1, peak))) : 0;
+  const target = 0.42 + 0.58 * level;
+  return previous + (target - previous) * (1 - Math.exp(-dt / (target > previous ? 0.035 : 0.18)));
 }

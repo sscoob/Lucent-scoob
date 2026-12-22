@@ -741,13 +741,6 @@ pub fn winkey_ack(press: u64) {
     crate::win32::win_key::answered(press);
 }
 
-/// Settings' « Check for updates »: `None` when this is the latest version, else the version now downloading
-/// (the installer then replaces and relaunches Lucent; a dev build only reports it).
-#[tauri::command]
-pub async fn check_for_update(app: AppHandle) -> Result<Option<String>, String> {
-    crate::updater::check(&app).await
-}
-
 #[tauri::command]
 pub fn keyboard_layouts() -> Vec<telemetry::KeyboardLayoutEntry> {
     telemetry::keyboard_layouts()

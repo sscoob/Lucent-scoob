@@ -14,6 +14,8 @@ assert.equal(stepVolume(50, -1, 7), 55); // unknown step -> 5
 assert.equal(stepVolume(44.6, -1, 1), 46);
 
 assert.equal(exeKey("C:\\Apps\\Spotify.exe"), "spotify");
+assert.equal(exeKey("Brave._crx_example"), exeKey("brave.exe"));
+assert.equal(exeKey("MSEdge._crx_example"), "msedge");
 assert.equal(exeKey("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "microsoft.zunemusic");
 
 // Order: saved ids first, the rest keep the backend order; max keeps the first N.

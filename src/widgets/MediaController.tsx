@@ -217,7 +217,7 @@ export function MiniPlayer() {
 }
 
 function sourceName(aumid: string): string {
-  const base = aumid.split("!").pop() ?? aumid;
+  const base = (aumid.split("!").pop() ?? aumid).split(/\._crx_/i)[0];
   const name = base.replace(/\.exe$/i, "").split(/[._]/).filter(Boolean).pop() ?? "";
   return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
 }
@@ -241,10 +241,15 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
   const playing = media.status === "Playing";
   // One tick per ~0.4 px of a bar up to 400 px wide (a 3 min track: every 450 ms); paused = no ticks at all.
   const now = useNow(playing ? clamp(Math.round(media.durationMs / 400), 100, 1000) : 0);
-  // A click shows its target at once, until the player reports the new position.
+  // A click shows its target at once. Expire it even when the paused clock is frozen.
   const [held, setHeld] = useState<{ ms: number; at: number; reportedAt: number } | null>(null);
+  useEffect(() => {
+    if (!held) return;
+    const timeout = window.setTimeout(() => setHeld(null), 2500);
+    return () => window.clearTimeout(timeout);
+  }, [held]);
   const holding = held && held.reportedAt === media.positionAt && now - held.at < 2500;
-  const position = holding ? Math.min(media.durationMs, held.ms + (playing ? now - held.at : 0)) : livePosition(media, now);
+  const position = holding ? Math.min(media.durationMs, held.ms + (playing ? Math.max(0, now - held.at) : 0)) : livePosition(media, now);
   const seek = (ms: number) => {
     const target = clamp(ms, 0, media.durationMs);
     setHeld({ ms: target, at: Date.now(), reportedAt: media.positionAt });

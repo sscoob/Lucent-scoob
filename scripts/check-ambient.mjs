@@ -1,6 +1,6 @@
 // Self-check for src/lib/ambient.ts (Node >= 23 strips the TypeScript types): node scripts/check-ambient.mjs
 import assert from "node:assert/strict";
-import { dominantColors, toOklch } from "../src/lib/ambient.ts";
+import { dominantColors, musicPalette, toOklch, waveStrength } from "../src/lib/ambient.ts";
 
 const fill = (pixels) => new Uint8ClampedArray(pixels.flatMap(([r, g, b, n]) => Array.from({ length: n }, () => [r, g, b, 255]).flat()));
 
@@ -21,5 +21,20 @@ assert.ok(picked.every((c) => c.l === 0.7 && c.c <= 0.16));
 
 // Two near-identical hues collapse into one color.
 assert.equal(dominantColors(fill([[220, 40, 40, 300], [230, 60, 50, 300]])).length, 1);
+
+// Missing/neutral art still has three vivid colours. Preserve the cover's actual hue when available.
+const fallback = musicPalette([]);
+assert.equal(new Set(fallback).size, 3);
+assert.match(musicPalette([{ l: 0.7, c: 0.055, h: 355 }])[0], /0\.130 355\.0/);
+assert.match(musicPalette(picked)[0], new RegExp(picked[0].h.toFixed(1)));
+assert.notDeepEqual(musicPalette(picked), fallback);
+
+// Output peaks drive the envelope. A stale meter falls back to playback motion.
+const quiet = waveStrength(0, 0, Infinity, 1);
+const loud = waveStrength(quiet, 1, 20, 0.1);
+assert.ok(quiet > 0 && loud > 0.9 && loud <= 1);
+assert.ok(waveStrength(loud, 1, 500, 0.1) < loud);
+assert.equal(waveStrength(0, NaN, 0, 1), quiet);
+assert.equal(waveStrength(0, 100, 0, 1), waveStrength(0, 1, 0, 1));
 
 console.log("ambient: ok");

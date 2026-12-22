@@ -498,6 +498,18 @@ mod tests {
     use super::{DEFAULT_FROST_LEVEL, MAX_CUSTOM_CSS, Settings};
 
     #[test]
+    fn snapshot_glass_preserves_music_and_dock_preferences() {
+        let (s, _) = Settings::parse(r#"{"schema":8,"theme":"liquid-glass","glassTint":"smoke","glassBulge":true,
+            "musicAmbiance":true,"glassFrostLevel":0.55,"glassRefraction":0.95,"ecoMode":false,"autoHideDock":true,
+            "dockAllMonitors":true,"glassAllMonitors":false,"captureVisible":true}"#);
+        let (s, _) = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert!(s.uses_glass_capture() && s.music_ambiance && s.glass_bulge && !s.eco_mode);
+        assert!(s.auto_hide_dock && s.dock_all_monitors && !s.glass_all_monitors && s.capture_visible);
+        assert_eq!(s.glass_tint, "smoke");
+        assert_eq!((s.glass_frost_level, s.glass_refraction), (0.55, 0.95));
+    }
+
+    #[test]
     fn the_start_button_picture_is_only_ever_one_of_our_media_files() {
         let (s, _) = Settings::parse(r#"{"schema":7,"startButtonImagePath":"frame-17.gif","startButtonWide":true,"startButtonFit":"contain"}"#);
         assert_eq!(s.start_button_image_path.as_deref(), Some("frame-17.gif"));

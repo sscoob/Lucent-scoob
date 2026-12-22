@@ -290,11 +290,6 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
-/// The exit was called off (an update whose installer never started): `apply` works again.
-pub fn cancel_quit() {
-    QUITTING.store(false, Ordering::SeqCst);
-}
-
 /// Unconditional, idempotent restoration of the native taskbar (and of the full work area: « Réserver l'espace »).
 pub fn restore() {
     super::appbar::release_all();

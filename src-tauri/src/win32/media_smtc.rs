@@ -4,9 +4,7 @@
 //! sessions (`GetSessions()`), picks the one to show, emits `media:state` when anything changes,
 //! and executes transport commands sent over a channel.
 //!
-//! Session choice: Windows' "current" session is frequently a background browser tab, so Liner
-//! (tryliner.fun) wins whenever it has a session (playing first, then paused) before any other
-//! player is considered (see `session_rank`).
+//! Playing sessions win. Prefer Liner within a playback state, then Windows' current session.
 //!
 //! Liner is Electron/Chromium, which needs three kinds of resilience (see `win32/liner.rs`):
 //! * metadata goes transiently empty during crossfades -> fall back to the player's window title,
@@ -22,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use once_cell::sync::OnceCell;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
@@ -136,12 +134,12 @@ pub fn send(command: MediaCommand) -> Result<(), String> {
 // Pure decision logic (unit tested)
 // ---------------------------------------------------------------------------------------------
 
-/// Lower is better. Liner playing, Liner paused, then every other player.
+/// Lower is better. A paused player must never eclipse a playing one.
 pub fn session_rank(aumid: &str, status: Status) -> u8 {
     match (liner::is_liner_aumid(aumid), status) {
         (true, Status::Playing) => 0,
-        (true, Status::Paused) => 1,
-        (false, Status::Playing) => 2,
+        (false, Status::Playing) => 1,
+        (true, Status::Paused) => 2,
         (false, Status::Paused) => 3,
         (true, _) => 4,
         (false, _) => 5,
@@ -271,8 +269,8 @@ fn observe(session: &GlobalSystemMediaTransportControlsSession) -> Observed {
 }
 
 /// Every session plus the index of the one to present.
-fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<(GlobalSystemMediaTransportControlsSession, String)> {
-    let current = manager.GetCurrentSession().ok().map(|s| session_aumid(&s));
+fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<(GlobalSystemMediaTransportControlsSession, String, bool)> {
+    let current = manager.GetCurrentSession().ok();
     let mut sessions: Vec<GlobalSystemMediaTransportControlsSession> = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         let count = list.Size().unwrap_or(0);
@@ -283,20 +281,25 @@ fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) ->
         }
     }
     // GetSessions can momentarily lag behind GetCurrentSession; never lose the current one.
-    if sessions.is_empty() {
-        sessions.extend(manager.GetCurrentSession().ok());
+    let current_id = current.as_ref().map(session_aumid);
+    if let Some(s) = &current {
+        if !sessions.iter().any(|other| other == s || Some(session_aumid(other)) == current_id) {
+            sessions.push(s.clone());
+        }
     }
+    let exact = current.as_ref().is_some_and(|s| sessions.contains(s));
     let candidates: Vec<Candidate> = sessions
         .iter()
         .map(|s| {
             let aumid = session_aumid(s);
-            let is_current = current.as_deref() == Some(aumid.as_str());
+            let is_current = if exact { current.as_ref() == Some(s) } else { current_id.as_deref() == Some(&aumid) };
             Candidate { status: session_status(s), is_current, aumid }
         })
         .collect();
     let index = pick_session(&candidates)?;
     let aumid = candidates[index].aumid.clone();
-    Some((sessions.swap_remove(index), aumid))
+    let only_session = sessions.len() == 1;
+    Some((sessions.swap_remove(index), aumid, only_session))
 }
 
 fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
@@ -310,28 +313,21 @@ fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option
     }
     let input = stream.GetInputStreamAt(0).ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
+    // DataReader can short-read even a sized stream. Never cache an incomplete image.
     let mut bytes = Vec::new();
-    if size > 0 {
-        reader.SetInputStreamOptions(InputStreamOptions::ReadAhead).ok()?;
-        let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
-        bytes.resize(loaded as usize, 0);
-        reader.ReadBytes(&mut bytes).ok()?;
-    } else {
-        // Some players publish their cover as a stream of unknown length (Size() = 0), which used to be dropped: the
-        // likely reason Dotify's art showed in Windows' controls but not here (#22). Read it in chunks until it ends.
-        reader.SetInputStreamOptions(InputStreamOptions::Partial).ok()?;
-        loop {
-            let n = reader.LoadAsync(64 * 1024).ok()?.join().ok()? as usize;
-            if n == 0 {
-                break;
-            }
-            let start = bytes.len();
-            bytes.resize(start + n, 0);
-            reader.ReadBytes(&mut bytes[start..]).ok()?;
-            if bytes.len() > MAX_COVER_BYTES {
-                return None;
-            }
+    reader.SetInputStreamOptions(InputStreamOptions::Partial).ok()?;
+    loop {
+        let remaining = (if size == 0 { MAX_COVER_BYTES + 1 } else { size as usize }) - bytes.len();
+        if remaining == 0 { break; }
+        let n = reader.LoadAsync(remaining.min(64 * 1024) as u32).ok()?.join().ok()? as usize;
+        if n == 0 {
+            if size != 0 { return None; }
+            break;
         }
+        let start = bytes.len();
+        if start + n > MAX_COVER_BYTES { return None; }
+        bytes.resize(start + n, 0);
+        reader.ReadBytes(&mut bytes[start..]).ok()?;
     }
     if bytes.is_empty() {
         return None;
@@ -365,6 +361,7 @@ struct Cover {
     data: Option<String>,
     /// Re-read until this instant even when `data` is set (title often precedes the cover).
     refresh_until: Instant,
+    retry_at: Instant,
     /// Previous track's cover, shown until the new one arrives or the hold expires.
     carried: Option<(String, Instant)>,
 }
@@ -377,8 +374,41 @@ struct HeldMetadata {
     at: Instant,
 }
 
+/// Some browser sessions keep sending Paused/Changing while their actual timeline advances.
+/// Require two consecutive clock-like steps or matching audio samples on one track.
+/// A seek alone never starts the animation.
+#[derive(Default)]
+struct Progress {
+    track: (String, String, String),
+    position: i64,
+    updated: i64,
+    steps: u8,
+}
+
+impl Progress {
+    fn observe(&mut self, state: &mut MediaState, audible: bool) {
+        let track = (state.source_app.clone(), state.title.clone(), state.artist.clone());
+        let elapsed = state.position_at.saturating_sub(self.updated);
+        let delta = state.position_ms - self.position;
+        let timeline = (250..=5000).contains(&elapsed) && delta >= elapsed / 2 && delta <= elapsed * 2;
+        let moving = track == self.track && (timeline || audible);
+        if !matches!(state.status.as_str(), "Paused" | "Opened" | "Changing" | "Unknown") || !moving {
+            self.steps = 0;
+        } else {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps >= 2 {
+                state.status = Status::Playing.name().into();
+            }
+        }
+        self.track = track;
+        self.position = state.position_ms;
+        self.updated = state.position_at;
+    }
+}
+
 #[derive(Default)]
 struct Poller {
+    progress: Progress,
     cover: Option<Cover>,
     held: Option<HeldMetadata>,
     idle_polls: u32,
@@ -417,10 +447,12 @@ impl Poller {
                 .filter(|p| state.is_liner && p.source == state.source_app)
                 .and_then(|p| p.data.or(p.carried.filter(|(_, until)| *until > now).map(|(data, _)| data)))
                 .map(|data| (data, now + CROSSFADE_HOLD));
-            self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, carried });
+            self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, retry_at: now, carried });
         }
         let cover = self.cover.as_mut()?;
-        if cover.data.is_none() || now < cover.refresh_until {
+        // A browser can keep the previous (or placeholder) art past the initial refresh window.
+        if now < cover.refresh_until || now >= cover.retry_at {
+            cover.retry_at = now + Duration::from_secs(if cover.data.is_some() { 20 } else { 3 });
             if let Some(fresh) = read_thumbnail(session) {
                 // A cover identical to the carried one is the outgoing track's: not "arrived" yet.
                 let stale = cover.carried.as_ref().is_some_and(|(old, _)| *old == fresh) && now < cover.refresh_until;
@@ -434,14 +466,15 @@ impl Poller {
     }
 
     fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
-        let Some((session, aumid)) = choose_session(manager) else {
+        let Some((session, aumid, only_session)) = choose_session(manager) else {
             self.cover = None;
+            self.progress = Progress::default();
             return self.window_only_state();
         };
         self.idle_polls = 0;
         self.windowed = None;
 
-        let mut state = MediaState { available: true, is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
+        let mut state = MediaState { available: true, status: Status::Unknown.name().into(), is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
         if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
             state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
             state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
@@ -494,6 +527,12 @@ impl Poller {
             }
         }
 
+        // A browser mixes tabs into one process. Never attribute that audio to a paused PWA
+        // when there are competing sessions, or infer playback from the default endpoint.
+        let audible = only_session && !state.title.is_empty()
+            && matches!(state.status.as_str(), "Paused" | "Unknown" | "Changing" | "Opened")
+            && super::audio::player_audible(&state.source_app);
+        self.progress.observe(&mut state, audible);
         state.thumbnail = self.cover_for(&session, &state);
         state
     }
@@ -510,7 +549,7 @@ pub fn seek(position_ms: i64) -> Result<(), String> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    let (session, _) = choose_session(&manager).ok_or("nothing is playing")?;
+    let (session, _, _) = choose_session(&manager).ok_or("nothing is playing")?;
     let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
     let accepted = session
         .TryChangePlaybackPositionAsync(start + position_ms.max(0) * 10_000)
@@ -520,7 +559,7 @@ pub fn seek(position_ms: i64) -> Result<(), String> {
 }
 
 fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: MediaCommand) -> Result<(), String> {
-    let Some((session, aumid)) = choose_session(manager) else {
+    let Some((session, aumid, _)) = choose_session(manager) else {
         // No session: a running Liner still answers hardware media keys.
         if liner::windows().is_empty() {
             return Err("nothing is playing".into());
@@ -605,6 +644,13 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             Some(m) => poller.snapshot(m),
             None => MediaState::default(),
         };
+        let meter_enabled = {
+            let app_state = app.state::<crate::AppState>();
+            let s = app_state.settings.read();
+            s.music_ambiance && s.glass_bulge && !s.eco_mode && s.uses_glass_capture()
+                && state.status == "Playing" && (s.dock_all_monitors || !super::window_manager::main_dock_hidden())
+        };
+        super::audio::monitor_music(meter_enabled.then_some(state.source_app.as_str()));
         if last_sent.as_ref() != Some(&state) {
             if let Some(latest) = LATEST.get() {
                 *latest.lock() = state.clone();
@@ -645,6 +691,22 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a Windows media session with artwork"]
+    fn live_playback_and_cover() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap().join().unwrap();
+        let mut poller = Poller::default();
+        let state = poller.snapshot(&manager);
+        assert!(state.available);
+        let cover = state.thumbnail.as_deref().expect("SMTC artwork");
+        eprintln!("playback status={}", state.status);
+        eprintln!("PWA={}, title={}, cover bytes={}", state.source_app.contains("._crx_"), !state.title.is_empty(), cover.len());
+        let (prefix, encoded) = cover.split_once(',').unwrap();
+        let bytes = STANDARD.decode(encoded).unwrap();
+        assert!(prefix.starts_with("data:image/") && !bytes.is_empty());
+    }
+
+    #[test]
     fn cover_type_comes_from_its_bytes() {
         assert_eq!(image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A]), Some("image/png"));
         assert_eq!(image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
@@ -674,9 +736,9 @@ mod tests {
     }
 
     #[test]
-    fn paused_liner_beats_other_playing_players() {
+    fn playing_browser_beats_paused_liner() {
         let sessions = [cand("MSEdge", Status::Playing, true), cand("com.liner.desktop", Status::Paused, false)];
-        assert_eq!(pick_session(&sessions), Some(1));
+        assert_eq!(pick_session(&sessions), Some(0));
     }
 
     #[test]
@@ -708,16 +770,45 @@ mod tests {
     }
 
     #[test]
+    fn moving_timeline_recovers_stale_status_but_a_seek_or_pause_does_not() {
+        let mut progress = Progress::default();
+        let mut sample = |title: &str, status: &str, position_ms, position_at| {
+            let mut state = MediaState { title: title.into(), status: status.into(), position_ms, position_at, ..Default::default() };
+            progress.observe(&mut state, false);
+            state.status
+        };
+        assert_eq!(sample("a", "Paused", 0, 1000), "Paused");
+        assert_eq!(sample("a", "Paused", 1000, 2000), "Paused");
+        assert_eq!(sample("a", "Paused", 2000, 3000), "Playing");
+        assert_eq!(sample("a", "Paused", 2000, 3000), "Paused");
+        assert_eq!(sample("a", "Paused", 42000, 4000), "Paused");
+        assert_eq!(sample("a", "Changing", 43000, 5000), "Changing");
+        assert_eq!(sample("b", "Unknown", 44000, 6000), "Unknown");
+        assert_eq!(sample("b", "Stopped", 45000, 7000), "Stopped");
+    }
+
+    #[test]
+    fn silent_or_isolated_audio_samples_do_not_start_a_paused_track() {
+        let mut progress = Progress::default();
+        let mut state = MediaState { title: "track".into(), ..Default::default() };
+        for (audible, playing) in [(false, false), (true, false), (false, false), (true, false), (true, true), (false, false)] {
+            state.status = "Paused".into();
+            progress.observe(&mut state, audible);
+            assert_eq!(state.status == "Playing", playing);
+        }
+    }
+
+    #[test]
     fn no_sessions_picks_nothing() {
         assert_eq!(pick_session(&[]), None);
     }
 
     #[test]
-    fn rank_order_is_liner_playing_liner_paused_then_others() {
+    fn playing_before_paused_with_liner_priority_within_each() {
         let ranks = [
             session_rank("Liner.exe", Status::Playing),
-            session_rank("Liner.exe", Status::Paused),
             session_rank("Spotify.exe", Status::Playing),
+            session_rank("Liner.exe", Status::Paused),
             session_rank("Spotify.exe", Status::Paused),
             session_rank("Liner.exe", Status::Changing),
             session_rank("Spotify.exe", Status::Closed),

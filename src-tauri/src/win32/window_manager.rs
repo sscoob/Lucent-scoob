@@ -1903,6 +1903,10 @@ pub fn start_fullscreen_watch(app: AppHandle) {
 /// The main dock is slid away by auto-hide (mirrors the last `emit_hidden`), for the bug report.
 static MAIN_AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+pub fn main_dock_hidden() -> bool {
+    MAIN_AUTO_HIDDEN.load(Ordering::Relaxed) || MAIN_FULLSCREEN.load(Ordering::Relaxed)
+}
+
 /// Bug report (`diagnostics.rs`): every Lucent window as Windows sees it (rect, visibility, cloak, styles, region),
 /// the hit-test state the dock reported, the fullscreen / auto-hide state and the foreground window (class and rect,
 /// never its title).
