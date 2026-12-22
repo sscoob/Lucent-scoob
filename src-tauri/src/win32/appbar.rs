@@ -99,7 +99,7 @@ thread_local! {
 
 /// Ask for these bands (none = give the whole screen back). Applied on the sentinel thread.
 pub fn set_bands(bands: Vec<Band>) {
-    let bands = if super::taskbar::quitting() { Vec::new() } else { bands.into_iter().take(MAX_BANDS).collect() };
+    let bands = if !super::guardian::ready() || super::taskbar::quitting() { Vec::new() } else { bands.into_iter().take(MAX_BANDS).collect() };
     {
         let mut desired = DESIRED.lock();
         if *desired == bands {
@@ -158,17 +158,14 @@ fn state_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("appbars.json"))
 }
 
-fn persist() {
+fn persist() -> bool {
     let live: Vec<isize> = REGISTERED.iter().map(|s| s.load(Ordering::SeqCst)).filter(|h| *h != 0).collect();
     if live.is_empty() {
-        return clear_persisted();
+        clear_persisted();
+        return true;
     }
-    if let (Some(path), Ok(json)) = (state_file(), serde_json::to_string(&live)) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
-    }
+    let (Some(path), Ok(json)) = (state_file(), serde_json::to_vec(&live)) else { return false };
+    super::guardian::persist(&path, &json)
 }
 
 fn clear_persisted() {
@@ -225,6 +222,7 @@ fn create_window() -> Option<HWND> {
 /// Sentinel thread only: register / move / remove appbars until they match the wanted bands. Each rect is set only when
 /// it changes (every ABM_SETPOS makes Windows resize all maximized windows), so a re-check is cheap and loop-free.
 pub(crate) fn sync() {
+    if !super::guardian::ready() || super::taskbar::quitting() { return; }
     let desired = DESIRED.lock().clone();
     let mut changed = false;
     let icons = std::cell::OnceCell::new();
@@ -248,10 +246,11 @@ pub(crate) fn sync() {
             let mut abd = appbar_data(slot.hwnd);
             if REGISTERED[i].load(Ordering::SeqCst) == 0 {
                 abd.uCallbackMessage = WM_APPBAR_NOTIFY;
-                unsafe {
-                    SHAppBarMessage(ABM_NEW, &mut abd);
-                }
                 REGISTERED[i].store(slot.hwnd.0 as isize, Ordering::SeqCst);
+                if !persist() || unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } == 0 {
+                    REGISTERED[i].store(0, Ordering::SeqCst);
+                    continue;
+                }
                 slot.applied = None;
             }
             abd.uEdge = band.edge;

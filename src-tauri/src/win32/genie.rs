@@ -1,12 +1,10 @@
-//! macOS-style "genie" minimize / restore for dock clicks. The whole window is one DWM thumbnail stretched
-//! toward the dock icon (near edge leads, far edge follows, width narrows), composited by DWM on the GPU
-//! (no pixel copy, live content) in a short-lived, click-through, top-most overlay. Windows'
-//! own minimize / restore animation is turned off for that window meanwhile
-//! (`DWMWA_TRANSITIONS_FORCEDISABLED`, restored afterwards). Geometry is pure (`strips`, tested).
+//! Dock geometry, snapshot preparation and DWM thumbnail fallback. All live transitions
+//! share the renderer in motion.rs. The title bar hook only primes the snapshot cache.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use super::window_manager::DockEdge;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
@@ -14,8 +12,8 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY,
-    DWM_TNP_VISIBLE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute,
-    DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWM_TNP_VISIBLE, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
+    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -27,15 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, w};
 
 /// Genie length: Settings › « Vitesse » (`windowAnimationSpeed`), mirrored by `set_style`.
-/// Fast 230 ms, Normal 310 ms (default), Smooth 410 ms; the other styles scale with it.
+/// Scale factors for 470 ms out, 500 ms back at normal speed.
 const NORMAL_MS: u32 = 310;
 static SPEED_MS: AtomicU32 = AtomicU32::new(NORMAL_MS);
-/// Freeze frame after a restore: held while the app presents its first frames, then faded out.
-const HOLD: Duration = Duration::from_millis(100);
-const FADE: Duration = Duration::from_millis(120);
-/// Instant style: Windows' transition stays off this long after the state change, then comes back.
-const INSTANT_SETTLE: Duration = Duration::from_millis(250);
-
 /// Settings › « Window Animation Style » (`windowAnimationStyle`), mirrored here by `set_style`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Style {
@@ -75,8 +67,8 @@ impl Style {
             (Style::Pop, true) => 360,
             (Style::Glide, false) => 320,
             (Style::Glide, true) => 380,
-            (Style::Genie, false) => 920,
-            (Style::Genie, true) => 990,
+            (Style::Genie, false) => 470,
+            (Style::Genie, true) => 500,
             _ => NORMAL_MS,
         };
         (base * SPEED_MS.load(Ordering::Relaxed) / NORMAL_MS) as u64
@@ -301,115 +293,55 @@ pub(crate) const WIN11_EASE: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 1.0);
 const WIN11_SCALE: f32 = 0.3;
 
 
-static BUSY: Lazy<Mutex<HashSet<isize>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+pub fn configure(app: &tauri::AppHandle, settings: &crate::storage::settings::Settings) {
+    set_edge(&settings.position);
+    set_style(&settings.window_animation_style, &settings.window_animation_speed);
+    if settings.macos_window_animation {
+        super::win_events::start();
+        if super::win_events::ready() {
+            super::anim_suppress::enable();
+        }
+    } else {
+        super::anim_suppress::restore();
+    }
+    set_title_bar_hook(super::anim_suppress::enabled());
+    super::win_key::refresh(app);
+}
 
-/// A minimize / restore animation is running.
 pub fn busy() -> bool {
-    !BUSY.lock().is_empty()
+    super::motion::busy()
 }
 
-/// Minimize `hwnd` into `icon` (screen px). Returns at once; the animation runs on its own thread.
-pub fn minimize(hwnd: HWND, icon: RECT) {
-    let style = style();
-    if style == Style::Instant {
-        return spawn(hwnd, |h| {
-            set_transitions(h, false);
-            minimize_window(h);
-            let _ = wait_iconic(h);
-            std::thread::sleep(INSTANT_SETTLE);
-            set_transitions(h, true);
-        });
-    }
-    let Some(win) = visible_bounds(hwnd) else {
-        return minimize_window(hwnd);
-    };
-    spawn(hwnd, move |h| {
-        // Refused for an elevated window (Task Manager); Windows shows no animation of its own for
-        // those here (it would aim at the hidden taskbar), so the genie plays either way.
-        set_transitions(h, false);
-        // Genie: a smooth funnel drawn from a snapshot (taken on the press when possible, kept for the
-        // restore). DWM thumbnails are the fallback.
-        if style == Style::Genie {
-            if let Some(snap) = snapshot(h, win, true) {
-                super::genie_funnel::remember(h, snap.clone());
-                if let Some(funnel) = super::genie_funnel::Funnel::new(win, Rf::from_rect(icon), snap) {
-                    // The copy is composed on screen (show waits one DWM frame) before the window goes:
-                    // no blank frame between them.
-                    funnel.frame(0.0);
-                    funnel.show();
-                    minimize_window(h);
-                    if wait_iconic(h) {
-                        run_frames(style.ms(false), false, None, |p| funnel.frame(p));
-                    }
-                    set_transitions(h, true);
-                    return;
-                }
-            }
-        }
-        let Some(overlay) = Overlay::new(h, win, Rf::from_rect(icon), style) else {
-            minimize_window(h);
-            set_transitions(h, true);
-            return;
-        };
-        overlay.frame(0.0);
-        overlay.show();
-        minimize_window(h);
-        // An elevated window gets a posted command: it minimizes a few ms later.
-        if wait_iconic(h) {
-            overlay.run(style.ms(false), false);
-        }
-        set_transitions(h, true);
-    });
-}
-
-/// Snapshot started on the mouse press (`prepare`): (window, when, picture once taken).
-type Prepared = (isize, Instant, Arc<OnceLock<Option<Arc<super::genie_funnel::Snap>>>>);
-static PREPARED: Lazy<Mutex<Option<Prepared>>> = Lazy::new(|| Mutex::new(None));
-
-/// Starts the genie snapshot of `hwnd` on a mouse press (dock icon or title-bar minimize button), so
-/// the release that minimizes finds it ready: the funnel's first frame no longer waits on
-/// `PrintWindow` (tens of ms on a Chromium window). Only for a shown window under the genie style.
 pub fn prepare(hwnd: HWND) {
-    if style() != Style::Genie {
-        return;
-    }
-    let Some(win) = visible_bounds(hwnd) else { return };
-    let key = hwnd.0 as isize;
-    let cell = Arc::new(OnceLock::new());
-    *PREPARED.lock() = Some((key, Instant::now(), cell.clone()));
-    let _ = std::thread::Builder::new().name("lucent-genie-snap".into()).spawn(move || {
-        let _ = cell.set(super::genie_funnel::capture(HWND(key as *mut core::ffi::c_void), win));
-    });
+    super::win_events::prepare(hwnd);
 }
 
-/// The picture of `hwnd` at `win`: the one prepared on the press if it is fresh and the same size
-/// (waits up to 150 ms for it to finish), else a new one when `fresh` allows (the window is still shown).
-fn snapshot(hwnd: HWND, win: Rf, fresh: bool) -> Option<Arc<super::genie_funnel::Snap>> {
-    let prepared = PREPARED.lock().take().filter(|(h, at, _)| *h == hwnd.0 as isize && at.elapsed() < Duration::from_secs(3));
-    if let Some((_, _, cell)) = prepared {
-        let deadline = Instant::now() + Duration::from_millis(150);
-        while cell.get().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        if let Some(Some(snap)) = cell.get() {
-            if snap.fits(win) {
-                return Some(snap.clone());
-            }
-        }
+pub fn minimize(hwnd: HWND, icon: Option<RECT>) {
+    if !super::anim_suppress::enabled() || !super::motion::local(hwnd, icon, false) {
+        minimize_window(hwnd);
     }
-    if fresh { super::genie_funnel::capture(hwnd, win) } else { None }
+}
+pub fn restore(hwnd: HWND, icon: Option<RECT>) {
+    if !super::anim_suppress::enabled() || !super::motion::local(hwnd, icon, true) {
+        restore_window(hwnd);
+        super::apps_enum::focus(hwnd);
+    }
 }
 
-/// Waits up to 500 ms for `hwnd` to be minimized. False on timeout.
-fn wait_iconic(hwnd: HWND) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while unsafe { !IsIconic(hwnd).as_bool() } {
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+/// The WinEvent coordinator animates the actual resulting bounds, including app overrides.
+pub fn resize(hwnd: HWND, command: u32) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
+    prepare(hwnd);
+    let _guard = super::anim_suppress::TransitionGuard::new(hwnd);
+    unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)) }.map_err(|e| e.to_string())
+}
+
+pub fn focus(hwnd: HWND) {
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        restore(hwnd, None);
+    } else {
+        super::apps_enum::focus(hwnd);
     }
-    true
 }
 
 /// Minimize any window. `ShowWindow` is access-denied on an elevated window (Task Manager), but its
@@ -417,6 +349,10 @@ fn wait_iconic(hwnd: HWND) -> bool {
 pub fn minimize_window(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MINIMIZE, WM_SYSCOMMAND};
     unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd).as_bool() {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
         if !IsIconic(hwnd).as_bool() {
             let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
@@ -436,94 +372,20 @@ pub fn restore_window(hwnd: HWND) {
     }
 }
 
-/// Restore `hwnd` out of `icon`, then focus it with `focus`.
-pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
-    let style = style();
-    if style == Style::Instant {
-        return spawn(hwnd, move |h| {
-            set_transitions(h, false);
-            restore_window(h);
-            focus(h);
-            std::thread::sleep(INSTANT_SETTLE);
-            set_transitions(h, true);
-        });
-    }
-    let Some(win) = restored_bounds(hwnd) else {
-        restore_window(hwnd);
-        return focus(hwnd);
-    };
-    spawn(hwnd, move |h| {
-        set_transitions(h, false); // refused for elevated windows, which Windows does not animate here
-        // Genie out of the picture taken when it was minimized (same size): the smooth funnel.
-        let funnel = (style == Style::Genie)
-            .then(|| super::genie_funnel::recall(h, win))
-            .flatten()
-            .and_then(|snap| super::genie_funnel::Funnel::new(win, Rf::from_rect(icon), snap));
-        if let Some(funnel) = funnel {
-            funnel.frame(1.0);
-            funnel.show();
-            run_frames(style.ms(true), true, Some(RESTORE_EASE), |p| funnel.frame(p));
-            // The landed funnel is the window's picture where it returns: it stays up while the window
-            // is restored under it, until the app has presented, then fades (no blank or double frame).
-            restore_window(h);
-            focus(h);
-            funnel.hold_and_fade(HOLD, FADE);
-            set_transitions(h, true);
-            return;
+fn resize_border(hwnd: HWND) -> f32 {
+    use windows::Win32::UI::{HiDpi::GetSystemMetricsForDpi, WindowsAndMessaging::*};
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style & WS_THICKFRAME.0 == 0 || style & WS_CAPTION.0 == 0 {
+            return 0.0;
         }
-        let Some(overlay) = Overlay::new(h, win, Rf::from_rect(icon), style) else {
-            restore_window(h);
-            focus(h);
-            set_transitions(h, true);
-            return;
-        };
-        overlay.frame(1.0);
-        overlay.show();
-        overlay.run(style.ms(true), true);
-        // Hand-off. The strips are live: once restored, many apps (Chromium, UWP, flip-model) present
-        // nothing for a few frames, and the strips would go empty with them (the "gap"). So the
-        // landed frame is frozen into a still picture, the window is restored under it, and the
-        // picture fades out once the app has had time to present.
-        let freeze = Freeze::capture(&win);
-        drop(overlay);
-        restore_window(h);
-        focus(h);
-        if let Some(freeze) = freeze {
-            freeze.hold_and_fade(HOLD, FADE);
-        }
-        set_transitions(h, true);
-    });
-}
-
-fn spawn(hwnd: HWND, job: impl FnOnce(HWND) + Send + 'static) {
-    let key = hwnd.0 as isize;
-    if !BUSY.lock().insert(key) {
-        return; // a genie for this window is already running: a double click is ignored
+        let dpi = super::os::dpi_for_window(hwnd).max(96);
+        (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)) as f32
     }
-    let run = move || {
-        // Frames must not wait behind the dock's own work (app list refresh, glass redraw).
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        }
-        job(HWND(key as *mut core::ffi::c_void));
-        BUSY.lock().remove(&key);
-    };
-    if std::thread::Builder::new().name("lucent-genie".into()).spawn(run).is_err() {
-        BUSY.lock().remove(&key);
-    }
-}
-
-/// Turns Windows' own minimize / restore transition off (`false`) or back on for `hwnd`. Never
-/// sleeps: it is re-enabled once the genie has finished, so the animation thread never stalls.
-/// False when Windows refuses (an elevated window, from this non-elevated process).
-fn set_transitions(hwnd: HWND, enabled: bool) -> bool {
-    let v = BOOL::from(!enabled);
-    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const BOOL as _, size_of::<BOOL>() as u32) }.is_ok()
 }
 
 /// Visible frame (no invisible resize borders) of a shown window.
-fn visible_bounds(hwnd: HWND) -> Option<Rf> {
+pub(super) fn visible_bounds(hwnd: HWND) -> Option<Rf> {
     let mut r = RECT::default();
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -535,7 +397,7 @@ fn visible_bounds(hwnd: HWND) -> Option<Rf> {
 }
 
 /// Where a minimized window comes back: its restore rectangle, or its monitor's work area if it was maximized.
-fn restored_bounds(hwnd: HWND) -> Option<Rf> {
+pub(super) fn restored_bounds(hwnd: HWND) -> Option<Rf> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
     let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     unsafe {
@@ -551,8 +413,8 @@ fn restored_bounds(hwnd: HWND) -> Option<Rf> {
         }
         let (dx, dy) = ((mi.rcWork.left - mi.rcMonitor.left) as f32, (mi.rcWork.top - mi.rcMonitor.top) as f32);
         let r = Rf::from_rect(normal);
-        // ≈7 px invisible resize border each side (left, right, bottom) on Windows 10/11.
-        sane(Rf { l: r.l + dx + 7.0, t: r.t + dy, r: r.r + dx - 7.0, b: r.b + dy - 7.0 })
+        let b = resize_border(hwnd);
+        sane(Rf { l: r.l + dx + b, t: r.t + dy, r: r.r + dx - b, b: r.b + dy - b })
     }
 }
 
@@ -576,7 +438,7 @@ pub(crate) fn register_class() -> bool {
     *CLASS
 }
 
-struct Overlay {
+pub(super) struct Overlay {
     hwnd: HWND,
     thumbs: Vec<isize>,
     origin: (f32, f32),
@@ -603,13 +465,13 @@ fn source_frame(source: HWND) -> Option<(f32, f32, f32, f32)> {
 }
 
 impl Overlay {
-    fn new(source: HWND, win: Rf, icon: Rf, style: Style) -> Option<Self> {
+    fn empty(win: Rf, icon: Rf, style: Style) -> Option<Self> {
         if !register_class() {
             return None;
         }
         let (l, t) = (win.l.min(icon.l).floor(), win.t.min(icon.t).floor());
         let (r, b) = (win.r.max(icon.r).ceil(), win.b.max(icon.b).ceil());
-        let frame = source_frame(source).unwrap_or((7.0, 0.0, win.r - win.l, win.b - win.t));
+
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
@@ -627,37 +489,108 @@ impl Overlay {
                 None,
             )
             .ok()?;
+            Some(Self { hwnd, thumbs: Vec::new(), origin: (l, t), win, icon, style, src_frame: Default::default() })
+        }
+    }
+
+    /// Foreign processes can reject DWMWA_CLOAK. Recompose the layers behind an arriving
+    /// window in our own overlay. Killing Lucent tears down the entire cover automatically.
+    pub(super) fn backdrop(source: HWND, win: Rf, exclude: &[isize]) -> Option<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow, IsWindowVisible};
+        let mut overlay = Self::empty(win, win, Style::Instant)?;
+        let mut layers = Vec::new();
+        let mut h = source;
+        let area = RECT { left: win.l as _, top: win.t as _, right: win.r as _, bottom: win.b as _ };
+        unsafe {
+            for _ in 0..512 {
+                let Ok(next) = GetWindow(h, GW_HWNDNEXT) else { break };
+                h = next;
+                if !IsWindowVisible(h).as_bool()
+                    || IsIconic(h).as_bool()
+                    || exclude.contains(&(h.0 as isize))
+                    || super::apps_enum::window_pid(h) == std::process::id()
+                    || super::apps_enum::is_cloaked(h)
+                {
+                    continue;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_err() {
+                    continue;
+                }
+                let (l, t, rgt, b) = (r.left.max(area.left), r.top.max(area.top), r.right.min(area.right), r.bottom.min(area.bottom));
+                if l >= rgt || t >= b {
+                    continue;
+                }
+                let class = super::window_manager::class_name(h);
+                let desktop = matches!(class.as_str(), "WorkerW" | "Progman");
+                if !desktop && (layers.len() >= 12 || !super::win_events::is_animatable_window(h, Rf::from_rect(r))) {
+                    continue;
+                }
+                let crop = |x, y| RECT { left: l - x, top: t - y, right: rgt - x, bottom: b - y };
+                layers.push((h, crop(r.left, r.top), crop(area.left, area.top)));
+            }
+            for (h, src, dst) in layers.into_iter().rev() {
+                let Ok(id) = DwmRegisterThumbnail(overlay.hwnd, h) else { continue };
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                    rcSource: src,
+                    rcDestination: dst,
+                    fVisible: BOOL(1),
+                    opacity: 255,
+                    ..Default::default()
+                };
+                if DwmUpdateThumbnailProperties(id, &props).is_ok() {
+                    overlay.thumbs.push(id);
+                } else {
+                    let _ = DwmUnregisterThumbnail(id);
+                }
+            }
+        }
+        (!overlay.thumbs.is_empty()).then_some(overlay)
+    }
+
+    pub(super) fn new(source: HWND, win: Rf, icon: Rf, style: Style) -> Option<Self> {
+        let mut overlay = Self::empty(win, icon, style)?;
+        overlay.src_frame = source_frame(source).unwrap_or((resize_border(source), 0.0, win.r - win.l, win.b - win.t));
+        unsafe {
             // More strips = smoother curved sides (each strip is a flat band). Each costs one DWM call
             // per frame (~42 µs measured), so the count follows the refresh rate: 96 at 60 Hz, 82 at
             // 144 Hz, 49 at 240 Hz (≈ 50 % of a refresh), and strips stay ≥ 8 px of window each.
-            // Genie, Pop and Glide move the window as one piece: a single thumbnail.
-            let n = if matches!(style, Style::Genie | Style::Pop | Style::Glide | Style::Windows) { 1 } else { strip_budget().min(((win.b - win.t) / 8.0) as usize).clamp(24, 96) };
-            let mut thumbs = Vec::with_capacity(n);
+            let n = if style != Style::Genie { 1 } else { strip_budget().min(((win.b - win.t) / 8.0) as usize).clamp(24, 96) };
+            overlay.thumbs.reserve(n);
             for _ in 0..n {
-                match DwmRegisterThumbnail(hwnd, source) {
-                    Ok(id) => thumbs.push(id),
-                    Err(_) => {
-                        thumbs.into_iter().for_each(|id| { let _ = DwmUnregisterThumbnail(id); });
-                        let _ = DestroyWindow(hwnd);
-                        return None;
-                    }
-                }
+                overlay.thumbs.push(DwmRegisterThumbnail(overlay.hwnd, source).ok()?);
             }
-            Some(Overlay { hwnd, thumbs, origin: (l, t), win, icon, style, src_frame: frame })
+            Some(overlay)
         }
     }
 
-    fn show(&self) {
+    pub(super) fn raise(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+
+    pub(super) fn show(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = DwmFlush();
+            Self::raise(self.hwnd);
         }
     }
 
+    #[cfg(test)]
     fn frame(&self, p: f32) {
+        self.draw(p, None);
+    }
+    pub(super) fn draw(&self, p: f32, rect: Option<(Rf, u8)>) {
         let (fx, fy, fw, fh) = self.src_frame;
         let (ox, oy) = self.origin;
-        let (list, alpha) = layout(self.style, self.win, self.icon, p, self.thumbs.len());
+        let (list, alpha) = if let Some((dst, alpha)) = rect {
+            (vec![Strip { v0: 0., v1: 1., dst }], alpha)
+        } else {
+            layout(self.style, self.win, self.icon, p, self.thumbs.len())
+        };
         for (s, &id) in list.iter().zip(&self.thumbs) {
             // DWM filters each scaled thumbnail with a soft, partly transparent edge, so touching strips
             // left hairlines of desktop between them (most visible just before a restore lands). Every
@@ -688,6 +621,7 @@ impl Overlay {
     }
 
     /// Runs the animation to its end, vsynced on DWM (`reverse`: icon -> window).
+    #[cfg(test)]
     fn run(&self, ms: u64, reverse: bool) {
         run_frames(ms, reverse, self.style.ease(), |p| self.frame(p));
     }
@@ -788,52 +722,105 @@ impl Drop for Overlay {
 // Title-bar minimize button
 // ---------------------------------------------------------------------------------------------
 
-/// Dock icon of every window the dock lists, in screen px (pushed by the dock: `set_dock_icon_rects`).
-static ICONS: Lazy<Mutex<std::collections::HashMap<isize, RECT>>> = Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
-/// Window whose minimize button is being pressed (set on button down, checked on button up).
-static PRESSED: Lazy<Mutex<Option<isize>>> = Lazy::new(|| Mutex::new(None));
+#[derive(Default)]
+struct DockIcons {
+    icons: HashMap<isize, RECT>,
+    exe_icons: HashMap<String, RECT>,
+    pill: RECT,
+}
 
-/// How sure the hook is that a press is on a minimize button.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum MinButton {
-    /// The window said so (`HTMINBUTTON`): the overlay can go up before the app even minimizes.
-    Reported,
-    /// The window draws its own buttons and answers "client" (Windows Terminal, Task Manager,
-    /// Electron apps): the press is in the usual minimize slot, so only a real minimize counts.
-    Slot,
+static DOCKS: Lazy<Mutex<HashMap<String, DockIcons>>> = Lazy::new(Default::default);
+static EDGE: Mutex<DockEdge> = Mutex::new(DockEdge::Bottom);
+pub fn set_edge(edge: &str) {
+    *EDGE.lock() = DockEdge::parse(edge);
+}
+pub fn forget_dock(label: &str) {
+    DOCKS.lock().remove(label);
+}
+
+pub(super) fn screen_rect([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
+    (right > left && bottom > top && [left, top, right, bottom].iter().all(|v| v.unsigned_abs() < 200_000)).then_some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+pub fn set_icon_rects(label: &str, icons: Vec<(i64, [i32; 4])>, exe: Vec<(String, [i32; 4])>, pill: [i32; 4]) {
+    let Some(pill) = screen_rect(pill) else { return };
+    let dock = DockIcons {
+        icons: icons.into_iter().filter_map(|(h, r)| Some((h as isize, screen_rect(r)?))).collect(),
+        exe_icons: exe.into_iter().filter_map(|(k, r)| Some((k.to_ascii_lowercase(), screen_rect(r)?))).collect(),
+        pill,
+    };
+    DOCKS.lock().insert(label.to_owned(), dock);
+}
+pub fn any_icon() -> Option<RECT> {
+    DOCKS.lock().get("dock")?.icons.values().min_by_key(|r| r.left).copied()
+}
+fn center(r: RECT) -> (i32, i32) {
+    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+}
+fn resolve(docks: &HashMap<String, DockIcons>, mon: RECT, key: isize, keys: &[String], edge: DockEdge) -> RECT {
+    let (mut x, mut y) = center(mon);
+    if let Some(dock) = docks.values().find(|d| {
+        let (x, y) = center(d.pill);
+        (mon.left..mon.right).contains(&x) && (mon.top..mon.bottom).contains(&y)
+    }) {
+        if let Some(r) = dock.icons.get(&key).or_else(|| keys.iter().find_map(|k| dock.exe_icons.get(k))) {
+            return *r;
+        }
+        (x, y) = center(dock.pill);
+    } else {
+        match edge {
+            DockEdge::Top => y = mon.top + 24,
+            DockEdge::Left => x = mon.left + 24,
+            DockEdge::Right => x = mon.right - 24,
+            DockEdge::Bottom => y = mon.bottom - 24,
+        }
+    }
+    RECT { left: x - 24, top: y - 24, right: x + 24, bottom: y + 24 }
+}
+pub(super) fn target(hwnd: HWND, win: Rf) -> Rf {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+    let r = RECT { left: win.l as _, top: win.t as _, right: win.r as _, bottom: win.b as _ };
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mon = if unsafe { GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() } { mi.rcMonitor } else { r };
+    let key = hwnd.0 as isize;
+    // Avoid COM and process queries on the common HWND hit.
+    for dock in DOCKS.lock().values() {
+        let (x, y) = center(dock.pill);
+        if (mon.left..mon.right).contains(&x)
+            && (mon.top..mon.bottom).contains(&y)
+            && let Some(r) = dock.icons.get(&key)
+        {
+            return Rf::from_rect(*r);
+        }
+    }
+    let pid = super::apps_enum::window_pid(hwnd);
+    let aumid = super::apps_enum::process_aumid(pid);
+    let app = super::apps_enum::own_app_id(super::apps_enum::window_aumid(hwnd), aumid.as_deref()).or(aumid);
+    let keys: Vec<_> = [app.map(|id| format!("{}{id}", super::app_search::APPS_FOLDER_PREFIX)), super::apps_enum::process_image_path(pid)]
+        .into_iter()
+        .flatten()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    Rf::from_rect(resolve(&DOCKS.lock(), mon, hwnd.0 as isize, &keys, *EDGE.lock()))
 }
 
 /// Could `(x, y)` be the minimize button of a window that draws its own caption buttons (answers "client")?
-/// Any press in the top 40 px over the right-hand button group (four 46 px buttons at 100 %), except the
-/// outermost 24 px (close). Button sizes vary (Riot Client: ~36 px, minimize second from the right), and a
-/// wrong guess costs nothing: the genie only runs if the window really goes iconic within 500 ms.
+/// A wrong guess only primes a snapshot. A real WinEvent confirms the action.
 fn in_min_slot(frame: RECT, x: i32, y: i32, scale: f32) -> bool {
     let px = |v: f32| (v * scale).round() as i32;
     y >= frame.top && y < frame.top + px(40.0) && x >= frame.right - px(4.0 * 46.0) && x < frame.right - px(24.0)
 }
 
-pub fn set_icon_rects(rects: impl IntoIterator<Item = (isize, RECT)>) {
-    *ICONS.lock() = rects.into_iter().collect();
-}
-
-/// One of the dock's icons on screen (Settings preview target), if the dock reported any.
-pub fn any_icon() -> Option<RECT> {
-    ICONS.lock().values().min_by_key(|r| r.left).copied()
-}
-
-/// `WM_NCHITTEST` answer for a click on a window's own minimize button.
-const HTMINBUTTON: usize = 8;
-
 /// Hook thread id: 0 = no hook, `HOOK_STARTING` = spawned, not running yet.
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 const HOOK_STARTING: u32 = u32::MAX;
 
-/// Low-level mouse hook on its own thread: a click on a dock-listed window's minimize button turns
-/// Windows' transition off for that window *before* the app gets the click, so the genie replaces it.
-/// The hook only reads: every event is passed on unchanged, and it never blocks (`try_lock`, a 25 ms
-/// abort-if-hung hit test, and only for presses near a listed window's top-right corner).
-/// It exists only while `macosWindowAnimation` is on (with it off nothing global is installed), and
-/// `false` (setting turned off, app exit) unhooks it on its own thread. Idempotent.
+/// Low-level mouse hook. No cross-process hit test, capture or DWM writes on this thread.
 /// Bug report: whether the title-bar minimize hook is installed.
 pub fn title_bar_hook_on() -> bool {
     HOOK_THREAD.load(Ordering::SeqCst) != 0
@@ -848,7 +835,6 @@ pub fn set_title_bar_hook(enabled: bool) {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
-        *PRESSED.lock() = None;
         return;
     }
     if HOOK_THREAD.compare_exchange(0, HOOK_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -882,211 +868,21 @@ pub fn set_title_bar_hook(enabled: bool) {
 
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP};
-    if code == HC_ACTION as i32 && (wp.0 as u32 == WM_LBUTTONDOWN || wp.0 as u32 == WM_LBUTTONUP) {
-        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
-        let target = min_button_under(info.pt);
-        if wp.0 as u32 == WM_LBUTTONDOWN {
-            *PRESSED.lock() = target.map(|(h, _, _)| h.0 as isize);
-            // The press comes ~100 ms before the release: the snapshot is ready when the window goes.
-            if let Some((h, _, _)) = target {
-                prepare(h);
-            }
-        } else if let Some(pressed) = PRESSED.lock().take() {
-            // A real click: pressed and released on the same window's minimize button.
-            if let Some((hwnd, icon, kind)) = target.filter(|(h, _, _)| h.0 as isize == pressed) {
-                on_minimize_click(hwnd, icon, kind);
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GA_ROOT, GetAncestor, HC_ACTION, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WindowFromPoint,
+    };
+    if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONDOWN && super::anim_suppress::enabled() {
+        unsafe {
+            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+            let hwnd = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            let scale = super::os::dpi_for_window(hwnd).max(96) as f32 / 96.0;
+            let mut frame = RECT::default();
+            if GetWindowRect(hwnd, &mut frame).is_ok() && in_min_slot(frame, pt.x, pt.y, scale) {
+                prepare(hwnd);
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
-}
-
-/// The dock-listed top-level window whose minimize button is under `pt`, with its dock icon.
-fn min_button_under(pt: windows::Win32::Foundation::POINT) -> Option<(HWND, RECT, MinButton)> {
-    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NCHITTEST, WindowFromPoint};
-    // Dock hidden behind a fullscreen app: no genie toward it (its top-most overlay would draw over the game).
-    // An auto-hidden dock keeps its resting icon rects: the window lands where the dock comes back.
-    if super::window_manager::overlays_hidden() {
-        return None;
-    }
-    unsafe {
-        let under = WindowFromPoint(pt);
-        let root = GetAncestor(under, GA_ROOT);
-        let icon = *ICONS.try_lock()?.get(&(root.0 as isize))?;
-        // Caption buttons sit in the top-right corner: skip the hit test for every other click.
-        let mut frame = RECT::default();
-        DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as _, size_of::<RECT>() as u32).ok()?;
-        if pt.y - frame.top > 96 || frame.right - pt.x > 480 {
-            return None;
-        }
-        let xy = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
-        let hit = |h: HWND| {
-            let mut out = 0usize;
-            let sent = SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(xy), SMTO_ABORTIFHUNG, 25, Some(&mut out));
-            sent.0 != 0 && out == HTMINBUTTON
-        };
-        // The window right under the cursor first: WinUI / UWP title bars answer from a child window.
-        if (under != root && hit(under)) || hit(root) {
-            return Some((root, icon, MinButton::Reported));
-        }
-        let scale = super::os::dpi_for_window(root).max(96) as f32 / 96.0;
-        in_min_slot(frame, pt.x, pt.y, scale).then_some((root, icon, MinButton::Slot))
-    }
-}
-
-/// Called from the hook, before the app sees the button release: transition off now (synchronous),
-/// and the genie starts once the window is minimized. If it is not minimized within 500 ms (the app
-/// cancelled, or a `Slot` guess was wrong), the transition is turned back on and nothing else happens.
-fn on_minimize_click(hwnd: HWND, icon: RECT, kind: MinButton) {
-    let Some(win) = visible_bounds(hwnd) else { return };
-    let style = style();
-    set_transitions(hwnd, false); // refused for elevated windows, which Windows does not animate here
-    spawn(hwnd, move |h| {
-        if style == Style::Instant {
-            if wait_iconic(h) {
-                std::thread::sleep(INSTANT_SETTLE);
-            }
-            set_transitions(h, true);
-            return;
-        }
-        let Some(overlay) = Overlay::new(h, win, Rf::from_rect(icon), style) else {
-            set_transitions(h, true);
-            return;
-        };
-        // A reported button: the overlay goes up at once as an exact live copy, so the window never
-        // leaves a gap. A slot guess: only once it is really minimized (the overlay is not
-        // click-through for other apps, and a wrong guess must not eat the next clicks).
-        if kind == MinButton::Reported {
-            overlay.frame(0.0);
-            overlay.show();
-        }
-        if !wait_iconic(h) {
-            set_transitions(h, true);
-            return;
-        }
-        // The snapshot started on the press: the smooth funnel takes over from the live copy (same
-        // picture at p = 0, so the swap is invisible). Without it, the DWM copy runs the genie.
-        let funnel = (style == Style::Genie)
-            .then(|| snapshot(h, win, false))
-            .flatten()
-            .and_then(|snap| {
-                super::genie_funnel::remember(h, snap.clone());
-                super::genie_funnel::Funnel::new(win, Rf::from_rect(icon), snap)
-            });
-        if let Some(funnel) = funnel {
-            funnel.frame(0.0);
-            funnel.show();
-            drop(overlay);
-            run_frames(style.ms(false), false, None, |p| funnel.frame(p));
-            set_transitions(h, true);
-            return;
-        }
-        if kind == MinButton::Slot {
-            overlay.frame(0.0);
-            overlay.show();
-        }
-        overlay.run(style.ms(false), false);
-        set_transitions(h, true);
-    });
-}
-
-/// A still picture of a screen rectangle in a click-through, top-most layered window: bridges the
-/// frames between the last strip and the restored app's first present.
-struct Freeze {
-    hwnd: HWND,
-}
-
-impl Freeze {
-    fn capture(area: &Rf) -> Option<Self> {
-        use windows::Win32::Foundation::{POINT, SIZE};
-        use windows::Win32::Graphics::Gdi::{
-            AC_SRC_OVER, BLENDFUNCTION, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-            GetDC, ReleaseDC, SRCCOPY, SelectObject,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED};
-        let (l, t) = (area.l.round() as i32, area.t.round() as i32);
-        let (w, h) = ((area.r - area.l).round() as i32, (area.b - area.t).round() as i32);
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        unsafe {
-            let instance = GetModuleHandleW(None).ok()?;
-            // Same class as the strip overlay (registered by Overlay::new, which always runs first).
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                w!("LucentGenie"),
-                w!(""),
-                WS_POPUP,
-                l,
-                t,
-                w,
-                h,
-                None,
-                None,
-                Some(instance.into()),
-                None,
-            )
-            .ok()?;
-            let screen = GetDC(None);
-            let mem = CreateCompatibleDC(Some(screen));
-            let bmp = CreateCompatibleBitmap(screen, w, h);
-            let old = SelectObject(mem, bmp.into());
-            // The composed screen there is the landed strips: the window's last picture where it returns.
-            let copied = BitBlt(mem, 0, 0, w, h, Some(screen), l, t, SRCCOPY | CAPTUREBLT).is_ok();
-            // Constant alpha only (AlphaFormat 0): BitBlt leaves the alpha channel at 0.
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 0 };
-            let shown = copied
-                && UpdateLayeredWindow(
-                    hwnd,
-                    Some(screen),
-                    Some(&POINT { x: l, y: t }),
-                    Some(&SIZE { cx: w, cy: h }),
-                    Some(mem),
-                    Some(&POINT::default()),
-                    Default::default(),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )
-                .is_ok();
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            if !shown {
-                let _ = DestroyWindow(hwnd);
-                return None;
-            }
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = DwmFlush();
-            Some(Freeze { hwnd })
-        }
-    }
-
-    fn hold_and_fade(&self, hold: Duration, fade: Duration) {
-        use windows::Win32::Graphics::Gdi::{AC_SRC_OVER, BLENDFUNCTION};
-        use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
-        let start = Instant::now();
-        while start.elapsed() < hold + fade {
-            let k = start.elapsed().saturating_sub(hold).as_secs_f32() / fade.as_secs_f32();
-            let alpha = (255.0 * (1.0 - smooth(k))).round() as u8;
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
-            unsafe {
-                let _ = UpdateLayeredWindow(self.hwnd, None, None, None, None, None, Default::default(), Some(&blend), ULW_ALPHA);
-                if DwmFlush().is_err() {
-                    std::thread::sleep(Duration::from_millis(16));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Freeze {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1203,6 +999,25 @@ mod tests {
         assert_eq!(speed_ms("normal"), 310);
         assert_eq!(speed_ms("smooth"), 410);
         assert_eq!(speed_ms("bogus"), 310);
+    }
+
+    #[test]
+    fn target_stays_on_its_monitor() {
+        let mon = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let mut docks = HashMap::new();
+        let keys = ["terminal".to_string()];
+        let fallback = resolve(&docks, mon, 2, &keys, DockEdge::Left);
+        assert_eq!(center(fallback), (-1896, 540));
+        let pill = RECT { left: -1200, top: 1000, right: -800, bottom: 1060 };
+        let app = RECT { left: -900, right: -850, ..pill };
+        let window = RECT { left: -850, right: -800, ..pill };
+        docks.insert(
+            "dock-1".to_string(),
+            DockIcons { pill, icons: HashMap::from([(2, window)]), exe_icons: HashMap::from([(keys[0].clone(), app)]) },
+        );
+        assert_eq!(resolve(&docks, mon, 2, &keys, DockEdge::Left), window);
+        assert_eq!(resolve(&docks, mon, 3, &keys, DockEdge::Left), app);
+        assert_eq!(center(resolve(&docks, mon, 3, &[], DockEdge::Left)), center(pill));
     }
 
     #[test]
@@ -1325,10 +1140,10 @@ mod tests {
             let o = Overlay::new(hwnd, visible_bounds(hwnd).unwrap(), Rf::from_rect(icon), Style::Genie).unwrap();
             o.frame(0.0);
             o.show();
-            set_transitions(hwnd, false);
+
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
             o.run(4000, false);
-            set_transitions(hwnd, true);
+
             drop(o);
             assert!(IsIconic(hwnd).as_bool());
             pump(500);
@@ -1337,14 +1152,8 @@ mod tests {
             o.frame(1.0);
             o.show();
             o.run(4000, true);
-            let freeze = Freeze::capture(&restored_bounds(hwnd).unwrap());
-            drop(o);
-            set_transitions(hwnd, false);
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            if let Some(f) = freeze {
-                f.hold_and_fade(HOLD, FADE);
-            }
-            set_transitions(hwnd, true);
+            drop(o);
             pump(600);
             let _ = DestroyWindow(hwnd);
         }

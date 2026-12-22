@@ -202,11 +202,11 @@ pub struct Settings {
     /// « Verre liquide sur tous les écrans »: extra docks get their own live capture (one more desktop
     /// duplication and thread per extra screen, so more CPU / RAM). Off by default: they paint the theme surface.
     pub glass_all_monitors: bool,
-    /// macOS genie on dock minimize / restore; off = Windows' own window animation.
+    /// Animate eligible desktop windows. Disable to restore Windows animations.
     pub macos_window_animation: bool,
     /// Motion used while `macos_window_animation` is on: "genie" | "pop" | "glide" | "windows" | "none" (old "warp" = genie).
     pub window_animation_style: String,
-    /// Genie length preset: "fast" (190 ms) | "normal" (260 ms) | "smooth" (340 ms).
+    /// Genie length preset: "fast" (348-370 ms) | "normal" (470-500 ms) | "smooth" (621-661 ms).
     pub window_animation_speed: String,
     /// Dock glass tint swatch: "clear" | "azure" | "violet" | "mint" | "smoke" | "rose" | "amber" | "ocean".
     pub glass_tint: String,

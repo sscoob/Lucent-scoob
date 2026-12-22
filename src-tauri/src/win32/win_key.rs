@@ -86,6 +86,7 @@ const OWN_INPUT: usize = 0x5747_4C53; // "WGLS"
 /// Unassigned key tapped before the dock takes the foreground (Windows lets the sender of the last input do it).
 const VK_MASK: u16 = 0xE8;
 /// Helper -> the dock process's `lucent-winkey` thread: a lone Win press, toggle the menu.
+const WM_ANIMATION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x34;
 const WM_OPEN_SEARCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
 /// Re-register the hook so it is called first again (posted 150 ms after a foreground change).
 const WM_REHOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
@@ -134,19 +135,25 @@ const VK_ESCAPE: u16 = 0x1B;
 /// Start (`Some(dock)`) or stop (`None`) the helper process. Idempotent; the helper is killed by the thread
 /// that started it, and exits on its own when Lucent does.
 pub fn set_enabled(app: &AppHandle, dock: Option<HWND>) {
+    let raw = dock.map_or(0, |h| h.0 as isize);
+    if DOCK.swap(raw, Ordering::SeqCst) != raw { stop(); }
+    refresh(app);
+}
+
+fn stop() {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-    let _ = APP.set(app.clone());
-    let Some(dock) = dock else {
-        let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
-        if tid != 0 && tid != HOOK_STARTING {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
+    let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
+    if tid != 0 && tid != HOOK_STARTING {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        return;
-    };
-    let dock = dock.0 as isize;
-    DOCK.store(dock, Ordering::SeqCst);
+    }
+}
+
+pub fn refresh(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+    let dock = DOCK.load(Ordering::SeqCst);
+    if dock == 0 && !super::anim_suppress::enabled() { return stop(); }
     if HOOK_THREAD.compare_exchange(0, HOOK_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
@@ -169,7 +176,11 @@ pub fn set_enabled(app: &AppHandle, dock: Option<HWND>) {
         match helper {
             Ok(mut helper) => {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    if msg.message == WM_OPEN_SEARCH {
+                    if msg.message == WM_ANIMATION {
+                        super::win_events::chord(msg.wParam.0);
+                        continue;
+                    }
+                    if msg.message == WM_OPEN_SEARCH && dock != 0 {
                         let _ = std::thread::Builder::new().name("lucent-winkey-open".into()).spawn(open_search);
                         continue;
                     }
@@ -235,6 +246,20 @@ pub fn run_helper(args: &[String]) {
     }
 }
 
+// A hint only. The shell owns the chord, including its Show Desktop restore set.
+fn animation_chord(win: u32, vk: u32, shift: bool, other: bool) -> Option<usize> {
+    if win == 0 || other {
+        return None;
+    }
+    match (vk, shift) {
+        (0x44, false) => Some(1),
+        (0x4d, false) => Some(2),
+        (0x4d, true) => Some(3),
+        (0x28, false) => Some(4),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
     if code == HC_ACTION as i32 {
@@ -248,12 +273,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let (next, verdict) = state.event(info.vkCode, pressed, info.flags.0, take_over);
         WIN_DOWN.store(next.down, Ordering::SeqCst);
         WIN_CHORD.store(next.chord, Ordering::SeqCst);
-        #[cfg(debug_assertions)]
-        if is_win || verdict != Verdict::Pass {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("lucent-winkey-probe.log")) {
-                let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
-                let _ = writeln!(f, "{:?} helper vk {:#x} down {pressed} fresh {fresh} take_over {take_over} fg {fg:#x} -> {verdict:?}", std::time::SystemTime::now(), info.vkCode);
+        if pressed && state.down != 0 && info.flags.0 & LLKHF_INJECTED.0 == 0 && matches!(info.vkCode, 0x44 | 0x4d | 0x28) {
+            let held = |key| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0 };
+            if !held(info.vkCode as i32) && let Some(chord) = animation_chord(state.down, info.vkCode, held(0x10), held(0x11) || held(0x12)) {
+                let _ = unsafe { PostThreadMessageW(TARGET_THREAD.load(Ordering::Relaxed), WM_ANIMATION, WPARAM(chord), LPARAM(0)) };
             }
         }
         match verdict {
@@ -277,7 +300,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 /// Win press can reach the foreground window (UIPI drops input into an elevated one).
 fn can_take_over() -> bool {
     let dock = HWND(DOCK.load(Ordering::SeqCst) as *mut core::ffi::c_void);
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(dock) }.as_bool()
+    !dock.0.is_null() && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(dock) }.as_bool()
         && !native_start_open()
         && foreground_accepts_input()
 }
@@ -441,6 +464,25 @@ mod tests {
 
     fn run(events: &[(u32, bool)]) -> Vec<Verdict> {
         run_from(&mut WinKey::default(), events)
+    }
+
+    #[test]
+    fn desktop_chords_leave_the_lone_win_toggle_intact() {
+        for (key, shift, id) in [(0x44, false, 1), (0x4d, false, 2), (0x4d, true, 3), (0x28, false, 4)] {
+            assert_eq!(animation_chord(VK_LWIN, key, shift, false), Some(id));
+            assert_eq!(animation_chord(0, key, shift, false), None);
+            assert_eq!(animation_chord(VK_RWIN, key, shift, true), None);
+            let mut state = WinKey::default();
+            let mut keys = vec![(VK_LWIN, true)];
+            if shift {
+                keys.push((SHIFT, true));
+            }
+            keys.extend([(key, true), (key, false), (VK_LWIN, false)]);
+            let v = run_from(&mut state, &keys);
+            assert!(!v.contains(&Verdict::Toggle));
+            assert_eq!(state, WinKey::default());
+            assert_eq!(state.key(VK_RWIN, true, true).0.key(VK_RWIN, false, true).1, Verdict::Toggle);
+        }
     }
 
     #[test]

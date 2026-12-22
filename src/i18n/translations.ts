@@ -138,7 +138,7 @@ const en = {
   "tint.amber": "Amber Glow",
   "tint.ocean": "Deep Ocean",
   "settings.macosWindowAnimation": "macOS window open/close animation",
-  "settings.macosWindowAnimationHint": "Genie effect when a dock app's window minimizes or restores. Off: Windows' own animation",
+  "settings.macosWindowAnimationHint": "Animate app windows across the desktop. Turn off to restore Windows animations.",
   "switch.on": "On",
   "switch.off": "Off",
   "settings.windowAnimationStyle": "Window animation style",

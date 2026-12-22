@@ -13,21 +13,85 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
-use super::taskbar;
+use super::{anim_suppress, taskbar};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+use windows::core::PCWSTR;
+
+static READY: AtomicBool = AtomicBool::new(false);
+pub fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
+/// Write and flush the complete replacement before exposing the journal to recovery.
+pub fn persist(file: &std::path::Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    let Some(dir) = file.parent() else { return false };
+    let tmp = file.with_extension("json.tmp");
+    let save = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(tmp, file)
+    };
+    save().is_ok()
+}
+
+fn event(pid: u32) -> Vec<u16> {
+    super::wide(&format!("Local\\LucentGuardianReady-{pid}"))
+}
 
 pub const GUARDIAN_FLAG: &str = "--lucent-guardian";
 
 /// Launch the guardian for the current process. Failure is logged, never fatal.
 pub fn spawn() {
     let Ok(exe) = std::env::current_exe() else { return };
+    let name = event(std::process::id());
+    let Ok(signal) = (unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }) else {
+        return;
+    };
     let result = Command::new(exe)
         .arg(GUARDIAN_FLAG)
         .arg(std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW.0 | DETACHED_PROCESS.0)
         .spawn();
-    if let Err(err) = result {
-        eprintln!("[lucent] could not start taskbar guardian: {err}");
+    let ok = result.is_ok() && unsafe { WaitForSingleObject(signal, 3000) } == WAIT_OBJECT_0;
+    unsafe {
+        let _ = CloseHandle(signal);
     }
+    let Ok(mut child) = result else {
+        super::exit_log("Guardian spawn failed");
+        return;
+    };
+    if !ok {
+        super::exit_log("Guardian did not signal readiness");
+        return;
+    }
+    READY.store(true, Ordering::Release);
+    if std::thread::Builder::new()
+        .name("lucent-guardian-watch".into())
+        .spawn(move || {
+            let _ = child.wait();
+            READY.store(false, Ordering::Release);
+            taskbar::restore();
+            anim_suppress::restore();
+        })
+        .is_err()
+    {
+        READY.store(false, Ordering::Release);
+    }
+}
+
+fn repair() {
+    // A quick relaunch owns recovery once it has the instance mutex.
+    let Some(_instance) = super::acquire_single_instance() else {
+        return;
+    };
+    anim_suppress::repair_from_persisted();
+    taskbar::repair_from_persisted();
+    super::appbar::repair_from_persisted();
 }
 
 /// Guardian entry point: block until `pid` exits, then repair if needed.
@@ -35,10 +99,13 @@ pub fn run(pid: u32) {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
             // The watched process is already gone.
-            taskbar::repair_from_persisted();
-            super::appbar::repair_from_persisted();
+            repair();
             return;
         };
+        if let Ok(signal) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event(pid).as_ptr())) {
+            let _ = SetEvent(signal);
+            let _ = CloseHandle(signal);
+        }
         let waited = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
         let _ = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code);
@@ -46,9 +113,7 @@ pub fn run(pid: u32) {
         if waited == WAIT_OBJECT_0 {
             // Exit code 0 after a logged quit is normal; anything else is a crash or a hard kill.
             super::exit_log(&format!("guardian: lucent pid {pid} ended with exit code {code:#x}"));
-            taskbar::repair_from_persisted();
-            // A killed Lucent never removed its appbars: Explorer would keep their bands off the work area.
-            super::appbar::repair_from_persisted();
+            repair();
         }
     }
 }

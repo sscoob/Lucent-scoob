@@ -220,8 +220,16 @@ pub fn paste(id: u64) -> Result<&'static str, String> {
     unsafe {
         if GetForegroundWindow() != target {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            super::apps_enum::focus(target);
+            super::genie::focus(target);
+            // Restore is asynchronous. Never paste into another app while it is still moving.
+            let deadline = std::time::Instant::now() + Duration::from_millis(900);
+            while GetForegroundWindow() != target && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             std::thread::sleep(Duration::from_millis(80));
+        }
+        if GetForegroundWindow() != target {
+            return Ok("copied");
         }
     }
     send_ctrl_v()?;

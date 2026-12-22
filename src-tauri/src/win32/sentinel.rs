@@ -135,6 +135,7 @@ fn dispatch(event: SentinelEvent) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_RESTORE_ID => {
+            super::anim_suppress::restore();
             taskbar::restore();
             dispatch(SentinelEvent::EmergencyRestore);
             LRESULT(0)
@@ -156,11 +157,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
+            super::anim_suppress::restore();
             taskbar::restore();
             dispatch(SentinelEvent::SessionEnding);
             LRESULT(1)
         }
         WM_ENDSESSION => {
+            super::anim_suppress::restore();
             taskbar::restore();
             LRESULT(0)
         }
@@ -177,6 +180,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(1)
         }
         WM_CLOSE => {
+            super::anim_suppress::restore();
             taskbar::restore();
             dispatch(SentinelEvent::CloseRequested);
             LRESULT(0)

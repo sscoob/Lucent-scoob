@@ -100,7 +100,8 @@ export const ipc = {
   /** Settings preview: a stand-in window pours into the dock and back at the current speed. */
   previewWindowAnimation: () => invoke<void>("preview_window_animation"),
   /** Each dock-listed window's icon rect (screen px): target of the title-bar minimize genie. */
-  setDockIconRects: (icons: [number, [number, number, number, number]][]) => invoke<void>("set_dock_icon_rects", { icons }),
+  setDockIconRects: (icons: [number, [number, number, number, number]][], exeIcons: [string, [number, number, number, number]][], anchor: [number, number, number, number]) =>
+    invoke<void>("set_dock_icon_rects", { icons, exeIcons, anchor }),
   getAppWindowPreviews: (appId: string) => invoke<WindowPreview[]>("get_app_window_previews", { appId }),
   focusAppWindow: (hwnd: number) => invoke<void>("focus_app_window", { hwnd }),
   closeAppWindow: (hwnd: number) => invoke<void>("close_app_window", { hwnd }),

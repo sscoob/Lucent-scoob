@@ -18,7 +18,7 @@ export type TaskbarMode = "native" | "auto_hide" | "completely_hidden";
 export type Language = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "fa";
 /** « Window Animation Style » (genie.rs `Style`): "none" = instant, no transition at all. */
 export type WindowAnimationStyle = "genie" | "pop" | "glide" | "windows" | "none";
-/** Genie length preset: fast 190 ms, normal 260 ms, smooth 340 ms (other styles scale with it). */
+/** Genie length preset: fast 348-370 ms, normal 470-500 ms, smooth 621-661 ms (other styles scale with it). */
 export type WindowAnimationSpeed = "fast" | "normal" | "smooth";
 export type GlassTint = "clear" | "azure" | "violet" | "mint" | "smoke" | "rose" | "amber" | "ocean";
 
@@ -112,7 +112,7 @@ export interface Settings {
   glassAllMonitors: boolean;
   /** « Masquer automatiquement le dock »: slides away when the cursor leaves, back at the screen edge. */
   autoHideDock: boolean;
-  /** macOS genie when a dock window minimizes / restores; off = Windows' own animation. */
+  /** Animate eligible desktop windows. Disable to restore Windows animations. */
   macosWindowAnimation: boolean;
   windowAnimationStyle: WindowAnimationStyle;
   windowAnimationSpeed: WindowAnimationSpeed;
