@@ -1629,6 +1629,7 @@ fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     let _ = app.emit("dock:autohide", auto_hidden);
     let _ = app.emit("dock:fullscreen", fullscreen);
     super::telemetry::set_dock_hidden(fullscreen || auto_hidden);
+    super::audio::refresh_music();
 }
 
 fn show_overlays(dock: &WebviewWindow, toast: Option<&WebviewWindow>) {
@@ -1722,15 +1723,24 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     let app_in_front = desktop_only && !desktop_in_front(foreground_info(unsafe { GetForegroundWindow() }).as_ref());
                     fullscreen = app_in_front || (enabled && fullscreen_in_front(dock_hwnd));
                     // Each extra dock hides only for a fullscreen app on its own monitor.
+                    let mut any_visible = false;
                     for window in extra_docks(&app) {
                         let Ok(raw) = window.hwnd() else { continue };
                         let hide = app_in_front || (enabled && fullscreen_in_front(HWND(raw.0)));
                         let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);
+                        let tucked = extra_auto.get(window.label()).is_some_and(AutoHide::is_hidden);
+                        any_visible |= !hide && !tucked;
+                        if hide != was {
+                            let _ = app.emit("dock:autohide-extra", (window.label(), hide || tucked));
+                        }
                         if hide && !was {
                             hide_overlay(&window);
                         } else if !hide && (was || foreground_changed) {
                             show_no_activate(&window);
                         }
+                    }
+                    if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
+                        super::audio::refresh_music();
                     }
                 }
                 // Edge hover never reveals the dock over a fullscreen app (aim flicks); only the opt-in
@@ -1902,6 +1912,11 @@ pub fn start_fullscreen_watch(app: AppHandle) {
 
 /// The main dock is slid away by auto-hide (mirrors the last `emit_hidden`), for the bug report.
 static MAIN_AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);
+static EXTRA_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn extra_dock_visible() -> bool {
+    EXTRA_VISIBLE.load(Ordering::Relaxed)
+}
 
 pub fn main_dock_hidden() -> bool {
     MAIN_AUTO_HIDDEN.load(Ordering::Relaxed) || MAIN_FULLSCREEN.load(Ordering::Relaxed)

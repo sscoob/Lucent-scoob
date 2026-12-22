@@ -35,11 +35,12 @@ import { brightDiffusion, type FrostPreset } from "../engine/ThemeEngine";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isExtraDock, subscribe } from "../lib/ipc";
 import type { DockPosition } from "../types/lucent";
-import { waveStrength } from "../lib/ambient";
-import { MAG_HEADROOM, getGlassHover, onGlassHover } from "../lib/magnify";
+import { BAND_COUNT, CREST_PX, MusicWaves } from "../lib/ambient";
+import { GLASS_BULGE, getGlassHover, onGlassHover } from "../lib/magnify";
 
 /** Transparent CSS px around the pill inside the canvas: bulge, stretch and drop shadow room. */
-const PAD = MAG_HEADROOM;
+// The native window leaves 470px inward and its idle region includes 100px.
+const PAD = Math.ceil(CREST_PX + GLASS_BULGE + 21 + 2);
 
 const VERT = `#version 300 es
 in vec2 a_pos;
@@ -134,7 +135,10 @@ uniform float u_hoverY;       // −1 at the screen-edge rim .. +1 at the screen
 uniform float u_hoverVel;     // CSS px/s
 uniform float u_hoverRadius;  // droplet sigma, device px
 uniform float u_edgeDir;      // +1 docked at the bottom (centre side = up), −1 docked at the top
-uniform vec2 u_wave;          // seconds, smoothed output strength (zero when disabled)
+uniform vec2 u_wave;          // seconds, smoothed bass + overall energy
+uniform float u_bands[${BAND_COUNT}];
+uniform int u_count;
+uniform vec2 u_gap;           // room at screen edge and end caps, CSS px
 uniform vec2 u_inward;        // unit vector from dock edge toward screen centre
 uniform vec3 u_amb[3];        // the dock's live ambient palette (cover art), eased; [0] tints highlights
 #define u_ambient u_amb[0]
@@ -171,26 +175,39 @@ float dropletPx(float x) {
   return u_hoverActive * u_dpr * (13.71 * exp(-0.5 * u2) - 5.21 * exp(-0.125 * u2));
 }
 
-// The capsule deformed by the droplet. hp = resting half extents.
+// Monotone cubic Hermite interpolation. Flat tangents at extrema give round
+// crests without overshoot. Resting knots just inside the corners pin the ends.
+float knot(int i) {
+  if (i < 0 || i >= u_count) return 0.0;
+  return u_bands[i];
+}
+
+float tangent(float a, float b) {
+  return a * b > 0.0 ? 2.0 * a * b / (a + b) : 0.0;
+}
+
+float waveHeight(vec2 p, vec2 hp, float r) {
+  vec2 axis = abs(u_inward.yx);
+  float span = max(1.0, dot(hp, axis) - r);
+  float x = clamp(0.5 + 0.5 * dot(p, axis) / span, 0.0, 1.0) * float(u_count + 1);
+  int i = int(x) - 1;
+  float t = fract(x);
+  float a = knot(i-1), b = knot(i), c = knot(i+1), d = knot(i+2);
+  float slope = (1.0-t) * tangent(b-a, c-b) - t * tangent(c-b, d-c);
+  return (mix(b, c, t*t*(3.0-2.0*t)) + t*(1.0-t)*slope) * ${CREST_PX}.0 * u_dpr;
+}
+
+// Move only the inward edge. The hover droplet adds its full displacement.
 float sdPill(vec2 p, vec2 hp, float r) {
-  // Move only the inward rim. Taper before the corners and keep the full hover droplet.
   if (u_wave.y > 0.0) {
-    vec2 axis = abs(u_inward.yx);
-    float x = dot(p, axis) / u_dpr;
-    float span = dot(hp, axis) / u_dpr;
-    float taper = smoothstep(0.0, min(span, 56.0), span - abs(x));
-    float t = u_wave.x;
-    float crest = 0.5 + 0.28 * sin(x * 0.029 - t * 3.4)
-                      + 0.14 * sin(x * 0.047 + t * 4.1)
-                      + 0.08 * sin(x * 0.073 - t * 5.6);
-    float swell = taper * u_wave.y * (1.0 + 8.0 * crest * crest) * u_dpr;
+    float swell = waveHeight(p, hp, r);
     p -= 0.5 * swell * u_inward;
     hp += 0.5 * swell * abs(u_inward);
   }
   float b = dropletPx(p.x);
   float riding = smoothstep(0.1, 0.9, -u_hoverY);   // cursor near the screen-edge rim
   float bc = b * (1.0 - 0.25 * riding);
-  float be = b * 0.32 * riding;                     // stays inside the 10px screen-edge margin
+  float be = min(b * 0.32 * riding, max(0.0, u_gap.x - 1.0) * u_dpr);
   float bTop = u_edgeDir > 0.0 ? bc : be;
   float bBot = u_edgeDir > 0.0 ? be : bc;
   float cx = cursorX();
@@ -210,10 +227,13 @@ void main() {
   float r = min(u_radius, min(hp.x, hp.y));
   float d = sdPill(p, hp, r);
 
-  // Outward unit normal from the SDF gradient (follows the droplet's curve).
-  vec2 e = vec2(1.0, 0.0);
-  vec2 n = vec2(sdPill(p + e.xy, hp, r) - sdPill(p - e.xy, hp, r), sdPill(p + e.yx, hp, r) - sdPill(p - e.yx, hp, r));
-  n = normalize(n + 1e-6);
+  // Screen derivatives include the slope of both deformations. Correct the
+  // bevel width on steep flanks while keeping the outer halo bounded.
+  vec2 gradient = vec2(dFdx(d), dFdy(d));
+  vec2 n = normalize(gradient + 1e-6);
+  float outerD = d;
+  d /= max(1.0, length(gradient));
+  float wet = u_wave.y * max(dot(n, u_inward), 0.0);
 
   float dxc = p.x - cursorX();
   float prox = u_hoverActive * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
@@ -226,7 +246,7 @@ void main() {
   float bend = pow(rimF, 1.85);
 
   // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-  vec2 uv = puv - n * bend * u_refract * (1.0 + 0.35 * prox) / pill_size;
+  vec2 uv = puv - n * bend * u_refract * (1.0 + 0.35 * prox + 0.42 * wet) / pill_size;
 
   // Liquid lens under the cursor: radial magnification toward the droplet centre.
   vec2 lensCenter = vec2((u_hoverX - u_pad.x) / pill_size.x, 0.5);
@@ -245,6 +265,7 @@ void main() {
   // glass must not compete with the dock's own type. The rim keeps its crisp refraction.
   float centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum));
   float sharpMix = u_clarity * mix(centreSharp, 1.0, pow(rimF, 0.8));
+  sharpMix += (1.0 - sharpMix) * wet * sqrt(rimF) * 0.52;
   vec3 col;
   col.r = mix(frost(uv + disp).r, clear(uv + disp).r, sharpMix);
   col.g = mix(frost(uv).g, clear(uv).g, sharpMix);
@@ -265,7 +286,10 @@ void main() {
   // Chosen glass tint (Settings / Setup Wizard swatches): coloured glass over the whole body, under
   // the highlights so the rim stays crisp. The backdrop shows through as a colour filter (multiply
   // keeps its detail), blended with the tint itself, sweeping left -> right across the palette.
-  vec3 sweep = mix(mix(u_amb[0], u_amb[1], clamp(puv.x * 2.0, 0.0, 1.0)), u_amb[2], clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
+  float along = dot(puv, abs(u_inward.yx));
+  float drift = u_wave.y * 0.15 * sin(4.0 * along - 1.7 * u_wave.x);
+  float hue = mix(along + drift, puv.x, u_tintFill);
+  vec3 sweep = mix(mix(u_amb[0], u_amb[1], clamp(hue * 2.0, 0.0, 1.0)), u_amb[2], clamp(hue * 2.0 - 1.0, 0.0, 1.0));
   col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill);
 
   // Soft inner ambient shadow, heavier along the bottom, for depth.
@@ -310,23 +334,32 @@ void main() {
   col = mix(col, glintCol, glint * u_rim * (0.38 * centreSide + 0.10));
 
   // Music tint over the whole glass, droplet included, so the bulge never shows a colour seam.
-  col = mix(col, u_amb[2], ambLayer(puv, 0.92, 0.34) * u_ambientMix);
-  col = mix(col, u_amb[1], ambLayer(puv, 0.52, 0.30) * u_ambientMix);
-  col = mix(col, u_amb[0], ambLayer(puv, 0.10, 0.40) * u_ambientMix);
+  vec2 musicUV = mix(vec2(along + drift, dot(puv, abs(u_inward))), puv, u_tintFill);
+  float musicMix = u_ambientMix * (1.0 + 0.22 * u_wave.y);
+  col = mix(col, u_amb[2], ambLayer(musicUV, 0.92, 0.34) * musicMix);
+  col = mix(col, u_amb[1], ambLayer(musicUV, 0.52, 0.30) * musicMix);
+  col = mix(col, u_amb[0], ambLayer(musicUV, 0.10, 0.40) * musicMix);
+  float catchLight = pow(max(0.0, dot(n, 0.94*u_inward - 0.34*abs(u_inward.yx))), 12.0);
+  col = mix(col, mix(vec3(1.0), sweep, 0.25), wet * u_rim * (0.28 * fresnel + band * (0.22 + 0.5 * catchLight)));
 
   col = mix(col, u_body, u_pure);
   float alpha = 1.0 - smoothstep(-0.75 * u_dpr, 0.75 * u_dpr, d);
   // Drop shadow cast by the same deformed capsule (light from above), premultiplied black.
   // Two layers like a real object on a surface: a tight contact shadow for separation and a wide,
   // faint, eased penumbra. The single 0.26 slab read as a grey smudge over white windows.
-  // Offset + falloff stay inside the 22 px canvas pad (no clipped edge).
+  // Offset + falloff stay inside the canvas pad even with a full crest and droplet.
   float ds = sdPill(p + vec2(0.0, 2.0 * u_dpr), hp, r);
   float dsw = sdPill(p + vec2(0.0, 5.0 * u_dpr), hp, r);
   float contact = 0.13 * (1.0 - smoothstep(-1.0 * u_dpr, 5.0 * u_dpr, ds));
   float penumbra = 1.0 - smoothstep(-4.0 * u_dpr, 16.0 * u_dpr, dsw);
   float shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
   // Music glow around the deformed capsule (replaces the rectangular CSS box-shadow).
-  float glow = (0.55 + 0.10 * u_wave.y) * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, d));
+  // Fade the outward halo within the actual window, even at a small dock offset.
+  vec2 room = u_gap + vec2(dot(hp, abs(u_inward)) + dot(p, u_inward),
+                           dot(hp - abs(p), abs(u_inward.yx))) / u_dpr;
+  float fade = smoothstep(0.5, 9.0, min(room.x, room.y));
+  shadow *= fade;
+  float glow = fade * (0.55 + 0.18 * u_wave.y) * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, outerD));
   vec3 halo = mix(u_ambient, sweep, 1.0 - u_tintFill);
   float outA = shadow + glow - shadow * glow;
   o = vec4(clamp(col, 0.0, 1.0) * alpha + (1.0 - alpha) * glow * halo, alpha + (1.0 - alpha) * outA);
@@ -386,6 +419,8 @@ function makeTarget(gl: WebGL2RenderingContext, w: number, h: number): Target {
 class GlassRenderer {
   /** « Effet de bulle »: 0 keeps the capsule rigid under the cursor (no droplet, lens or glint). */
   bulge = 1;
+  gap = 10;
+  readonly waves = new MusicWaves();
   private gl: WebGL2RenderingContext;
   private down: WebGLProgram;
   private up: WebGLProgram;
@@ -583,7 +618,7 @@ class GlassRenderer {
   }
 
   /** Composite pass only (hover animation, optics, radius, luminance / ambient easing). */
-  composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number, strength: number): boolean {
+  composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number): boolean {
     const gl = this.gl;
     const input = this.blurred;
     const w = this.canvas.width;
@@ -624,7 +659,12 @@ class GlassRenderer {
     gl.uniform1f(u("u_hoverRadius"), hover.radius * dpr);
     gl.uniform1f(u("u_edgeDir"), edge === "top" ? -1 : 1);
     gl.uniform2f(u("u_inward"), edge === "left" ? 1 : edge === "right" ? -1 : 0, edge === "bottom" ? 1 : edge === "top" ? -1 : 0);
-    gl.uniform2f(u("u_wave"), time, strength);
+    const vertical = edge === "left" || edge === "right";
+    const room = vertical ? window.innerHeight - h / dpr : window.innerWidth - w / dpr;
+    gl.uniform2f(u("u_gap"), this.gap, PAD + room / 2);
+    gl.uniform2f(u("u_wave"), time, this.waves.strength);
+    gl.uniform1fv(u("u_bands[0]"), this.waves.bands);
+    gl.uniform1i(u("u_count"), this.waves.count);
     gl.uniform3fv(u("u_amb[0]"), ambient);
     gl.uniform1f(u("u_ambientMix"), ambientMix);
     gl.uniform1f(u("u_tintFill"), tintFill);
@@ -734,6 +774,7 @@ export function LiquidGlassCanvas(props: {
   /** « Effet de bulle » (default on). */
   bulge?: boolean;
   waves: boolean;
+  edgeGap: number;
   edge: DockPosition;
   /** Solid themes (Pure OLED, Frost White, Obsidian): a flat colour replaces the desktop capture. */
   solid?: string;
@@ -748,7 +789,8 @@ export function LiquidGlassCanvas(props: {
   edgeRef.current = props.edge;
   const wavesRef = useRef(props.waves);
   wavesRef.current = props.waves;
-  const meter = useRef({ peak: 0, at: -Infinity });
+  const gapRef = useRef(props.edgeGap);
+  gapRef.current = props.edgeGap;
   const solidRef = useRef(solid);
   solidRef.current = solid;
   const rendererRef = useRef<GlassRenderer | null>(null);
@@ -763,7 +805,7 @@ export function LiquidGlassCanvas(props: {
   frostRef.current = frost;
   const activeCb = useRef(onActiveChange);
   activeCb.current = onActiveChange;
-  const redraw = useRef<(() => void) | null>(null);
+  const redraw = useRef<((music?: boolean) => void) | null>(null);
   // Bumped when the browser gives back a lost WebGL context: the renderer is rebuilt from scratch.
   const [generation, setGeneration] = useState(0);
 
@@ -790,7 +832,8 @@ export function LiquidGlassCanvas(props: {
     let fetched = -1;
     let hasFrame = false;
     let raf = 0;
-    let waveTimer = 0;
+    let musicOnly = false;
+    let nextFrame = 0;
     let lum = -1;
     let easedAt = 0;
     let lumCss = "";
@@ -799,7 +842,6 @@ export function LiquidGlassCanvas(props: {
     const amb = [1, 1, 1, 1, 1, 1, 1, 1, 1];
     let ambMix = 0;
     let tintMix = 0;
-    let strength = 0;
 
     const host = canvas.parentElement;
     const mirrorLuminance = () => {
@@ -818,15 +860,20 @@ export function LiquidGlassCanvas(props: {
 
     const draw = (now: number) => {
       raf = 0;
-      window.clearTimeout(waveTimer);
       if (disposed || lost) return;
+      // Cap music-only composites at 60 Hz. Hover and desktop changes can preempt.
+      if (musicOnly && now + 0.5 < nextFrame) {
+        scheduleDraw(true);
+        return;
+      }
+      nextFrame = (musicOnly && now - nextFrame < 16 ? nextFrame : now) + 1000 / 60;
       // More diffusion over bright backdrops (from the eased luminance), in 0.1 steps so the cached
       // blur pyramid is rebuilt at most ~10 times while the luminance eases.
       const frost = brightDiffusion(frostRef.current, lum < 0 ? 0 : Math.round(10 * smoothstep(0.4, 0.8, lum)) / 10);
       renderer.bulge = bulgeRef.current ? 1 : 0;
       let ok = renderer.prepare(frost);
       if (ok) {
-        const dt = easedAt ? Math.min(0.1, (now - easedAt) / 1000) : 0;
+        const dt = easedAt ? Math.max(0, Math.min(0.1, (now - easedAt) / 1000)) : 1 / 60;
         easedAt = now;
         const target = renderer.luminance;
         const k = 1 - Math.exp(-dt / LUM_TAU);
@@ -840,19 +887,16 @@ export function LiquidGlassCanvas(props: {
         ambMix += ((goal ? 1 : 0) - ambMix) * a;
         const tintGoal = goal ? tintRef.current : 0;
         tintMix += (tintGoal - tintMix) * a;
-        const { peak, at } = meter.current;
-        strength = wavesRef.current ? waveStrength(strength, peak, now - at, dt) : 0;
-        ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000, strength);
+        renderer.gap = gapRef.current;
+        const moving = renderer.waves.step(now, dt, wavesRef.current);
+        ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000);
         mirrorLuminance();
         // Keep easing (composite-only frames, ~1 s at most).
         const easing =
           Math.abs(target - lum) > 0.004 ||
           Math.abs(inkGoal - ink) > 0.002 || Math.abs((goal ? 1 : 0) - ambMix) > 0.004 || Math.abs(tintGoal - tintMix) > 0.004 || (goal !== null && goal.some((v, i) => Math.abs(v - amb[i]) > 0.004));
-        if (easing) scheduleDraw();
-        else if (wavesRef.current) {
-          // Limit music-only frames on high-refresh monitors. Hover and desktop frames can still preempt.
-          waveTimer = window.setTimeout(scheduleDraw, 12);
-        } else easedAt = 0;
+        if (easing || moving) scheduleDraw(!easing);
+        else easedAt = 0;
       }
       if (ok !== hasFrame) {
         hasFrame = ok;
@@ -861,8 +905,12 @@ export function LiquidGlassCanvas(props: {
         activeCb.current(ok);
       }
     };
-    const scheduleDraw = () => {
-      if (!raf && !disposed) raf = requestAnimationFrame(draw);
+    const scheduleDraw = (music = false) => {
+      if (disposed || lost) return;
+      if (!raf) {
+        musicOnly = music;
+        raf = requestAnimationFrame(draw);
+      } else if (!music) musicOnly = false;
     };
     redraw.current = scheduleDraw;
 
@@ -903,6 +951,7 @@ export function LiquidGlassCanvas(props: {
         canvas.height = h;
         // Resizing clears the buffer: repaint before this frame is shown (an rAF draw left the bar transparent for one).
         if (raf) cancelAnimationFrame(raf);
+        musicOnly = false;
         draw(performance.now());
       }
     };
@@ -918,7 +967,6 @@ export function LiquidGlassCanvas(props: {
     const onLost = (e: Event) => {
       e.preventDefault();
       lost = true;
-      window.clearTimeout(waveTimer);
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
       if (hasFrame) {
@@ -946,7 +994,6 @@ export function LiquidGlassCanvas(props: {
 
     return () => {
       disposed = true;
-      window.clearTimeout(waveTimer);
       redraw.current = null;
       rendererRef.current = null;
       off();
@@ -987,9 +1034,13 @@ export function LiquidGlassCanvas(props: {
 
   useEffect(() => {
     if (!props.waves) return;
-    meter.current = { peak: 0, at: -Infinity };
-    return subscribe("media:peak", (peak) => {
-      meter.current = { peak, at: performance.now() };
+    return subscribe("media:spectrum", (bands) => {
+      const renderer = rendererRef.current;
+      const canvas = canvasRef.current;
+      if (!renderer || !canvas) return;
+      const vertical = edgeRef.current === "left" || edgeRef.current === "right";
+      const span = (vertical ? canvas.height : canvas.width) / window.devicePixelRatio - 2 * PAD;
+      if (renderer.waves.receive(bands, performance.now(), span)) redraw.current?.(true);
     });
   }, [props.waves]);
 
@@ -997,7 +1048,7 @@ export function LiquidGlassCanvas(props: {
   useEffect(() => {
     ambientRef.current = ambient.length ? [0, 1, 2].flatMap((i) => cssRgb(ambient[i] ?? ambient[0])) : null;
     redraw.current?.();
-  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.edge]);
+  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.edge, props.edgeGap]);
 
   // The canvas covers the pill's border box (the pill border is transparent while glass is live)
   // plus PAD on every side, where the droplet, the stretched ends and the drop shadow are drawn.

@@ -257,7 +257,7 @@ export interface AppEvents {
   "layout:changed": { source: string; layout: LayoutItem[] };
   "provider:update": ProviderResult;
   "telemetry:sample": TelemetrySample;
-  "media:peak": number;
+  "media:spectrum": number[];
   /** `coverKept`: the cover did not change and was left out (`thumbnail` is null); keep the current one. */
   "media:state": MediaState & { coverKept?: boolean };
   "clipboard:changed": ClipItem[];

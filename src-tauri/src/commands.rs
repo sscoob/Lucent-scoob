@@ -46,6 +46,7 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     let previous = state.settings.read().clone();
     settings.save(&state.db)?;
     *state.settings.write() = settings.clone();
+    audio::refresh_music();
     crate::diagnostics::settings_saved(&previous, &settings);
 
     if previous.taskbar_mode != settings.taskbar_mode {

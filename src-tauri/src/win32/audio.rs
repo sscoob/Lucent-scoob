@@ -5,7 +5,7 @@
 //! callbacks. Tauri commands talk to it over a channel; it answers with the fresh state.
 //!
 //! * `IAudioEndpointVolumeCallback` pushes external changes (media keys, the volume flyout,
-//!   Liner, the mixer) to the dock as `audio:state` immediately; only music peaks are sampled.
+//!   Liner, the mixer) to the dock as `audio:state` immediately; music spectrum sampling runs only on demand.
 //! * `IMMNotificationClient` re-binds the endpoint when the default output device changes or a
 //!   device appears / disappears.
 //! * Switching the default output uses the shell's `IPolicyConfig` (the interface the Sound
@@ -14,7 +14,10 @@
 //!   executable (a browser plays through several), expired sessions are dropped.
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod loopback;
+mod spectrum;
 
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
@@ -170,7 +173,7 @@ enum Command {
     SetDefault(String),
     /// Default device changed / devices added or removed (from the notification client).
     Rebind,
-    Music(Option<String>),
+    Music,
     Probe(String, Sender<bool>),
     /// Per-app mixer (replies on its own channel).
     Sessions(Sender<Result<Vec<AppAudio>, String>>),
@@ -538,15 +541,16 @@ fn apply(enumerator: &IMMDeviceEnumerator, bound: &mut Option<Bound>, command: C
                 };
                 b.endpoint.SetMute(target, &LUCENT_CONTEXT).map_err(|e| e.to_string())?;
             }
-            Command::Music(_) | Command::Probe(..) | Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..) => {}
+            Command::Music | Command::Probe(..) | Command::Rebind | Command::SetDefault(_) | Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..) => {}
         }
     }
     Ok(())
 }
 
-/// Called at the SMTC poll rate. All COM objects stay on the audio thread.
-pub fn monitor_music(source: Option<&str>) {
-    notify(Command::Music(source.map(str::to_owned)));
+/// Re-evaluate the current state on the worker so concurrent visibility,
+/// settings and playback changes cannot re-enable a stale session.
+pub fn refresh_music() {
+    notify(Command::Music);
 }
 
 /// Slow-path evidence for stale playback status. Never infer playback from system-wide sound.
@@ -589,6 +593,53 @@ fn music_peak(meters: &[IAudioMeterInformation]) -> f32 {
     meters.iter().filter_map(|m| unsafe { m.GetPeakValue().ok() }).fold(0.0, f32::max).clamp(0.0, 1.0)
 }
 
+const FRAME: Duration = Duration::from_millis(25);
+
+struct Music {
+    source: String,
+    capture: Option<loopback::Loopback>,
+    meters: Vec<IAudioMeterInformation>,
+    envelope: spectrum::Envelope,
+    last: Instant,
+    retry: Instant,
+}
+
+impl Music {
+    fn start(bound: &Bound, source: String) -> Self {
+        let now = Instant::now();
+        let mut music = Self { source, capture: None, meters: Vec::new(), envelope: Default::default(), last: now, retry: now };
+        music.connect(bound);
+        music
+    }
+
+    fn connect(&mut self, bound: &Bound) {
+        self.capture = loopback::Loopback::open(&bound.device);
+        if self.capture.is_some() {
+            self.meters.clear();
+        } else {
+            self.use_meters(bound);
+        }
+    }
+
+    fn use_meters(&mut self, bound: &Bound) {
+        self.capture = None;
+        self.meters = music_meters(&bound.device, &self.source, true);
+        self.retry = Instant::now() + Duration::from_secs(4);
+    }
+
+    fn frame(&mut self, bound: &Bound) -> [u8; spectrum::BANDS] {
+        let dt = self.last.elapsed().as_secs_f32().min(0.1);
+        self.last = Instant::now();
+        if let Some(client) = &mut self.capture {
+            if let Ok(levels) = client.read() {
+                return self.envelope.update(levels, dt);
+            }
+            self.use_meters(bound);
+        }
+        self.envelope.fallback(music_peak(&self.meters), dt)
+    }
+}
+
 fn run(rx: Receiver<(Command, Option<Reply>)>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -615,22 +666,24 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     // Core Audio DLLs and per-device property stores are loaded once at startup; return the pages.
     super::memory::request_trim(Duration::from_secs(2));
 
-    let mut meters = Vec::new();
+    let mut music: Option<Music> = None;
     loop {
-        let (command, reply) = if meters.is_empty() {
-            let Ok(request) = rx.recv() else { break };
-            request
-        } else {
-            match rx.recv_timeout(Duration::from_millis(40)) {
-                Ok(request) => request,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(app) = APP.get() {
-                        let _ = app.emit("media:peak", music_peak(&meters));
-                    }
-                    continue;
+        let (command, reply) = if let (Some(active), Some(device)) = (&mut music, &bound) {
+            // Commands must neither starve frames nor wait behind a capture sleep.
+            if active.last.elapsed() >= FRAME {
+                let bands = active.frame(device);
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("media:spectrum", bands);
                 }
             }
+            match rx.recv_timeout(FRAME.saturating_sub(active.last.elapsed())) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        } else {
+            let Ok(request) = rx.recv() else { break };
+            request
         };
         if let Command::Probe(source, reply) = command {
             let audible = bound.as_ref().is_some_and(|b| {
@@ -641,21 +694,34 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
             let _ = reply.send(audible);
             continue;
         }
-        if let Command::Music(source) = command {
-            meters = match (&bound, source) {
-                (Some(b), Some(id)) => music_meters(&b.device, &id, true),
-                _ => Vec::new(),
-            };
-            continue;
+        let rebind = matches!(command, Command::Rebind | Command::SetDefault(_));
+        if rebind {
+            music = None; // Stop and release the old client before replacing the device.
         }
-        if matches!(command, Command::Rebind | Command::SetDefault(_)) {
-            meters.clear();
+        if matches!(command, Command::Music) {
+            let source = APP.get().and_then(super::media_smtc::wave_source);
+            match (&bound, source) {
+                (Some(b), Some(id)) => {
+                    if let Some(active) = music.as_mut().filter(|m| m.source == id) {
+                        if active.capture.is_none() && Instant::now() >= active.retry {
+                            active.connect(b);
+                        }
+                    } else {
+                        music = Some(Music::start(b, id));
+                    }
+                }
+                _ => music = None,
+            }
+            continue;
         }
         if matches!(command, Command::Sessions(_) | Command::SetAppVolume(..) | Command::SetAppMute(..)) {
             apply_session_command(bound.as_ref(), command);
             continue;
         }
         let result = apply(&enumerator, &mut bound, command);
+        if rebind {
+            refresh_music();
+        }
         let state = read_state(&enumerator, bound.as_ref());
         publish(state.clone());
         if let Some(reply) = reply {
@@ -729,6 +795,26 @@ mod tests {
         assert_eq!((g.name.as_str(), g.pid, g.pids.clone(), g.active, g.volume, g.muted), ("Google Chrome", 10, vec![10, 11], true, 80, false));
         assert_eq!(groups[2].name, "Discord");
         assert!(!groups.iter().any(|g| g.pids.contains(&30)));
+    }
+
+    #[test]
+    #[ignore = "requires a shared-mode Windows audio output"]
+    fn live_loopback_reopens() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
+        let bound = bind_default(&enumerator).expect("default output");
+        for _ in 0..2 {
+            let mut capture = loopback::Loopback::open(&bound.device).expect("loopback");
+            let mut envelope = spectrum::Envelope::default();
+            let mut bands = [0; spectrum::BANDS];
+            for _ in 0..8 {
+                std::thread::sleep(FRAME);
+                let levels = capture.read().unwrap();
+                assert!(levels.iter().all(|v| v.is_finite()));
+                bands = envelope.update(levels, FRAME.as_secs_f32());
+            }
+            eprintln!("loopback spectrum: {bands:?}");
+        }
     }
 
     #[test]

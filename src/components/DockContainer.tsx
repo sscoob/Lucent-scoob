@@ -36,6 +36,7 @@ import { broadcast, ipc, isExtraDock, subscribe, type HitRect } from "../lib/ipc
 import { forgetMiniPlayerSpot, setMiniPlayerSpot } from "../widgets/MediaController";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { clamp } from "../lib/format";
+import { CREST_PX } from "../lib/ambient";
 import { useAmbientColors } from "../lib/useAmbient";
 import { getWidget, sanitizeLayout, widgetName } from "../widgets/WidgetRegistry";
 import { SearchWidget } from "../widgets/SearchWidget";
@@ -655,6 +656,7 @@ export function DockContainer() {
   // ------------------------------------------------------------ render
 
   const hidden = fullscreen;
+  const labelLift = waves ? Math.ceil(CREST_PX + GLASS_BULGE + 5) : MAG_HEADROOM;
   const snapDy = drag?.kind === "snap" ? drag.dy : 0;
   const ambientVars = Object.fromEntries([0, 1, 2].map((i) => [`--lb-amb-${i + 1}`, ambient[i] ?? ambient[0] ?? "transparent"]));
   const pillStyle: CSSProperties = {
@@ -733,6 +735,7 @@ export function DockContainer() {
             frost={frost}
             ambient={flat ? GLASS_TINTS.clear : ambient}
             waves={waves}
+            edgeGap={edgeGap}
             edge={position}
             tintFill={music.length > 0 ? 0 : 1}
             bulge={bulgeOn}
@@ -753,7 +756,7 @@ export function DockContainer() {
         />
         <WindowsButton />
         <LiveIsland position={position} />
-        <div ref={magLabelRef} className="lb-mag-label" style={position === "bottom" ? { bottom: `calc(100% + ${MAG_HEADROOM}px)` } : { top: `calc(100% + ${MAG_HEADROOM}px)` }} />
+        <div ref={magLabelRef} className="lb-mag-label" style={{ [position]: `calc(100% + ${labelLift}px)` }} />
         {/* Vertical headroom inside the horizontal scroller so magnified icons are not clipped. */}
         <div
           ref={scrollRef}

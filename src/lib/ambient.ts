@@ -94,9 +94,72 @@ export function musicPalette(colors: Oklch[]): string[] {
   return palette.map((color) => oklchCss({ ...color, c: Math.max(0.13, color.c) }));
 }
 
-/** Normalise render peaks with fast attack and slower decay. Keep moving without a meter. */
-export function waveStrength(previous: number, peak: number, ageMs: number, dt: number): number {
-  const level = ageMs < 200 && Number.isFinite(peak) ? Math.sqrt(Math.max(0, Math.min(1, peak))) : 0;
-  const target = 0.42 + 0.58 * level;
-  return previous + (target - previous) * (1 - Math.exp(-dt / (target > previous ? 0.035 : 0.18)));
+// The audio worker emits 20 log bands as bytes. Interleave the octaves so
+// neighbouring bass bins land on different parts of the rim.
+const ORDER = [15, 5, 12, 1, 18, 8, 13, 3, 17, 6, 10, 0, 16, 9, 4, 19, 11, 2, 14, 7];
+export const BAND_COUNT = ORDER.length;
+export const CREST_PX = 24;
+
+export class MusicWaves {
+  readonly bands = new Float32Array(BAND_COUNT);
+  private readonly target = new Float32Array(BAND_COUNT);
+  private at = -Infinity;
+  private beat = 0;
+  strength = 0;
+  count = BAND_COUNT;
+
+  receive(bytes: number[], now: number, span: number) {
+    if (!Array.isArray(bytes) || bytes.length !== BAND_COUNT || bytes.some((b) => !Number.isFinite(b))) return false;
+    this.at = now;
+    // Short docks get fewer, wider hills. Keep the strongest note in each group.
+    this.count = Math.min(BAND_COUNT, Math.max(4, Math.floor(span / 48) - 1));
+    const level = (i: number) => Math.max(0, Math.min(1, bytes[i] / 255));
+    let sum = 0;
+    let bass = 0;
+    for (let i = 0; i < BAND_COUNT; i++) {
+      sum += level(i);
+      if (i < 6) bass = Math.max(bass, level(i));
+    }
+    const mean = sum / BAND_COUNT;
+    this.beat = 0.55 * bass + 0.45 * mean;
+    // Remove the common energy floor. Dense mixes still have valleys, and
+    // isolated transients keep their full height.
+    const floor = Math.min(0.78, mean * 0.91);
+    this.target.fill(0);
+    for (let i = 0; i < BAND_COUNT; i++) {
+      const j = Math.floor(i * this.count / BAND_COUNT);
+      const x = Math.max(0, (level(ORDER[i]) - floor) / (0.96 - floor));
+      this.target[j] = Math.max(this.target[j], Math.min(1, x * x * 1.34));
+    }
+    // Broadband hits can drive adjacent groups equally hard. Deepen the
+    // valleys on the quieter side without damping an isolated crest.
+    let left = 0;
+    for (let i = 0; i < this.count; i++) {
+      const v = this.target[i];
+      const neighbour = Math.max(left, this.target[i + 1] ?? 0);
+      const dip = Math.min(1, neighbour * 1.8) * Math.max(0, Math.min(1, 1 + (neighbour - v) * 3));
+      this.target[i] *= 1 - dip * (i % 2 ? 0.08 : 0.81);
+      left = v;
+    }
+    return this.beat > 0;
+  }
+
+  /** Seconds-based attack and decay. Snap the tail to zero so rAF can sleep. */
+  step(now: number, dt: number, enabled: boolean): boolean {
+    if (!enabled) this.at = -Infinity;
+    const fresh = now - this.at < 180;
+    const attack = 1 - Math.exp(-dt / 0.024);
+    const decay = 1 - Math.exp(-dt / (fresh ? 0.068 : 0.085));
+    const ease = (v: number, goal: number) => {
+      const next = v + (goal - v) * (goal > v ? attack : decay);
+      return goal === 0 && next < 0.001 ? 0 : next;
+    };
+    this.strength = ease(this.strength, fresh ? this.beat : 0);
+    let active = this.strength > 0;
+    for (let i = 0; i < BAND_COUNT; i++) {
+      this.bands[i] = ease(this.bands[i], fresh ? this.target[i] : 0);
+      active ||= this.bands[i] > 0;
+    }
+    return active;
+  }
 }

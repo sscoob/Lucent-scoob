@@ -618,6 +618,20 @@ fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: 
     Ok(())
 }
 
+fn waves_enabled(s: &crate::storage::settings::Settings, media: &MediaState, main_visible: bool, extra_visible: bool) -> bool {
+    let visible = main_visible || (s.dock_all_monitors && extra_visible);
+    visible && s.music_ambiance && s.glass_bulge && !s.eco_mode && s.uses_glass_capture()
+        && media.available && media.status == "Playing"
+}
+
+pub(super) fn wave_source(app: &AppHandle) -> Option<String> {
+    let app_state = app.state::<crate::AppState>();
+    let settings = app_state.settings.read();
+    let media = LATEST.get()?.lock();
+    waves_enabled(&settings, &media, !super::window_manager::main_dock_hidden(), super::window_manager::extra_dock_visible())
+        .then(|| media.source_app.clone())
+}
+
 fn run(app: AppHandle, rx: Receiver<Request>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -644,13 +658,6 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             Some(m) => poller.snapshot(m),
             None => MediaState::default(),
         };
-        let meter_enabled = {
-            let app_state = app.state::<crate::AppState>();
-            let s = app_state.settings.read();
-            s.music_ambiance && s.glass_bulge && !s.eco_mode && s.uses_glass_capture()
-                && state.status == "Playing" && (s.dock_all_monitors || !super::window_manager::main_dock_hidden())
-        };
-        super::audio::monitor_music(meter_enabled.then_some(state.source_app.as_str()));
         if last_sent.as_ref() != Some(&state) {
             if let Some(latest) = LATEST.get() {
                 *latest.lock() = state.clone();
@@ -664,6 +671,7 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             state.thumbnail = state.thumbnail.take().or(cover);
             last_sent = Some(state);
         }
+        super::audio::refresh_music();
     }
 }
 
@@ -689,6 +697,36 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waves_need_playback_and_a_visible_glass_dock() {
+        let (mut s, _) = crate::storage::settings::Settings::parse(r#"{"schema":8,"theme":"liquid-glass",
+            "glassBulge":true,"musicAmbiance":true,"ecoMode":false,"dockAllMonitors":true}"#);
+        let mut media = MediaState { available: true, status: "Playing".into(), ..Default::default() };
+        assert!(waves_enabled(&s, &media, true, false));
+        assert!(waves_enabled(&s, &media, false, true));
+        assert!(!waves_enabled(&s, &media, false, false));
+        s.dock_all_monitors = false;
+        assert!(!waves_enabled(&s, &media, false, true));
+        let enabled = |s: &crate::storage::settings::Settings| waves_enabled(s, &media, true, false);
+        s.eco_mode = true;
+        assert!(!enabled(&s));
+        s.eco_mode = false;
+        s.clear_mode = true;
+        assert!(!enabled(&s));
+        s.clear_mode = false;
+        s.music_ambiance = false;
+        assert!(!enabled(&s));
+        s.music_ambiance = true;
+        s.glass_bulge = false;
+        assert!(!enabled(&s));
+        s.glass_bulge = true;
+        assert!(enabled(&s));
+        for status in ["Paused", "Stopped", "Closed"] {
+            media.status = status.into();
+            assert!(!waves_enabled(&s, &media, true, true));
+        }
+    }
 
     #[test]
     #[ignore = "requires a Windows media session with artwork"]
