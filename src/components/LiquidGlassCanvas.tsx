@@ -764,6 +764,7 @@ export function LiquidGlassCanvas(props: {
   /** « Effet de bulle » (default on). */
   bulge?: boolean;
   waves: boolean;
+  hidden: boolean;
   edgeGap: number;
   edge: DockPosition;
   /** Solid themes (Pure OLED, Frost White, Obsidian): a flat colour replaces the desktop capture. */
@@ -777,6 +778,8 @@ export function LiquidGlassCanvas(props: {
   bulgeRef.current = props.bulge ?? true;
   const edgeRef = useRef(props.edge);
   edgeRef.current = props.edge;
+  const hidden = useRef(props.hidden);
+  hidden.current = props.hidden;
   const wavesRef = useRef(props.waves);
   wavesRef.current = props.waves;
   const gapRef = useRef(props.edgeGap);
@@ -850,7 +853,7 @@ export function LiquidGlassCanvas(props: {
 
     const draw = (now: number) => {
       raf = 0;
-      if (disposed || lost) return;
+      if (disposed || lost || hidden.current) return;
       // Cap music-only composites at 60 Hz. Hover and desktop changes can preempt.
       if (musicOnly && now + 0.5 < nextFrame) {
         scheduleDraw(true);
@@ -896,7 +899,7 @@ export function LiquidGlassCanvas(props: {
       }
     };
     const scheduleDraw = (music = false) => {
-      if (disposed || lost) return;
+      if (disposed || lost || hidden.current) return;
       if (!raf) {
         musicOnly = music;
         raf = requestAnimationFrame(draw);
@@ -1038,7 +1041,7 @@ export function LiquidGlassCanvas(props: {
   useEffect(() => {
     ambientRef.current = ambient.length ? [0, 1, 2].flatMap((i) => cssRgb(ambient[i] ?? ambient[0])) : null;
     redraw.current?.();
-  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.edge, props.edgeGap]);
+  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.hidden, props.edge, props.edgeGap]);
 
   // The canvas covers the pill's border box (the pill border is transparent while glass is live)
   const pad = glassPads[props.edge];

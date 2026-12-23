@@ -33,7 +33,7 @@ use windows::Win32::Media::Audio::{
     IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, implement};
 
 use super::apps_enum;
@@ -192,16 +192,13 @@ pub fn latest() -> AudioState {
 }
 
 fn publish(state: AudioState) {
-    let changed = {
+    {
         let mut latest = LATEST.lock();
-        let changed = *latest != state;
+        if *latest == state { return; }
         *latest = state.clone();
-        changed
-    };
-    if changed {
-        if let Some(app) = APP.get() {
-            let _ = app.emit("audio:state", &state);
-        }
+    }
+    if let Some(app) = APP.get() {
+        let _ = app.emit("audio:state", &state);
     }
 }
 
@@ -258,13 +255,15 @@ pub fn set_app_mute(pid: u32, muted: bool) -> Result<Vec<AppAudio>, String> {
 // ---------------------------------------------------------------------------------------------
 
 #[implement(IAudioEndpointVolumeCallback)]
-struct VolumeCallback;
+struct VolumeCallback { device_id: String }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
         // Runs on a Core Audio thread: only copy the numbers and publish.
         if let Some(data) = unsafe { data.as_ref() } {
+            if data.guidEventContext == LUCENT_CONTEXT { return Ok(()); }
             let mut state = latest();
+            if state.device_id != self.device_id { return Ok(()); }
             state.volume = scalar_to_percent(data.fMasterVolume);
             state.muted = data.bMuted.as_bool();
             publish(state);
@@ -410,10 +409,11 @@ fn bind_default(enumerator: &IMMDeviceEnumerator) -> Option<Bound> {
     unsafe {
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-        let callback: IAudioEndpointVolumeCallback = VolumeCallback.into();
+        let device_id = device_id(&device);
+        let callback: IAudioEndpointVolumeCallback = VolumeCallback { device_id: device_id.clone() }.into();
         endpoint.RegisterControlChangeNotify(&callback).ok()?;
         let meter = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
-        Some(Bound { meter, endpoint, callback, device_id: device_id(&device), device_name: device_name(&device), device })
+        Some(Bound { meter, endpoint, callback, device_id, device_name: device_name(&device), device })
     }
 }
 
@@ -643,9 +643,7 @@ impl Music {
 }
 
 fn run(rx: Receiver<(Command, Option<Reply>)>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win32::ComApartment::mta();
     let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
         Ok(e) => e,
         Err(err) => {
@@ -732,7 +730,19 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
         if rebind {
             refresh_music();
         }
-        let state = read_state(&enumerator, bound.as_ref());
+        // Only endpoint notifications and default-device switches change the device list.
+        let state = if rebind {
+            read_state(&enumerator, bound.as_ref())
+        } else if let Some(b) = &bound {
+            let mut state = latest();
+            unsafe {
+                state.volume = b.endpoint.GetMasterVolumeLevelScalar().map(scalar_to_percent).unwrap_or(state.volume);
+                state.muted = b.endpoint.GetMute().map(|m| m.as_bool()).unwrap_or(state.muted);
+            }
+            state
+        } else {
+            AudioState::unavailable()
+        };
         publish(state.clone());
         if let Some(reply) = reply {
             let _ = reply.send(result.map(|_| state));
@@ -756,6 +766,15 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_endpoint_notifications_do_not_replace_the_new_device() {
+        let callback: IAudioEndpointVolumeCallback = VolumeCallback { device_id: "old".into() }.into();
+        let before = latest();
+        let mut data = AUDIO_VOLUME_NOTIFICATION_DATA { fMasterVolume: 0.73, ..Default::default() };
+        unsafe { callback.OnNotify(&mut data).unwrap(); }
+        assert_eq!(latest(), before);
+    }
 
     #[test]
     fn web_app_ids_match_browser_meters() {
@@ -810,7 +829,7 @@ mod tests {
     #[test]
     #[ignore = "requires a shared-mode Windows audio output"]
     fn live_loopback_reopens() {
-        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let _com = crate::win32::ComApartment::mta();
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
         let bound = bind_default(&enumerator).expect("default output");
         for _ in 0..2 {
@@ -829,7 +848,7 @@ mod tests {
 
     #[test]
     fn default_output_and_session_meters_are_readable() {
-        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let _com = crate::win32::ComApartment::mta();
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.expect("MMDeviceEnumerator");
         let Some(bound) = bind_default(&enumerator) else { return };
         let state = read_state(&enumerator, Some(&bound));
@@ -850,9 +869,7 @@ mod tests {
     #[test]
     #[ignore = "writes real app volumes and mute states"]
     fn wasapi_sessions_round_trip() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::win32::ComApartment::mta();
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.expect("MMDeviceEnumerator");
         let Some(bound) = bind_default(&enumerator) else {
             eprintln!("no default audio output on this machine; skipping");
@@ -876,9 +893,7 @@ mod tests {
     #[test]
     #[ignore = "changes default output for all roles and can unmute the device"]
     fn wasapi_endpoint_volume_round_trip() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::win32::ComApartment::mta();
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.expect("MMDeviceEnumerator");
         let Some(bound) = bind_default(&enumerator) else {
             eprintln!("no default audio output on this machine; skipping");

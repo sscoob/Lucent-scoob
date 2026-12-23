@@ -225,15 +225,15 @@ export function ProviderState(props: {
   );
 }
 
-const OPEN_MS = 180;
-const CLOSE_MS = 120;
+const OPEN_MS = 155;
+const CLOSE_MS = 105;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 /**
- * Sober open / close: the card fades in while it rises 6 px out of its tile and settles from 97 %
+ * Sober open / close: the card fades in while it rises 4 px out of its tile and settles from 98 %
  * (transform + opacity only); closing plays it back faster. Web Animations API, no React render per frame.
  */
 function CardFlow(props: { anchor: RefObject<HTMLElement | null>; card: RefObject<HTMLDivElement | null>; closing: boolean; onDone: () => void }) {
@@ -250,8 +250,8 @@ function CardFlow(props: { anchor: RefObject<HTMLElement | null>; card: RefObjec
       return;
     }
     // Start nudged toward the tile (above it: down; below it: up).
-    const dy = p.top + p.height / 2 < a.top + a.height / 2 ? 6 : -6;
-    const hidden: Keyframe = { opacity: 0, transform: `translateY(${dy}px) scale(0.97)` };
+    const dy = p.top + p.height / 2 < a.top + a.height / 2 ? 4 : -4;
+    const hidden: Keyframe = { opacity: 0, transform: `translateY(${dy}px) scale(0.98)` };
     const shown: Keyframe = { opacity: 1, transform: "none" };
     const duration = closing ? CLOSE_MS : OPEN_MS;
     const anim = cardEl.animate(closing ? [shown, hidden] : [hidden, shown], {
@@ -283,7 +283,7 @@ export function Popover(props: {
   surface?: CSSProperties;
   testId?: string;
 }) {
-  const { anchor, open, onClose, width, children, surface, testId } = props;
+  const { anchor, open, onClose, width: desiredWidth, children, surface, testId } = props;
   const position = useHub((s) => s.position);
   const ref = useRef<HTMLDivElement | null>(null);
   const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden" });
@@ -316,10 +316,11 @@ export function Popover(props: {
     let placed = "";
     const place = () => {
       const r = el.getBoundingClientRect();
+      const width = Math.min(desiredWidth, window.innerWidth - 16);
       const left = clamp(r.left + r.width / 2 - width / 2, 8, window.innerWidth - width - 8);
       const side = position === "left" || position === "right" ? position : null;
       const next: CSSProperties = side
-        ? { ...placeBeside(r, width, ref.current?.offsetHeight ?? 0, side), width }
+        ? { ...placeBeside(r, width, ref.current?.offsetHeight ?? 0, side), width, maxHeight: window.innerHeight - 16, overflowY: "auto" }
         : position === "bottom"
           // Cap to the room left on screen; the card scrolls instead of running off the top / bottom edge.
           ? { left, bottom: window.innerHeight - r.top + 10, width, maxHeight: r.top - 18, overflowY: "auto", overflowX: "hidden" }
@@ -345,7 +346,7 @@ export function Popover(props: {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, anchor, width, position, mounted]);
+  }, [open, anchor, desiredWidth, position, mounted]);
 
   useEffect(() => {
     if (!open) return;
@@ -355,7 +356,11 @@ export function Popover(props: {
       if (ref.current?.contains(target) || anchor.current?.contains(target) || (target as Element).closest?.('[role="menu"]')) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
+      onClose();
+    };
     const onBlur = () => onClose();
     document.addEventListener("pointerdown", onDown, true);
     document.addEventListener("keydown", onKey);
@@ -377,6 +382,7 @@ export function Popover(props: {
         // A closing card is already gone for queries and the pointer; only its picture remains.
         data-testid={closing ? undefined : testId}
         // Always set: dropping it after the flow would restart the CSS pop-in and flash the card.
+        inert={closing}
         data-liquid=""
         className={surface ? "lb-pop fixed z-50" : "lb-menu lb-pop fixed z-50 p-3"}
         style={{

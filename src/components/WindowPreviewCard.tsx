@@ -88,11 +88,16 @@ export function WindowPreviewCard(props: {
 
   // The magnifier's name label would sit under the card.
   useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) onDone();
+    };
+    document.addEventListener("keydown", key);
     document.documentElement.dataset.preview = "on";
     return () => {
+      document.removeEventListener("keydown", key);
       delete document.documentElement.dataset.preview;
     };
-  }, []);
+  }, [onDone]);
 
   const focus = (hwnd: number) => {
     onDone();
@@ -122,6 +127,7 @@ export function WindowPreviewCard(props: {
     // DWM thumbnails sit over the page and do not follow its transforms: the previous ones stayed where the card
     // was while it slid to the next icon, spilling out of it. Off at once; the PNG under them shows meanwhile.
     void ipc.setLiveThumbnails([]).catch(() => undefined);
+    let sent = "";
     const send = () => {
       const card = ref.current?.querySelector(".lb-preview-card")?.getBoundingClientRect();
       const out: [number, [number, number, number, number]][] = [];
@@ -134,7 +140,10 @@ export function WindowPreviewCard(props: {
         if (r.left < card.left - 0.5 || r.right > card.right + 0.5) continue;
         out.push([w.hwnd, [r.left + inset, r.top + inset, r.width - 2 * inset, r.height - 2 * inset]]);
       }
-      void ipc.setLiveThumbnails(out).catch(() => undefined);
+      const key = JSON.stringify(out);
+      if (key === sent) return;
+      sent = key;
+      void ipc.setLiveThumbnails(out).catch(() => { sent = ""; });
     };
     const timer = window.setTimeout(send, 260);
     const root = ref.current;
@@ -171,7 +180,11 @@ export function WindowPreviewCard(props: {
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       onPointerDown={(e) => e.stopPropagation()}
-      onWheel={(e) => e.stopPropagation()}
+      onWheel={(e) => {
+        e.stopPropagation();
+        const strip = ref.current?.querySelector(".lb-preview-card");
+        if (strip && !e.deltaX) strip.scrollLeft += e.deltaY;
+      }}
       onContextMenu={(e) => e.stopPropagation()}
     >
       <div
@@ -186,7 +199,7 @@ export function WindowPreviewCard(props: {
               data-testid="window-preview-item"
               className="lb-focus flex w-full flex-col gap-1.5 border-none bg-transparent p-0 text-start"
               style={{ width: THUMB_W }}
-              title={w.title}
+              title={w.title || app.name}
               onClick={() => focus(w.hwnd)}
             >
               <span className="flex w-full min-w-0 items-center gap-1.5 pe-[66px]">

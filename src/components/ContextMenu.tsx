@@ -23,7 +23,7 @@ export interface MenuItem {
 /** Menu width that fits its longest label (French labels run longer than English ones). */
 function menuWidth(items: MenuItem[], min: number): number {
   const longest = items.reduce((n, item) => Math.max(n, item.label.length), 0);
-  return Math.min(340, Math.max(min, Math.round(longest * 6.4) + 62));
+  return Math.min(window.innerWidth - 16, 340, Math.max(min, Math.round(longest * 6.4) + 62));
 }
 
 function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSProperties; listRef?: React.RefObject<HTMLDivElement | null> }) {
@@ -37,12 +37,12 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
     if (!row || !item.submenu) return;
     const r = row.getBoundingClientRect();
     const width = menuWidth(item.submenu, 190);
-    const height = item.submenu.length * 30 + 12;
+    const height = item.submenu.reduce((sum, child) => sum + 30 + (child.separatorBefore ? 9 : 0), 14);
     // Opens toward the reading end (left in RTL), on the other side when it would leave the screen.
     const after = isRtl() ? r.left - width - 4 : r.right + 4;
     const before = isRtl() ? r.right + 4 : r.left - width - 4;
     const left = after < 8 || after + width > window.innerWidth - 8 ? Math.max(8, Math.min(before, window.innerWidth - width - 8)) : after;
-    const top = Math.min(Math.max(8, r.top - 6), window.innerHeight - height - 8);
+    const top = Math.max(8, Math.min(r.top - 6, window.innerHeight - height - 8));
     setSubStyle({ left, top, width });
     setOpenSub(item.id);
   };
@@ -52,7 +52,8 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
       <div
         ref={listRef}
         role="menu"
-        className="lb-menu lb-pop fixed z-[100] py-1.5"
+        className="lb-menu lb-pop lb-thin-scroll fixed z-[100] max-h-[calc(100dvh-16px)] overflow-y-auto py-1.5"
+        onWheel={(e) => e.stopPropagation()}
         style={{ ...style, color: "var(--lb-text)" }}
         onContextMenu={(e) => e.preventDefault()}
       >
@@ -62,10 +63,11 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
             <button
               ref={(el) => {
                 if (el) rowRefs.current.set(item.id, el);
+                else rowRefs.current.delete(item.id);
               }}
               role="menuitem"
               disabled={item.disabled}
-              className="mx-1.5 flex h-[28px] w-[calc(100%-12px)] items-center gap-2 rounded-[calc(var(--lb-menu-radius)-6px)] border-none bg-transparent px-2 text-start"
+              className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-2 rounded-[calc(var(--lb-menu-radius)-6px)] border-none bg-transparent px-2 text-start"
               style={{
                 color: item.danger ? "var(--lb-red)" : item.disabled ? "var(--lb-faint)" : "inherit",
                 background: openSub === item.id ? "var(--lb-card-hover)" : undefined,
@@ -118,7 +120,7 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; on
     const h = el.offsetHeight;
     const w = width;
     const left = Math.min(Math.max(8, x), window.innerWidth - w - 8);
-    const top = preferUp ? Math.max(8, y - h - 4) : Math.min(window.innerHeight - h - 8, y + 4);
+    const top = Math.max(8, Math.min(window.innerHeight - h - 8, preferUp ? y - h - 4 : y + 4));
     setStyle({ left, top, width: w });
   }, [x, y, preferUp, items, width]);
 
@@ -128,20 +130,25 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; on
       if (target.closest('[role="menu"]')) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
     const onBlur = () => onClose();
     // Defer so the opening right-click doesn't immediately close the menu.
     const t = window.setTimeout(() => {
       document.addEventListener("pointerdown", onDown, true);
       document.addEventListener("contextmenu", onDown as unknown as EventListener, true);
     }, 0);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", onBlur);
     return () => {
       window.clearTimeout(t);
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("contextmenu", onDown as unknown as EventListener, true);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [onClose]);

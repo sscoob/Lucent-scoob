@@ -424,7 +424,7 @@ export function CalendarWidget({ span }: WidgetProps) {
     const soon = minutes > 0 && minutes <= 10;
     body = (
       <div className="min-w-0 flex-1 leading-tight">
-        <div className="truncate font-semibold">{view.isSample ? t("toast.test.sampleMeeting") : next.title}</div>
+        <div className="truncate font-semibold" title={view.isSample ? undefined : next.title}>{view.isSample ? t("toast.test.sampleMeeting") : next.title}</div>
         <div className="flex min-w-0 gap-1" style={{ fontSize: "var(--lb-small)" }}>
           {span !== "1x1" && <span className="lb-muted truncate">{startTimeFormatted(start, next.allDay, now)}</span>}
           {!next.allDay && (

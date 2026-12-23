@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { pollSnapshot, samePayload } from "./snapshots";
 import { getHub, setHub, useHub } from "../engine/DataHub";
 import { SAMPLE_MEDIA, SAMPLE_PROVIDER_DATA, sampleTelemetry } from "../widgets/samples";
 import { ipc } from "./ipc";
@@ -43,22 +44,18 @@ export function useNow(intervalMs = 1000, essential = false): number {
 export function usePolled<T>(load: () => Promise<T>, everyMs: number, enabled: boolean): [T | null, (v: T) => void] {
   const [value, setValue] = useState<T | null>(null);
   const hidden = useHub((s) => s.fullscreen);
+  const poll = useMemo(() => pollSnapshot(load, (v) => setValue((prev) => samePayload(prev, v) ? prev : v)), [load]);
   useEffect(() => {
     if (!enabled || hidden) return;
-    let alive = true;
-    // An unchanged answer keeps the current value: no re-render of the widget (and its flyout) every tick.
-    const run = () =>
-      void load()
-        .then((v) => alive && setValue((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(v) ? prev : v)))
-        .catch(() => undefined);
-    run();
-    const timer = window.setInterval(run, everyMs);
+    void poll.load();
+    const timer = window.setInterval(poll.load, everyMs);
     return () => {
-      alive = false;
+      poll.invalidate();
       window.clearInterval(timer);
     };
-  }, [load, everyMs, enabled, hidden]);
-  return [value, setValue];
+  }, [poll, everyMs, enabled, hidden]);
+  const update = useCallback((v: T) => { poll.invalidate(); setValue(v); }, [poll]);
+  return [value, update];
 }
 
 export function useSettings(): Settings | null {

@@ -91,7 +91,12 @@ const NAV: Array<{ group: TranslationKey; items: Array<{ id: Tab; label: Transla
 const TABS = NAV.flatMap((g) => g.items);
 
 /** Every setting the sidebar search can jump to (its row is found by its label, `data-setting`). */
-const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: TranslationKey }> = [
+const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: TranslationKey; terms?: string }> = [
+  { tab: "general", label: "settings.screen" },
+  { tab: "general", label: "settings.desktopOnly" },
+  { tab: "general", label: "settings.glassAllMonitors" },
+  { tab: "general", label: "settings.fullscreenDwell" },
+  { tab: "general", label: "settings.taskbar" },
   { tab: "general", label: "settings.position" },
   { tab: "general", label: "settings.visibility", hint: "settings.autoHideDockHint" },
   { tab: "general", label: "settings.windowOverlap", hint: "settings.windowOverlapHint" },
@@ -110,12 +115,15 @@ const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: Translation
   { tab: "general", label: "settings.language" },
   { tab: "general", label: "settings.timeFormat", hint: "settings.timeFormatHint" },
   { tab: "general", label: "settings.supportLabel", hint: "settings.supportHint" },
+  { tab: "appearance", label: "settings.barOutline" },
+  { tab: "appearance", label: "settings.refraction" },
   { tab: "appearance", label: "settings.glassStyle" },
   { tab: "appearance", label: "settings.surface" },
   { tab: "appearance", label: "settings.frost" },
   { tab: "appearance", label: "settings.radius" },
   { tab: "appearance", label: "settings.intensity" },
-  { tab: "appearance", label: "sysmenu.ambiance", hint: "settings.ambianceHintUi" },
+  { tab: "appearance", label: "sysmenu.ambiance", hint: "settings.ambianceHintUi", terms: "musicAmbiance album art glow audio visualizer" },
+  { tab: "appearance", label: "sysmenu.bulge", hint: "sysmenu.bulgeHint", terms: "glassBulge audio visualizer visualiser spectrum liquid domes" },
   { tab: "appearance", label: "sysmenu.clear", hint: "settings.clearHint" },
   { tab: "appearance", label: "settings.dockHeight" },
   { tab: "appearance", label: "settings.glassTint", hint: "settings.glassTintHint" },
@@ -149,6 +157,7 @@ const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: Translation
   { tab: "automations", label: "settings.lookAhead" },
   { tab: "automations", label: "settings.keywords" },
   { tab: "automations", label: "settings.resetHistory", hint: "settings.resetHistoryHint" },
+  { tab: "advanced", label: "settings.customCss" },
   { tab: "advanced", label: "settings.setupGuide", hint: "settings.setupGuideHint" },
   { tab: "advanced", label: "settings.simulation", hint: "settings.simulationHint" },
   { tab: "advanced", label: "settings.dnd", hint: "settings.dndHint" },
@@ -173,13 +182,13 @@ function Toggle(props: Omit<Parameters<typeof LiquidGlassToggle>[0], "variant">)
 /** Bento card: molded glass (24 px radius, thick specular rim, `.lgs-glass`), a glass orb top-right. Rows sit on hairlines. */
 function Section(props: { title: string; description?: string; children: ReactNode; span?: 1 | 2; aside?: ReactNode }) {
   return (
-    <section
-      className="lgs-glass flex min-w-0 flex-col rounded-[24px] p-5"
+    <section data-setting={props.title}
+      className="lgs-glass flex min-w-0 flex-col rounded-[22px] px-5 py-4"
       style={{ gridColumn: props.span === 1 ? "span 1" : "1 / -1" }}
     >
-      <div className="mb-1 flex items-start gap-2">
+      <div className="mb-2 flex items-start gap-2">
         <div className="min-w-0 flex-1">
-          <h3 className="m-0 text-[13px] font-semibold">{props.title}</h3>
+          <h3 className="m-0 text-[14px] font-semibold">{props.title}</h3>
           {props.description && <p className="m-0 mt-0.5 text-[11.5px] lb-muted">{props.description}</p>}
         </div>
         {props.aside ?? <span className="lgs-orb" aria-hidden="true" />}
@@ -190,7 +199,7 @@ function Section(props: { title: string; description?: string; children: ReactNo
 }
 
 function Bento({ children }: { children: ReactNode }) {
-  return <div className="grid grid-cols-2 gap-3">{children}</div>;
+  return <div className="grid grid-cols-2 gap-3.5">{children}</div>;
 }
 
 const SUPPORT_URL = "https://ko-fi.com/ayoubyone";
@@ -293,7 +302,7 @@ function RadialDial(props: { label: string; value: number; min: number; max: num
     e.preventDefault();
   };
   return (
-    <div className="flex flex-col items-center gap-1" style={{ opacity: disabled ? 0.45 : 1 }}>
+    <div data-setting={label} className="flex flex-col items-center gap-1" style={{ opacity: disabled ? 0.45 : 1 }}>
       <svg
         ref={svgRef}
         width={SIZE}
@@ -374,7 +383,8 @@ function DockOffset({ value }: { value: number }) {
         onPointerUp={commit}
         onKeyUp={commit}
         onBlur={commit}
-        style={{ accentColor: "var(--set-accent)" }}
+        className="lb-range"
+        style={{ color: "var(--set-accent)", backgroundSize: draft / 48 * 100 + "% 4px" }}
       />
       <p className="m-0 text-[11px] lb-muted">{t("settings.dockOffsetHint")}</p>
     </div>
@@ -669,6 +679,7 @@ function AppearanceTab({ s }: { s: Settings }) {
           <button
             role="switch"
             aria-checked={s.barOutline ?? true}
+            data-setting={t("settings.barOutline")}
             data-testid="bar-outline"
             className="lb-focus mt-2.5 self-start rounded-full border-none px-3 py-1 text-[12px]"
             style={{
@@ -681,7 +692,7 @@ function AppearanceTab({ s }: { s: Settings }) {
             {t("settings.barOutline")}
           </button>
         </div>
-        <div className="flex flex-col gap-1 border-0 border-t border-solid pt-3" style={{ borderColor: "var(--g-hair)", opacity: glassTheme ? 1 : 0.5 }}>
+        <div data-setting={t("settings.frost")} className="flex flex-col gap-1 border-0 border-t border-solid pt-3" style={{ borderColor: "var(--g-hair)", opacity: glassTheme ? 1 : 0.5 }}>
           <div className="flex items-baseline gap-2 text-[12.5px]">
             <span className="flex-1">{t("settings.frost")}</span>
             <span className="text-[12px] font-semibold tabular-nums">{glassTheme ? `${frostName} · ${formatPercent(frostLevel)}` : t("settings.frostHint")}</span>
@@ -700,7 +711,8 @@ function AppearanceTab({ s }: { s: Settings }) {
               const glassFrostLevel = Number(e.target.value) / 100;
               update((x) => ({ ...x, glassFrostLevel }));
             }}
-            style={{ accentColor: "var(--set-accent)" }}
+            className="lb-range"
+            style={{ color: "var(--set-accent)", backgroundSize: frostLevel + "% 4px" }}
           />
           <div className="flex justify-between text-[10.5px] lb-muted">
             <span>{t("frost.clear")}</span>
@@ -1504,7 +1516,9 @@ function AutomationsTab({ s }: { s: Settings }) {
             max={99}
             value={a.aiLimitWarning.thresholdPercent}
             onChange={(e) => setA({ aiLimitWarning: { ...a.aiLimitWarning, thresholdPercent: Number(e.target.value) } })}
-            style={{ accentColor: "var(--lb-accent)" }}
+            className="lb-range"
+            aria-label={t("settings.threshold")}
+            style={{ color: "var(--lb-accent)", backgroundSize: (a.aiLimitWarning.thresholdPercent - 50) / 49 * 100 + "% 4px" }}
           />
         </Row>
         <Row label={t("settings.critical")} hint={formatPercent(a.aiLimitWarning.criticalPercent ?? 95)}>
@@ -1514,7 +1528,9 @@ function AutomationsTab({ s }: { s: Settings }) {
             max={100}
             value={a.aiLimitWarning.criticalPercent ?? 95}
             onChange={(e) => setA({ aiLimitWarning: { ...a.aiLimitWarning, criticalPercent: Math.max(Number(e.target.value), a.aiLimitWarning.thresholdPercent + 1) } })}
-            style={{ accentColor: "var(--lb-red)" }}
+            className="lb-range"
+            aria-label={t("settings.critical")}
+            style={{ color: "var(--lb-red)", backgroundSize: ((a.aiLimitWarning.criticalPercent ?? 95) - 60) / 40 * 100 + "% 4px" }}
           />
         </Row>
         <Row label={t("settings.horizon")}>
@@ -1829,7 +1845,6 @@ export function SettingsModal() {
   /** Label of the setting a search result jumped to: scrolled into view and flashed once rendered. */
   const [focusSetting, setFocusSetting] = useState<string | null>(null);
   const [version, setVersion] = useState("");
-  /** « Check for updates »: running, or what it found (shown in place of the version for a few seconds). */
 
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -1846,7 +1861,12 @@ export function SettingsModal() {
       if (TABS.some((x) => x.id === t)) setTab(t as Tab);
     });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") void ipc.closeWindow("settings");
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.key === "Escape") {
+        if (!searchRef.current?.value) return void ipc.closeWindow("settings");
+        setQuery("");
+        searchRef.current.focus();
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         searchRef.current?.focus();
@@ -1898,7 +1918,7 @@ export function SettingsModal() {
     ...SETTING_INDEX.filter((x) => x.tab === id).flatMap((x) => both(t, x.label)),
   ];
   const nav = NAV.map((g) => ({ ...g, items: q ? smartFilter(g.items, q, (i) => tabTexts(i.id, i.label, g.group)) : g.items })).filter((g) => g.items.length > 0);
-  const settingHits = q ? smartFilter(SETTING_INDEX, q, (x) => [...both(t, x.label), ...(x.hint ? both(t, x.hint) : [])]).slice(0, 8) : [];
+  const settingHits = q ? smartFilter(SETTING_INDEX, q, (x) => [...both(t, x.label), ...(x.hint ? both(t, x.hint) : []), x.terms ?? ""]).slice(0, 8) : [];
   const widgetHits = q ? searchWidgets(q, "All", i18n).slice(0, 5) : [];
   const jumpTo = (hit: (typeof SETTING_INDEX)[number]) => {
     setTab(hit.tab);
@@ -1930,6 +1950,20 @@ export function SettingsModal() {
         />
         {/* ------------------------------------------------ floating glass sidebar */}
         <nav
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || !["ArrowUp", "ArrowDown", "Enter"].includes(e.key)) return;
+            const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+            if (!rows.length) return;
+            const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+            if (e.key === "Enter") {
+              if (at < 0 && q) rows[0].click();
+              return;
+            }
+            e.preventDefault();
+            const next = at + (e.key === "ArrowUp" ? -1 : 1);
+            if (next === -1 || next === rows.length) searchRef.current?.focus();
+            else rows.at(next < 0 ? -1 : next)?.focus();
+          }}
           data-tauri-drag-region
           aria-label={t("settings.title")}
           className="lgs-glass lgs-side relative m-3 flex w-[228px] shrink-0 flex-col gap-3 rounded-[20px] p-3"
@@ -1950,18 +1984,13 @@ export function SettingsModal() {
               ref={searchRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter") return;
-                if (settingHits[0]) jumpTo(settingHits[0]);
-                else if (nav[0]?.items[0]) setTab(nav[0].items[0].id);
-              }}
               placeholder={t("settings.search")}
               aria-label={t("settings.search")}
               className="min-w-0 flex-1 border-none bg-transparent text-[12px] outline-none"
               style={{ color: "var(--lb-text)" }}
             />
             <kbd className="shrink-0 rounded-md px-1.5 text-[10px] font-semibold lb-muted" style={{ background: "var(--g-hair)", fontFamily: "inherit" }}>
-              Ctrl K
+              {query ? "↑↓  Esc" : "Ctrl K"}
             </kbd>
           </label>
 
@@ -2040,7 +2069,7 @@ export function SettingsModal() {
               <X size={16} />
             </button>
           </div>
-          <div className="lb-thin-scroll flex-1 overflow-y-auto pb-20 ps-2 pe-4">
+          <div key={tab} className="lb-thin-scroll flex-1 overflow-y-auto pb-20 ps-2 pe-4">
             {!settings ? (
               <div className="py-10 text-center lb-muted">{t("common.loading")}</div>
             ) : tab === "general" ? (

@@ -271,19 +271,7 @@ const GIB = 1024 ** 3;
 
 /** Flyout data, refreshed every 2 s while it is open. */
 function useSystemDetails(open: boolean): SystemDetails | null {
-  const [details, setDetails] = useState<SystemDetails | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    let alive = true;
-    const load = () => void ipc.systemDetails().then((d) => alive && setDetails(d)).catch(() => undefined);
-    load();
-    const timer = window.setInterval(load, 2000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [open]);
-  return details;
+  return usePolled(ipc.systemDetails, 2000, open)[0];
 }
 
 function MonitorBlock(props: { icon: LucideIcon; color: string; title: string; value: ReactNode; children: ReactNode; wide?: boolean }) {

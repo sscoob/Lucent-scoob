@@ -18,7 +18,7 @@ import { useAmbientColors } from "../lib/useAmbient";
 import { useMedia, useNow, usePreview } from "../lib/hooks";
 import type { AppAudio, MediaState, WidgetProps } from "../types/lucent";
 import { wheelStep } from "./VolumeWidget";
-import { exeKey } from "../lib/dockApps";
+import { exeKey, seekTarget } from "../lib/dockApps";
 
 // Detached state + floating window position, shared by the dock and the mini-player window (same origin).
 // Pre-rename localStorage keys, kept so the mini player keeps its place after the Lucent rename.
@@ -150,14 +150,21 @@ export function MiniPlayer() {
       void off.then((f) => f());
     };
   }, []);
-  const run = (action: "toggle" | "next" | "previous") => void ipc.mediaCommand(action).catch(() => undefined);
+  const [error, setError] = useState<string | null>(null);
+  const { onWheel, badge } = useSourceVolume(media, setError);
+  const run = (action: "toggle" | "next" | "previous") => {
+    setError(null);
+    void ipc.mediaCommand(action).catch((e) => setError(errorMessage(e)));
+  };
   const playing = media.status === "Playing";
   // Tinted by the cover: its blurred picture fills the pill (bright while playing, dimmed when paused) and
   // its dominant colour lights the rim.
   const [tint] = useAmbientColors(true);
-  const ctrl = "relative flex shrink-0 items-center justify-center rounded-full border-none bg-transparent p-0 text-white disabled:opacity-30";
+  const ctrl = "lb-icon-btn relative flex shrink-0 items-center justify-center rounded-full border-none bg-transparent p-0 text-white disabled:opacity-30";
   return (
     <div
+      onWheel={onWheel}
+      title={error ?? (media.available ? t("media.wheelHint") : t("media.notPlaying"))}
       className="group relative flex h-[100dvh] w-full items-center gap-2.5 overflow-hidden rounded-[14px] ps-2.5 pe-3"
       style={{
         background: "rgb(22 22 26 / 0.94)",
@@ -166,9 +173,9 @@ export function MiniPlayer() {
         color: "#fff",
         transition: "border-color 600ms ease, box-shadow 600ms ease",
       }}
-      onDoubleClick={(e) => !(e.target as Element).closest("button") && attach()}
+      onDoubleClick={(e) => !(e.target as Element).closest("button, [role=slider]") && attach()}
       onMouseDown={(e) => {
-        if (e.button === 0 && e.detail === 1 && !(e.target as Element).closest("button")) void getCurrentWindow().startDragging();
+        if (e.button === 0 && e.detail === 1 && !(e.target as Element).closest("button, [role=slider]")) void getCurrentWindow().startDragging();
       }}
     >
       {media.thumbnail && (
@@ -183,28 +190,30 @@ export function MiniPlayer() {
         />
       )}
       {/* Keeps white text readable over any cover. */}
-      <div aria-hidden className="pointer-events-none absolute inset-0" style={{ background: "linear-gradient(90deg, rgb(10 10 14 / 0.25), rgb(10 10 14 / 0.55))" }} />
-      <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[8px]" style={{ background: "rgb(255 255 255 / 0.08)" }}>
+      <div aria-hidden className="pointer-events-none absolute inset-0" style={{ background: "linear-gradient(90deg, rgb(10 10 14 / 0.55), rgb(10 10 14 / 0.63))" }} />
+      <div className="lb-art relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[8px]" style={{ background: "rgb(255 255 255 / 0.08)" }}>
         {media.thumbnail ? <img src={media.thumbnail} alt="" className="h-full w-full object-cover" draggable={false} /> : <Music size={18} opacity={0.6} />}
       </div>
-      <div className="relative min-w-0 flex-1 leading-tight" style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.5)" }}>
+      <div className="relative min-w-0 flex-1 leading-tight" title={media.title} style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.5)" }}>
         <div className="truncate text-[13px] font-semibold">{media.title || t("media.notPlaying")}</div>
-        <div className="truncate text-[11.5px]" style={{ color: "rgb(255 255 255 / 0.6)" }}>{media.artist}</div>
+        <div className="truncate text-[11.5px]" style={{ color: "rgb(255 255 255 / 0.82)" }}>{media.artist || sourceName(media.sourceApp)}</div>
       </div>
       {/* Transport keeps its left-to-right order in Arabic too (the icons are not mirrored). */}
-      <div dir="ltr" className="flex shrink-0 items-center gap-2.5">
+      <div dir="ltr" className="me-2 flex shrink-0 items-center gap-1.5">
         <button className={`${ctrl} h-7 w-7`} disabled={!media.canPrevious} onClick={() => run("previous")} aria-label={t("common.previous")}>
           <SkipBack size={15} fill="currentColor" />
         </button>
-        <button className={`${ctrl} h-9 w-9`} style={{ background: "#fff", color: "#111" }} onClick={() => run("toggle")} aria-label={playing ? t("common.pause") : t("common.play")}>
+        <button className={`${ctrl} h-9 w-9`} style={{ background: "#fff", color: "#111" }} disabled={!media.available} onClick={() => run("toggle")} aria-label={playing ? t("common.pause") : t("common.play")}>
           {playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" className="translate-x-[1px]" />}
         </button>
         <button className={`${ctrl} h-7 w-7`} disabled={!media.canNext} onClick={() => run("next")} aria-label={t("common.next")}>
           <SkipForward size={15} fill="currentColor" />
         </button>
       </div>
+      {media.canSeek && media.durationMs > 0 && <SeekBar key={media.title} media={media} onError={setError} />}
+      <VolumeBadge badge={badge} />
       <button
-        className="absolute end-1 top-1 flex h-4 w-4 items-center justify-center rounded-full border-none p-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+        className="lb-focus absolute end-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full border-none p-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
         style={{ background: "rgb(255 255 255 / 0.18)", color: "#fff" }}
         onClick={attach}
         aria-label={t("media.attach")}
@@ -240,7 +249,7 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
   const preview = usePreview();
   const playing = media.status === "Playing";
   // One tick per ~0.4 px of a bar up to 400 px wide (a 3 min track: every 450 ms); paused = no ticks at all.
-  const now = useNow(playing ? clamp(Math.round(media.durationMs / 400), 100, 1000) : 0);
+  const now = useNow(playing && !preview ? clamp(Math.round(media.durationMs / 400), 100, 1000) : 0);
   // A click shows its target at once. Expire it even when the paused clock is frozen.
   const [held, setHeld] = useState<{ ms: number; at: number; reportedAt: number } | null>(null);
   useEffect(() => {
@@ -250,10 +259,20 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
   }, [held]);
   const holding = held && held.reportedAt === media.positionAt && now - held.at < 2500;
   const position = holding ? Math.min(media.durationMs, held.ms + (playing ? Math.max(0, now - held.at) : 0)) : livePosition(media, now);
+  const [hover, setHover] = useState<number | null>(null);
+  const [drag, setDrag] = useState<number | null>(null);
+  const at = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return seekTarget(e.clientX, rect.left, rect.width, media.durationMs);
+  };
   const seek = (ms: number) => {
     const target = clamp(ms, 0, media.durationMs);
-    setHeld({ ms: target, at: Date.now(), reportedAt: media.positionAt });
-    if (!preview) ipc.mediaSeek(target).catch((e) => onError(errorMessage(e)));
+    const intent = { ms: target, at: Date.now(), reportedAt: media.positionAt };
+    setHeld(intent);
+    if (!preview) ipc.mediaSeek(target).catch((e) => {
+      setHeld((current) => current === intent ? null : current);
+      onError(errorMessage(e));
+    });
   };
   const label = `${formatClock(position / 1000)} / ${formatClock(media.durationMs / 1000)}`;
   return (
@@ -265,17 +284,30 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
       aria-valuemax={Math.round(media.durationMs / 1000)}
       aria-valuenow={Math.round(position / 1000)}
       aria-valuetext={label}
-      title={label}
       data-no-drag
       dir="ltr"
       className="lb-seek lb-focus"
-      onClick={(e) => {
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => {
+        if (preview || e.button !== 0) return;
         e.stopPropagation();
-        // Media progress runs left to right in every language, like the transport buttons.
-        const r = e.currentTarget.getBoundingClientRect();
-        seek(clamp((e.clientX - r.left) / r.width, 0, 1) * media.durationMs);
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag(at(e));
+      }}
+      onPointerMove={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) setDrag(at(e));
+        else setHover(at(e));
+      }}
+      onPointerLeave={() => setHover(null)}
+      onLostPointerCapture={() => { setDrag(null); setHover(null); }}
+      onPointerUp={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) seek(at(e));
       }}
       onKeyDown={(e) => {
+        if (e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          return seek(e.key === "Home" ? 0 : media.durationMs);
+        }
         const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
         if (!step) return;
         e.preventDefault();
@@ -283,8 +315,13 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         seek(position + step * 5000);
       }}
     >
+      {(drag ?? hover) !== null && (
+        <span className="lb-seek-time" style={{ left: "clamp(30px, " + (drag ?? hover ?? 0) / media.durationMs * 100 + "%, 100% - 30px)" }}>
+          {formatClock((drag ?? hover ?? 0) / 1000)}
+        </span>
+      )}
       <div className="lb-seek-track">
-        <div className="lb-seek-fill" style={{ transform: `scaleX(${media.durationMs > 0 ? clamp(position / media.durationMs, 0, 1) : 0})` }} />
+        <div className="lb-seek-fill" style={{ transform: `scaleX(${media.durationMs > 0 ? clamp((drag ?? position) / media.durationMs, 0, 1) : 0})` }} />
       </div>
     </div>
   );
@@ -298,10 +335,16 @@ function useSourceVolume(media: MediaState, onError: (message: string) => void) 
   const sessions = useRef<{ list: Promise<AppAudio[]>; at: number }>({ list: Promise.resolve([]), at: 0 });
   const [badge, setBadge] = useState<{ name: string; volume: number } | null>(null);
   const hideTimer = useRef<number | null>(null);
-  useEffect(() => () => void (hideTimer.current && window.clearTimeout(hideTimer.current)), []);
+  useEffect(() => {
+    setBadge(null);
+    return () => {
+      sessions.current = { list: Promise.resolve([]), at: 0 };
+      if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    };
+  }, [media.sourceApp]);
 
   const onWheel = async (e: React.WheelEvent) => {
-    if (preview || !media.available) return;
+    if (preview || !media.available || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
     // The dock scrolls horizontally on the wheel: this tile keeps it.
     e.stopPropagation();
     const now = performance.now();
@@ -311,7 +354,9 @@ function useSourceVolume(media: MediaState, onError: (message: string) => void) 
     if (Date.now() - sessions.current.at > 2000) {
       sessions.current = { list: ipc.getAudioSessions().catch(() => []), at: Date.now() };
     }
-    const app = sourceSession(await sessions.current.list, media.sourceApp);
+    const request = sessions.current;
+    const app = sourceSession(await request.list, media.sourceApp);
+    if (request !== sessions.current) return;
     if (!app) return;
     app.volume = clamp(app.volume + step, 0, 100);
     setBadge({ name: app.name || exeKey(app.exe), volume: app.volume });
@@ -388,7 +433,10 @@ export function MediaController({ span }: WidgetProps) {
   const detach = () => {
     setOpen(false);
     setDetached(true);
-    void ipc.openWindow("mini-player").catch((e) => setError(errorMessage(e)));
+    void ipc.openWindow("mini-player").catch((e) => {
+      setDetached(false);
+      setError(errorMessage(e));
+    });
   };
   // Pulled out of the bar (DockContainer « tear » drag).
   const detachRef = useRef(detach);
@@ -414,7 +462,7 @@ export function MediaController({ span }: WidgetProps) {
   ) : (
     <Music size={16} className="lb-muted" />
   );
-  const artClass = "flex aspect-square h-[calc(100%-8px)] shrink-0 items-center justify-center overflow-hidden rounded-[9px] border-none p-0";
+  const artClass = "lb-art flex aspect-square h-[calc(100%-8px)] shrink-0 items-center justify-center overflow-hidden rounded-[9px] border-none p-0";
   const art = artOpensLiner ? (
     <button
       data-no-drag
@@ -514,17 +562,18 @@ export function MediaController({ span }: WidgetProps) {
     </div>
   );
 
-  const seekBar = span !== "1x1" && media.canSeek && media.durationMs > 0 && <SeekBar media={media} onError={setError} />;
+  const seekBar = span !== "1x1" && media.canSeek && media.durationMs > 0 && <SeekBar key={media.sourceApp + media.title} media={media} onError={setError} />;
   // The seek bar runs along the card's bottom edge: lift the centred title / artist off it (#15, compact sizes).
   const aboveSeek = seekBar ? " pb-[5px]" : "";
   const title = error ?? `${media.title} · ${secondLine} · ${state}\n${t("media.wheelHint")}`;
 
   const flyout = (
     <Popover anchor={cardRef} open={open} onClose={() => setOpen(false)} width={280} testId="media-flyout">
-      <div className="mb-3 flex aspect-square w-full items-center justify-center overflow-hidden rounded-[12px]" style={{ background: "var(--lb-card-hover)" }}>
+      <div className="lb-art mb-3 flex aspect-square w-full items-center justify-center overflow-hidden rounded-[12px]" style={{ background: "var(--lb-card-hover)" }}>
         {media.thumbnail ? <img src={media.thumbnail} alt="" className="h-full w-full object-cover" draggable={false} /> : <Music size={48} className="lb-muted" />}
       </div>
-      <div className="truncate font-semibold">{media.title}</div>
+      <div className="truncate font-semibold" title={media.title}>{media.title}</div>
+      {seekBar && <div className="lb-player-seek relative h-5">{seekBar}</div>}
       <div className="mb-3 truncate lb-muted" style={{ fontSize: "var(--lb-small)" }}>{secondLine}</div>
       <div dir="ltr" className="flex items-center justify-center gap-4">
         <button className="lb-icon-btn lb-focus h-9 w-9" disabled={!media.canPrevious} onClick={() => run("previous")} aria-label={t("common.previous")}>

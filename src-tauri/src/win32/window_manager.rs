@@ -235,6 +235,7 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
     for window in extra_docks(app) {
         let index: usize = window.label()[5..].parse().unwrap_or(usize::MAX);
         if index == 0 || index > others.len() {
+            super::telemetry::set_demand(window.label(), false);
             graphics::dxgi_capture::drop_extra(window.label());
             HIT_REGIONS.lock().remove(window.label());
             OVERLAY_READY.lock().retain(|l| l != window.label());
@@ -1622,16 +1623,20 @@ static MAIN_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 /// Tell the webviews whether to slide away. Global events: the JS `listen()` used by DataHub does
 /// not receive `emit_to` events. Only the dock applies `dock:autohide`; toasts keep showing.
 fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
-    if MAIN_FULLSCREEN.swap(fullscreen, Ordering::SeqCst) != fullscreen {
+    let fullscreen_changed = MAIN_FULLSCREEN.swap(fullscreen, Ordering::SeqCst) != fullscreen;
+    if fullscreen_changed {
         crate::diagnostics::action("system", if fullscreen { "dock hidden behind a fullscreen app" } else { "dock shown again after fullscreen" });
     }
-    if MAIN_AUTO_HIDDEN.swap(auto_hidden, Ordering::SeqCst) != auto_hidden {
+    let auto_changed = MAIN_AUTO_HIDDEN.swap(auto_hidden, Ordering::SeqCst) != auto_hidden;
+    if auto_changed {
         crate::diagnostics::action("system", if auto_hidden { "auto-hide: dock slid away" } else { "auto-hide: dock revealed" });
     }
     let _ = app.emit("dock:autohide", auto_hidden);
     let _ = app.emit("dock:fullscreen", fullscreen);
-    super::telemetry::set_dock_hidden(fullscreen || auto_hidden);
-    super::audio::refresh_music();
+    if fullscreen_changed || auto_changed {
+        super::telemetry::set_dock_hidden(fullscreen || auto_hidden);
+        super::audio::refresh_music();
+    }
 }
 
 fn show_overlays(dock: &WebviewWindow, toast: Option<&WebviewWindow>) {
@@ -1726,7 +1731,9 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     fullscreen = app_in_front || (enabled && fullscreen_in_front(dock_hwnd));
                     // Each extra dock hides only for a fullscreen app on its own monitor.
                     let mut any_visible = false;
-                    for window in extra_docks(&app) {
+                    let docks = extra_docks(&app);
+                    extra_hidden.retain(|label, _| docks.iter().any(|w| w.label() == label));
+                    for window in docks {
                         let Ok(raw) = window.hwnd() else { continue };
                         let hide = app_in_front || (enabled && fullscreen_in_front(HWND(raw.0)));
                         let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);

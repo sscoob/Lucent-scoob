@@ -23,10 +23,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, InputStreamOptions};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
@@ -319,8 +319,7 @@ fn choose_session(manager: &GlobalSystemMediaTransportControlsSessionManager) ->
     Some((sessions.swap_remove(index), aumid, only_session))
 }
 
-fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
-    let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+fn read_thumbnail(props: &MediaProperties) -> Option<String> {
     let reference = props.Thumbnail().ok()?;
     let stream = reference.OpenReadAsync().ok()?.join().ok()?;
     let content_type = stream.ContentType().map(|c| c.to_string()).unwrap_or_default();
@@ -453,7 +452,7 @@ impl Poller {
         self.windowed.clone().unwrap_or_default()
     }
 
-    fn cover_for(&mut self, session: &GlobalSystemMediaTransportControlsSession, state: &MediaState) -> Option<std::sync::Arc<str>> {
+    fn cover_for(&mut self, props: Option<&MediaProperties>, state: &MediaState) -> Option<std::sync::Arc<str>> {
         let now = Instant::now();
         let key = format!("{}|{}|{}|{}", state.source_app, state.title, state.artist, state.album);
         let same_track = self.cover.as_ref().is_some_and(|c| c.key == key);
@@ -469,7 +468,7 @@ impl Poller {
         let cover = self.cover.as_mut()?;
         if cover.data.is_none() && now >= cover.retry_at {
             cover.retry_at = now + Duration::from_secs(if now < cover.refresh_until { 1 } else { 3 });
-            if let Some(fresh) = read_thumbnail(session) {
+            if let Some(fresh) = props.and_then(read_thumbnail) {
                 // A cover identical to the carried one is the outgoing track's: not "arrived" yet.
                 let stale = cover.carried.as_ref().is_some_and(|(old, _)| old.as_ref() == fresh) && now < cover.refresh_until;
                 if !stale {
@@ -491,7 +490,8 @@ impl Poller {
         self.windowed = None;
 
         let mut state = MediaState { available: true, status: Status::Unknown.name().into(), is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
-        if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
+        let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
+        if let Some(props) = &props {
             state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
             state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
             state.album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
@@ -549,7 +549,7 @@ impl Poller {
             && matches!(state.status.as_str(), "Paused" | "Unknown" | "Changing" | "Opened")
             && super::audio::player_audible(&state.source_app);
         self.progress.observe(&mut state, audible);
-        state.thumbnail = self.cover_for(&session, &state);
+        state.thumbnail = self.cover_for(props.as_ref(), &state);
         state
     }
 }
@@ -561,9 +561,7 @@ fn unix_ms(universal_time: i64) -> i64 {
 
 /// Seek bar click: move the presented session to `position_ms`.
 pub fn seek(position_ms: i64) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win32::ComApartment::mta();
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
     let (session, _, _) = choose_session(&manager).ok_or("nothing is playing")?;
     let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
@@ -649,9 +647,7 @@ pub(super) fn wave_source(app: &AppHandle) -> Option<String> {
 }
 
 fn run(app: AppHandle, rx: Receiver<Request>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win32::ComApartment::mta();
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
@@ -674,6 +670,8 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             Some(m) => poller.snapshot(m),
             None => MediaState::default(),
         };
+        let playing = state.status == "Playing";
+        let was_playing = last_sent.as_ref().is_some_and(|prev| prev.status == "Playing");
         if let Some(latest) = LATEST.get() {
             *latest.lock() = state.clone();
         }
@@ -687,7 +685,11 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
             state.thumbnail = state.thumbnail.take().or(cover);
             last_sent = Some(state);
         }
-        super::audio::refresh_music();
+        // Visibility, device and settings changes also wake audio directly. Only active
+        // playback needs periodic retries for an unsupported / disconnected loopback.
+        if playing || was_playing {
+            super::audio::refresh_music();
+        }
     }
 }
 
@@ -702,7 +704,7 @@ struct MediaEvent<'a> {
 
 pub fn start(app: AppHandle) {
     let (tx, rx) = mpsc::channel::<Request>();
-    let _ = SENDER.set(parking_lot::Mutex::new(tx));
+    if SENDER.set(parking_lot::Mutex::new(tx)).is_err() { return; }
     let _ = LATEST.set(parking_lot::Mutex::new(MediaState::default()));
     std::thread::Builder::new()
         .name("lucent-media".into())
@@ -713,6 +715,17 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_properties_keep_art_only_for_the_same_track() {
+        let mut poller = Poller::default();
+        let mut state = MediaState { title: "One".into(), ..Default::default() };
+        assert!(poller.cover_for(None, &state).is_none());
+        poller.cover.as_mut().unwrap().data = Some("png".into());
+        assert_eq!(poller.cover_for(None, &state).as_deref(), Some("png"));
+        state.title = "Two".into();
+        assert!(poller.cover_for(None, &state).is_none());
+    }
 
     #[test]
     fn timeline_drift_skips_events_but_seeks_and_pauses_emit() {
@@ -759,7 +772,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows media session with artwork"]
     fn live_playback_and_cover() {
-        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let _com = crate::win32::ComApartment::mta();
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap().join().unwrap();
         let mut poller = Poller::default();
         let state = poller.snapshot(&manager);

@@ -9,7 +9,7 @@
 //!   dirty/move rects do not intersect the dock rect are released without any readback, so a
 //!   static desktop costs no GPU copies and no IPC.
 //! * Full pause: while the theme is not liquid glass, or the dock is hidden (fullscreen app, auto-hide),
-//!   the duplication and D3D device are released and the thread parks on a condition variable
+//!   the duplication and staging textures are released and the thread parks on a condition variable
 //!   (0% CPU, 0% GPU) until something changes. A failing duplication (DXGI_ERROR_ACCESS_LOST: mode
 //!   change, secure desktop, another app's exclusive fullscreen) is released and retried with a growing
 //!   back-off (`backoff`), never re-created in a tight loop.
@@ -331,6 +331,7 @@ pub fn with_extra<T>(label: &str, f: impl FnOnce(&FrameBuffer) -> T) -> Option<T
 
 fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
     let hwnd = HWND(slot.hwnd as *mut core::ffi::c_void);
+    let mut gpu = None;
     let mut capture: Option<Capture> = None;
     let mut failures = 0u32;
     loop {
@@ -365,7 +366,7 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
         let rect = *slot.rect.lock();
         let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         if capture.as_ref().is_none_or(|c| !contains_point(&c.desktop, cx, cy)) {
-            match Capture::create(&rect) {
+            match Capture::create(&rect, &mut gpu) {
                 Ok(c) => {
                     capture = Some(c);
                     slot.force.store(true, Ordering::SeqCst);
@@ -553,6 +554,17 @@ fn read_budget(fps: u64, unchanged: u8, moved: bool, music: bool) -> Duration {
     Duration::from_millis(if music && !moved && unchanged >= 3 { 100 } else { 1000 / fps })
 }
 
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // The immediate context now outlives the duplication. Drain deferred driver
+        // resources before parking, otherwise each resume can retain a timer.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+}
+
 struct Capture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -579,7 +591,7 @@ fn intersects(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-fn find_output(target: &RECT) -> Option<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
+fn find_output(target: &RECT) -> Option<(IDXGIFactory1, IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
     let cx = (target.left + target.right) / 2;
     let cy = (target.top + target.bottom) / 2;
     unsafe {
@@ -591,7 +603,7 @@ fn find_output(target: &RECT) -> Option<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPU
                 if let Ok(desc) = output.GetDesc() {
                     if desc.AttachedToDesktop.as_bool() && contains_point(&desc.DesktopCoordinates, cx, cy) {
                         let output1: IDXGIOutput1 = output.cast().ok()?;
-                        return Some((adapter, output1, desc));
+                        return Some((factory, adapter, output1, desc));
                     }
                 }
                 o += 1;
@@ -602,9 +614,24 @@ fn find_output(target: &RECT) -> Option<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPU
     None
 }
 
-impl Capture {
-    fn create(target: &RECT) -> Result<Capture, String> {
-        let (adapter, output, desc) = find_output(target).ok_or("no DXGI output under the dock")?;
+// One device per capture thread. Rebuilding D3D on each reveal retained two driver
+// handles per cycle. Never cache a duplication, mapped buffer or desktop pixels here.
+struct CaptureDevice {
+    factory: IDXGIFactory1,
+    output: IDXGIOutput1,
+    desktop: RECT,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+impl CaptureDevice {
+    fn valid(&self, target: &RECT) -> bool {
+        contains_point(&self.desktop, (target.left + target.right) / 2, (target.top + target.bottom) / 2)
+            && unsafe { self.factory.IsCurrent().as_bool() && self.device.GetDeviceRemovedReason().is_ok() }
+    }
+
+    fn new(target: &RECT) -> Result<Self, String> {
+        let (factory, adapter, output, desc) = find_output(target).ok_or("no DXGI output under the dock")?;
         if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
             return Err("rotated displays are not supported by liquid glass".into());
         }
@@ -625,8 +652,25 @@ impl Capture {
             .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
-            let duplication = output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
-            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None, None], next_slot: 0, pending: None, unchanged: 0, moved: false, metadata: Vec::new(), scratch: Vec::new(), dock_read: None })
+            Ok(Self { device, context, factory, output, desktop: desc.DesktopCoordinates })
+        }
+    }
+}
+
+impl Capture {
+    fn create(target: &RECT, cache: &mut Option<CaptureDevice>) -> Result<Self, String> {
+        if cache.as_ref().is_some_and(|gpu| !gpu.valid(target)) {
+            *cache = None;
+        }
+        let gpu = match cache {
+            Some(gpu) => gpu,
+            None => cache.insert(CaptureDevice::new(target)?),
+        };
+        unsafe {
+            let device = gpu.device.clone();
+            let context = gpu.context.clone();
+            let duplication = gpu.output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
+            Ok(Capture { device, context, duplication, desktop: gpu.desktop, staging: [None, None, None], next_slot: 0, pending: None, unchanged: 0, moved: false, metadata: Vec::new(), scratch: Vec::new(), dock_read: None })
         }
     }
 
@@ -884,13 +928,14 @@ pub fn start(app: AppHandle) {
     std::thread::Builder::new()
         .name("lucent-dxgi".into())
         .spawn(move || {
+            let mut gpu = None;
             let mut capture: Option<Capture> = None;
             let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
             let mut failures = 0u32;
             loop {
                 let (dock, panel) = targets();
                 let Some(anchor) = dock.or(panel) else {
-                    // Fully paused: release the duplication + device and park until woken.
+                    // Fully paused: release the duplication + textures and park until woken.
                     capture = None;
                     set_status(if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
                     let mut guard = WAKE.0.lock();
@@ -909,7 +954,7 @@ pub fn start(app: AppHandle) {
                     !contains_point(&c.desktop, cx, cy)
                 });
                 if capture.is_none() || stale {
-                    match Capture::create(&anchor) {
+                    match Capture::create(&anchor, &mut gpu) {
                         Ok(c) => {
                             capture = Some(c);
                             FORCE_FULL.store(true, Ordering::SeqCst);
@@ -1179,4 +1224,29 @@ mod tests {
         let captured = RECT { left: 0, top: 100, right: 800, bottom: 780 };
         assert_eq!(inner_rect(&window, &captured), [200, 0, 800, 680]);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an interactive desktop with DXGI duplication available, run alone"]
+fn repeated_capture_resume_reuses_device() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let handles = || unsafe {
+        let mut n = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &mut n).unwrap();
+        n
+    };
+    let mut gpu = None;
+    let target = RECT { left: 0, top: 0, right: 64, bottom: 64 };
+    let first = Capture::create(&target, &mut gpu).unwrap().device.clone();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = handles();
+    for _ in 0..16 {
+        let cap = Capture::create(&target, &mut gpu).unwrap();
+        assert_eq!(first, cap.device);
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    let after = handles();
+    println!("DXGI handles after 16 resumes: {before} -> {after}");
+    assert!(after <= before + 4);
 }

@@ -97,6 +97,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   const input = useRef<HTMLInputElement | null>(null);
   const card = useRef<HTMLDivElement | null>(null);
   const seq = useRef(0);
+  const results = useRef<HTMLDivElement>(null);
   const [ctx, setCtx] = useState<{ x: number; y: number; hit: AppHit; pinned: boolean } | null>(null);
   const [windows, setWindows] = useState<AppEntry[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
@@ -196,9 +197,9 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
             if (id === seq.current) setHits(r);
           });
       if (!looksLikePath(q)) {
-        void ipc.listApps().then((a) => id === seq.current && setWindows(a)).catch(() => undefined);
+        if (fq.length >= 2) void ipc.listApps().then((a) => id === seq.current && setWindows(a)).catch(() => undefined);
         // Clipboard history exists only while its widget is on the dock: never start it from here.
-        void ipc
+        if (fq.length >= 3) void ipc
           .getLayout()
           .then((l) => (l ?? []).some((i) => i.widgetId === "clipboard") && !getHub().settings?.disabledModules?.includes("clipboard"))
           .then((on) => (on ? ipc.clipboardList() : []))
@@ -213,8 +214,8 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
           setOpen(true);
         })
         .catch((e) => id === seq.current && setError(errorMessage(e)));
-    }, 70);
-    return () => window.clearTimeout(timer);
+    }, 45);
+    return () => { seq.current++; window.clearTimeout(timer); };
   }, [q, preview, indexRev]);
 
   // A confirmation is for the row it was armed on, with this query.
@@ -275,12 +276,15 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!items.length) return;
       setOpen(true);
       const dir = e.key === "ArrowDown" ? 1 : -1;
-      setSelected((s) => (s + dir + items.length) % items.length);
+      const next = (selected + dir + items.length) % items.length;
+      setSelected(next);
+      results.current?.querySelectorAll(".lb-row")[next]?.scrollIntoView({ block: "nearest" });
     } else if (e.key === "Enter") {
       e.preventDefault();
       const item = items[Math.min(selected, items.length - 1)];
@@ -292,6 +296,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       run(item);
     } else if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       dismiss();
     }
   };
@@ -304,6 +309,13 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       disabled={preview}
       autoFocus={compact}
       onChange={(e) => {
+        if (q !== e.target.value.trim()) {
+          seq.current++;
+          setHits([]);
+          setPaths([]);
+          setHung(null);
+          setSelected(0);
+        }
         setQuery(e.target.value);
         setError(null);
       }}
@@ -355,7 +367,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
         }}
         width={380}
       >
-        <div data-testid="search-results" className="flex flex-col gap-0.5">
+        <div ref={results} data-testid="search-results" className="flex flex-col gap-0.5">
           {compact && (
             <div className="mb-1 flex items-center gap-2 rounded-lg px-2 py-1.5" style={{ background: "var(--lb-track)" }}>
               <Search size={15} strokeWidth={2.4} className="shrink-0 lb-muted" />
@@ -373,7 +385,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
               "data-active": active,
               onMouseEnter: () => setSelected(i),
               onClick: () => run(item),
-              className: "lb-row flex w-full items-center gap-2.5 rounded-lg border-none bg-transparent px-2 py-1.5 text-start",
+              className: "lb-row flex min-h-9 w-full items-center gap-2.5 rounded-lg border-none bg-transparent px-2 py-1.5 text-start",
               style: { color: "var(--lb-text)" },
             };
             if (item.kind === "path") {
@@ -472,7 +484,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
               </button>
             );
           })}
-          <div className="mt-1 px-2 lb-faint" style={{ fontSize: "calc(var(--lb-small) - 1px)" }}>
+          <div className="mt-1 px-2 py-1 text-[11px] font-medium lb-muted">
             {t("search.hint")}
           </div>
           {error && (

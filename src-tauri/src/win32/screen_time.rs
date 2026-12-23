@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Timelike};
 use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -74,9 +74,7 @@ pub fn start(app: AppHandle) {
     std::thread::Builder::new()
         .name("lucent-screentime".into())
         .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = crate::win32::ComApartment::mta();
             let automation: Option<IUIAutomation> =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
             let mut pending: HashMap<(String, u32, String, String), i64> = HashMap::new();

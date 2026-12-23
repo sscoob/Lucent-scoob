@@ -96,7 +96,15 @@ export function CitySearch({ onDone }: { onDone: () => void }) {
         <input
           autoFocus
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setPlaces([]); setQuery(e.target.value); }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              if (query) setQuery("");
+              else onDone();
+            } else if (e.key === "Enter" && places[0]) pick(places[0]);
+          }}
           placeholder={t("weather.searchCity")}
           aria-label={t("weather.searchCity")}
           className="min-w-0 flex-1 border-none bg-transparent text-[12.5px] outline-none"

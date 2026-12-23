@@ -14,7 +14,7 @@ function PreviewStrip({ def, span }: { def: WidgetDefinition; span: Span }) {
   const Component = def.component;
   const instance = useMemo<LayoutItem>(() => ({ instanceId: `preview-${def.id}`, widgetId: def.id, span }), [def.id, span]);
   return (
-    <div className="pointer-events-none flex justify-center overflow-hidden rounded-[18px] py-3" style={{ background: "rgba(0,0,0,0.18)" }}>
+    <div inert className="pointer-events-none flex justify-center overflow-hidden rounded-[18px] py-3" style={{ background: "rgba(0,0,0,0.18)" }}>
       <div className="lb-pill flex max-w-full items-center overflow-hidden" style={{ height: "var(--lb-height)", padding: "var(--lb-padding)" }}>
         <PreviewContext.Provider value={true}>
           <WidgetBoundary span={span}>
@@ -32,15 +32,21 @@ function WidgetTile(props: { def: WidgetDefinition; count: number; onAdd: (span:
   const { t } = i18n;
   const [span, setSpan] = useState<Span>(def.defaultSize);
   const [state, setState] = useState<"idle" | "adding" | "added">("idle");
+  const present = def.id === "apps" && count > 0;
+  useEffect(() => {
+    if (state !== "added") return;
+    const timer = window.setTimeout(() => setState("idle"), 1400);
+    return () => window.clearTimeout(timer);
+  }, [state]);
   const wide = span === "3x1" || def.id === "apps";
   const Icon = def.icon;
   return (
-    <div data-widget-tile={def.id} className={`flex flex-col gap-2.5 rounded-[20px] p-3 ${wide ? "col-span-2" : ""}`} style={{ background: "var(--lb-card)" }}>
+    <div data-widget-tile={def.id} className={`lb-picker-tile flex min-w-0 flex-col gap-3 rounded-[20px] p-3 ${wide ? "col-span-2" : ""}`} style={{ background: "var(--lb-card)" }}>
       <PreviewStrip def={def} span={span} />
       <div className="flex items-start gap-2">
         <Icon size={15} className="mt-[1px] shrink-0 lb-muted" />
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-1.5 font-semibold">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-semibold">
             <span className="truncate">{widgetName(def, i18n)}</span>
             {count > 0 && (
               <span className="shrink-0 whitespace-nowrap rounded-full px-1.5 text-[10px] font-medium" style={{ background: "var(--lb-card-hover)" }}>
@@ -51,35 +57,36 @@ function WidgetTile(props: { def: WidgetDefinition; count: number; onAdd: (span:
           <div className="text-[11.5px] lb-muted">{widgetDescription(def, i18n)}</div>
         </div>
       </div>
-      <div className="flex items-center gap-1.5">
+      <div className="mt-auto flex flex-wrap items-center gap-1.5">
         {def.sizes.length > 1 &&
           def.sizes.map((s) => (
             <button
               key={s}
-              className="lb-focus rounded-full border-none px-2 py-0.5 text-[11px]"
+              aria-pressed={s === span}
+              className="lb-focus h-7 rounded-full border-none px-2 text-[11px] font-semibold"
               style={{ background: s === span ? "var(--lb-accent)" : "var(--lb-card-hover)", color: s === span ? "#fff" : undefined }}
               onClick={() => setSpan(s)}
             >
-              {s}
+              {s.replace("x", "×")}
             </button>
           ))}
         <button
           className="lb-focus ms-auto flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border-none px-3 py-1 text-[12px] font-semibold"
-          style={{ background: state === "added" ? "var(--lb-green)" : "var(--lb-accent)", color: "#fff" }}
-          disabled={state === "adding"}
+          style={{ background: present || state === "added" ? "var(--lb-green)" : "var(--lb-accent)", color: "#fff" }}
+          aria-live="polite"
+          disabled={present || state !== "idle"}
           onClick={async () => {
             setState("adding");
             try {
               await onAdd(span);
               setState("added");
-              window.setTimeout(() => setState("idle"), 1400);
             } catch {
               setState("idle");
             }
           }}
         >
-          {state === "added" ? <Check size={12} /> : <Plus size={12} />}
-          {state === "added" ? t("common.added") : t("common.add")}
+          {present || state === "added" ? <Check size={12} /> : <Plus size={12} />}
+          {present || state === "added" ? t("common.added") : t("common.add")}
         </button>
       </div>
     </div>
@@ -95,17 +102,33 @@ export function WidgetPickerModal() {
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement | null>(null);
 
+  const writes = useRef(Promise.resolve());
   useEffect(() => {
-    void ipc.getLayout().then((l) => setLayout(sanitizeLayout(l)));
-    const off = subscribe("layout:changed", ({ layout: l }) => setLayout(sanitizeLayout(l)));
+    let revision = 0;
+    const load = () => {
+      const at = ++revision;
+      void ipc.getLayout().then((l) => {
+        if (at === revision) setLayout(sanitizeLayout(l));
+      }).catch((e) => setError(errorMessage(e)));
+    };
+    const off = subscribe("layout:changed", ({ layout: l }) => {
+      revision++;
+      setLayout(sanitizeLayout(l));
+    }, load);
     const onFocus = () => {
       input.current?.focus();
-      void ipc.getLayout().then((l) => setLayout(sanitizeLayout(l)));
+      load();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && void ipc.closeWindow("picker");
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (!input.current?.value) return void ipc.closeWindow("picker");
+      setQuery("");
+      input.current.focus();
+    };
     window.addEventListener("focus", onFocus);
     window.addEventListener("keydown", onKey);
     return () => {
+      revision++;
       off();
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("keydown", onKey);
@@ -148,20 +171,23 @@ export function WidgetPickerModal() {
               autoFocus
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              aria-label={t("picker.search", { count: WIDGETS.length })}
               placeholder={t("picker.search", { count: WIDGETS.length })}
               className="min-w-0 flex-1 border-none bg-transparent outline-none placeholder:text-[var(--lb-muted)]"
             />
+            {query && <kbd className="lb-muted text-[11px]">Esc</kbd>}
           </div>
           <button className="lb-icon-btn h-8 w-8" onClick={() => void ipc.closeWindow("picker")} aria-label={t("common.close")}>
             <X size={16} />
           </button>
         </div>
-        <div className="lb-noscroll flex gap-1.5 overflow-x-auto px-5 pb-3">
+        <div className="lb-thin-scroll flex shrink-0 gap-1.5 overflow-x-auto px-5 pb-3">
           {(["All", ...CATEGORIES] as const).map((c) => (
             <button
               key={c}
               className="lb-focus shrink-0 whitespace-nowrap rounded-full border-none px-3 py-1 text-[12px]"
-              style={{ background: c === category ? "var(--lb-text)" : "var(--lb-card)", color: c === category ? "var(--lb-menu)" : undefined }}
+              aria-pressed={c === category}
+              style={{ background: c === category ? "color-mix(in srgb, var(--lb-accent) 24%, var(--lb-card))" : "var(--lb-card)", boxShadow: c === category ? "inset 0 0 0 1px var(--lb-accent)" : undefined }}
               onClick={() => setCategory(c)}
             >
               {categoryLabel(c, i18n)}
@@ -175,7 +201,12 @@ export function WidgetPickerModal() {
         )}
         <div className="lb-thin-scroll grid flex-1 auto-rows-min grid-cols-2 gap-3 overflow-y-auto px-5 pb-5 md:grid-cols-3">
           {results.map((def) => (
-            <WidgetTile key={def.id} def={def} count={counts.get(def.id) ?? 0} onAdd={(span) => add(def, span)} />
+            <WidgetTile key={def.id} def={def} count={counts.get(def.id) ?? 0} onAdd={(span) => {
+              // Serialize read-modify-save across tiles so rapid picks cannot erase each other.
+              const next = writes.current.then(() => add(def, span));
+              writes.current = next.catch(() => undefined);
+              return next;
+            }} />
           ))}
           {results.length === 0 && <div className="col-span-full py-10 text-center lb-muted">{t("picker.noMatch", { query })}</div>}
         </div>

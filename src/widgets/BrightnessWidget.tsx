@@ -3,9 +3,10 @@
 // display. DDC/CI is slow, so writes are coalesced per display (one in flight, latest value next).
 
 import { Sun, SunDim } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
-import { getHub } from "../engine/DataHub";
+import { pollSnapshot, samePayload } from "../lib/snapshots";
+import { useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { formatPercent } from "../lib/format";
 import { errorMessage, ipc, subscribe } from "../lib/ipc";
@@ -39,7 +40,7 @@ function useCoalescedWriter(onResult: (d: BrightnessDisplay) => void, onError: (
               const v = s.next;
               s.next = null;
               send(v);
-            }
+            } else state.current.delete(id);
           });
       };
       send(percent);
@@ -58,43 +59,43 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
   const latest = useRef(displays);
   latest.current = displays;
 
-  const load = useCallback(() => {
-    if (preview || getHub().fullscreen) return;
-    ipc
-      .getBrightness()
-      .then((list) => {
-        setDisplays(list);
-        setError(null);
-      })
-      .catch((e) => setError(errorMessage(e)));
-  }, [preview]);
+  const hidden = useHub((s) => s.fullscreen);
+  const poll = useMemo(() => pollSnapshot(ipc.getBrightness, (list) => {
+    setDisplays((old) => samePayload(old, list) ? old : list);
+    setError(null);
+  }, (e) => setError(errorMessage(e))), []);
 
   useEffect(() => {
-    load();
-    // Brightness also changes from the keyboard / monitor buttons: re-read now and then.
-    const timer = window.setInterval(load, 60_000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+    if (preview || hidden) return;
+    void poll.load();
+    const timer = window.setInterval(poll.load, 60_000);
+    return () => {
+      poll.invalidate();
+      window.clearInterval(timer);
+    };
+  }, [poll, preview, hidden]);
   useEffect(() => {
-    if (open) load();
-  }, [open, load]);
+    if (open && !preview && !hidden) void poll.load();
+  }, [open, preview, hidden, poll]);
 
   // Fn keys / Windows' slider change the laptop panel: Windows pushes the new level (sentinel power
   // notification). Our own writes echo back too, so echoes within 800 ms of a local change are ignored.
-  const localAt = useRef(0);
+  const localAt = useRef(-Infinity);
   useEffect(() => {
     if (preview) return;
     return subscribe("brightness:changed", (p) => {
       if (performance.now() - localAt.current < 800) return;
+      poll.invalidate();
       setDisplays((list) => list?.map((x) => (x.internal ? { ...x, percent: p } : x)) ?? list);
     });
-  }, [preview]);
+  }, [preview, poll]);
 
   const onResult = useCallback((d: BrightnessDisplay) => setDisplays((list) => list?.map((x) => (x.id === d.id ? { ...x, percent: d.percent } : x)) ?? list), []);
   const write = useCoalescedWriter(onResult, setError);
 
   const setOne = (id: string, percent: number) => {
     const p = Math.max(0, Math.min(100, Math.round(percent)));
+    poll.invalidate();
     localAt.current = performance.now();
     setDisplays((list) => list?.map((x) => (x.id === id ? { ...x, percent: p } : x)) ?? list);
     if (!preview) write(id, p);
@@ -103,20 +104,22 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
   // Native non-passive wheel listener: the wheel changes brightness instead of scrolling the dock.
   useEffect(() => {
     const el = card.current;
-    if (!el) return;
+    if (!el || preview) return;
     const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
       e.preventDefault();
+      poll.invalidate();
       e.stopPropagation();
       const step = e.deltaY < 0 ? WHEEL_STEP : -WHEEL_STEP;
       const next = (latest.current ?? []).map((d) => ({ ...d, percent: Math.max(0, Math.min(100, d.percent + step)) }));
       latest.current = next;
       localAt.current = performance.now();
       setDisplays(next);
-      if (!preview) next.forEach((d) => write(d.id, d.percent));
+      next.forEach((d) => write(d.id, d.percent));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [write, preview]);
+  }, [write, preview, poll]);
 
   const list = displays ?? [];
   const main = list[0];
@@ -149,8 +152,8 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
                     aria-label={t("widget.brightness.name")}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => list.forEach((d) => setOne(d.id, Number(e.target.value)))}
-                    className="min-w-0 flex-1"
-                    style={{ accentColor: "var(--lb-amber)" }}
+                    className="lb-range min-w-0 flex-1"
+                    style={{ backgroundSize: main.percent + "% 4px" }}
                   />
                   <span className="w-[38px] shrink-0 text-end font-semibold tabular-nums">{formatPercent(main.percent)}</span>
                 </>
@@ -168,9 +171,9 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
           <div className="font-semibold">{t("widget.brightness.name")}</div>
           {list.map((d, i) => (
             <div key={d.id} className="flex flex-col gap-1">
-              <div className="flex justify-between gap-2" style={{ fontSize: "var(--lb-small)" }}>
-                <span className="truncate">{label(d, i)}</span>
-                <span className="shrink-0 tabular-nums lb-muted">{formatPercent(d.percent)}</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium" title={d.name || label(d, i)}>{label(d, i)}</span>
+                <span className="lb-percent">{formatPercent(d.percent)}</span>
               </div>
               <input
                 type="range"
@@ -180,7 +183,11 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
                 data-testid="brightness-slider"
                 aria-label={label(d, i)}
                 onChange={(e) => setOne(d.id, Number(e.target.value))}
-                style={{ accentColor: "var(--lb-amber)" }}
+                onWheel={(e) => {
+                  if (e.deltaY) setOne(d.id, (latest.current?.find((x) => x.id === d.id)?.percent ?? d.percent) - Math.sign(e.deltaY) * WHEEL_STEP);
+                }}
+                className="lb-range w-full"
+                style={{ backgroundSize: d.percent + "% 4px" }}
               />
             </div>
           ))}

@@ -21,68 +21,12 @@ import { canElevate, errorMessage, ipc, isExtraDock, subscribe } from "../lib/ip
 import { patchSettings, usePreview, useSettings } from "../lib/hooks";
 import { exeKey, moveId, orderApps, stepVolume } from "../lib/dockApps";
 import { pushDragCapture } from "../lib/hitRegions";
+import { useIcon } from "../components/AppIcon";
+import { samePayload } from "../lib/snapshots";
 import { isRtl } from "../lib/rtl";
 import type { AppAudio, AppEntry, BrowserProfile, RecentItem, WidgetProps } from "../types/lucent";
 
-/** Successful icons only; misses are retried (the backend may be busy or the file still loading). */
-const iconCache = new Map<string, string>();
-const inflight = new Map<string, Promise<string | null>>();
-/** Mirrors the backend LRU bound so a long session cannot accumulate icon data URLs. */
-const ICON_CACHE_LIMIT = 64;
 
-function rememberIcon(key: string, url: string): void {
-  iconCache.delete(key);
-  iconCache.set(key, url);
-  while (iconCache.size > ICON_CACHE_LIMIT) {
-    const oldest = iconCache.keys().next().value;
-    if (oldest === undefined) break;
-    iconCache.delete(oldest);
-  }
-}
-
-function fetchIcon(key: string): Promise<string | null> {
-  let p = inflight.get(key);
-  if (!p) {
-    p = ipc
-      .getAppIcon(key)
-      .catch(() => null)
-      .then((url) => {
-        inflight.delete(key);
-        if (url) rememberIcon(key, url);
-        return url;
-      });
-    inflight.set(key, p);
-  }
-  return p;
-}
-
-function useIcon(key: string): string | null {
-  const [src, setSrc] = useState<string | null>(() => iconCache.get(key) ?? null);
-  useEffect(() => {
-    const cached = iconCache.get(key);
-    if (cached) {
-      setSrc(cached);
-      return;
-    }
-    let alive = true;
-    let attempts = 0;
-    let timer = 0;
-    const attempt = () => {
-      attempts += 1;
-      void fetchIcon(key).then((url) => {
-        if (!alive) return;
-        if (url) setSrc(url);
-        else if (attempts < 4) timer = window.setTimeout(attempt, 2500 * attempts);
-      });
-    };
-    attempt();
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [key]);
-  return src;
-}
 
 type ScreenRect = [number, number, number, number];
 /** A dock element's rect in physical screen px, given the dock window's inner position. */
@@ -101,7 +45,7 @@ function toScreen(r: DOMRect, origin: { x: number; y: number; scale: number }): 
 }
 
 /** Mixer sessions, re-read at most every 2 s while the wheel turns (shared by every icon). */
-let audioSessions: { list: AppAudio[]; at: number } = { list: [], at: 0 };
+let audioSessions: { list: Promise<AppAudio[]>; at: number } = { list: Promise.resolve([]), at: 0 };
 
 /** Pointer handlers the strip gives each icon for drag-to-move. */
 interface DragHandlers {
@@ -133,7 +77,7 @@ function AppButton(props: {
 }) {
   const { app, onError, onHoverStart, onHoverEnd, onDismissPreview, onChanged, dropTarget, dropCount, drag, dragStyle } = props;
   const { t } = useI18n();
-  const icon = useIcon(app.iconKey);
+  const icon = useIcon(app.iconKey, 3);
   const [menu, setMenu] = useState(false);
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null);
   const [recent, setRecent] = useState<RecentItem[]>([]);
@@ -201,14 +145,14 @@ function AppButton(props: {
   };
   const inPreview = usePreview();
   const onWheel = async (e: React.WheelEvent) => {
-    if (inPreview || !running || e.deltaY === 0) return;
+    if (inPreview || !running || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
     e.stopPropagation();
     const now = performance.now();
     if (now - lastWheel.current < 25) return; // one step per notch, not per trackpad sample
     lastWheel.current = now;
-    if (Date.now() - audioSessions.at > 2000) audioSessions = { list: await ipc.getAudioSessions().catch(() => []), at: Date.now() };
+    if (Date.now() - audioSessions.at > 2000) audioSessions = { list: ipc.getAudioSessions().catch(() => []), at: Date.now() };
     const key = app.exePath ? exeKey(app.exePath) : "";
-    const session = key ? audioSessions.list.find((a) => !a.isSystem && exeKey(a.exe) === key) : undefined;
+    const session = key ? (await audioSessions.list).find((a) => !a.isSystem && exeKey(a.exe) === key) : undefined;
     if (!session) return showChip("none");
     session.volume = stepVolume(session.volume, e.deltaY, getHub().settings?.appVolumeStep ?? 5);
     showChip(session.volume);
@@ -361,10 +305,11 @@ function AppButton(props: {
         <span
           className="absolute bottom-[2px] left-1/2 h-[3px] -translate-x-1/2 rounded-full"
           style={{
-            width: app.isActive ? 14 : running ? 4 : 0,
+            width: app.isActive ? 12 : running ? 4 : 0,
+            boxShadow: "0 1px 2px rgb(0 0 0 / 0.28)",
             background: app.isActive ? "var(--lb-accent)" : "var(--lb-muted)",
             opacity: running ? 1 : 0,
-            transition: "width 220ms cubic-bezier(0.2, 0.9, 0.3, 1.2), opacity 160ms ease",
+            transition: "width 160ms ease-out, opacity 120ms ease",
           }}
         />
         {chip !== null && (
@@ -404,8 +349,6 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   const vertical = useHub((s) => s.position === "left" || s.position === "right");
   const { t } = useI18n();
   const [apps, setApps] = useState<AppEntry[]>([]);
-  // JSON of the last list shown: kept across re-runs of the polling effect (each reveal re-runs it).
-  const shownKey = useRef("");
   const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(null);
   const hoverRef = useRef(hover);
@@ -633,6 +576,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   }, [dropId]);
 
   useEffect(() => {
+    if (slidAway) return;
     let alive = true;
     let pending = false;
     const load = () => {
@@ -646,19 +590,22 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           if (!alive) return;
           const next = preview ? list.slice(0, 5) : list;
           // Same apps, windows and titles: no re-render of every icon (and icon-rect pass) every 1.5 s.
-          const key = JSON.stringify(next);
-          if (key === shownKey.current) return;
-          shownKey.current = key;
-          setApps(next);
+          setApps((prev) => samePayload(prev, next) ? prev : next);
         })
         .catch((e) => alive && setError(errorMessage(e)))
         .finally(() => (pending = false));
     };
     load();
+    if (preview) return () => { alive = false; };
     const timer = window.setInterval(load, 1500);
-    const off = subscribe("apps:foreground", () => window.setTimeout(load, 60));
+    let foreground = 0;
+    const off = subscribe("apps:foreground", () => {
+      window.clearTimeout(foreground);
+      foreground = window.setTimeout(load, 60);
+    });
     return () => {
       alive = false;
+      window.clearTimeout(foreground);
       window.clearInterval(timer);
       off();
     };

@@ -454,14 +454,14 @@ fn remember_name(exe: &str, name: &str) {
     }
 }
 
-fn live_entries() -> Vec<Entry> {
-    let running: HashSet<String> = running().into_iter().map(|(_, p)| p).collect();
+fn live_entries(procs: &[(u32, String)]) -> Vec<Entry> {
+    let running: HashSet<&str> = procs.iter().map(|(_, p)| p.as_str()).collect();
     let mut seen = HashSet::new();
     read_entries()
         .into_iter()
         .filter(|e| {
             let lower = e.exe.to_ascii_lowercase();
-            running.contains(&lower) && !is_shell_owned(&lower) && seen.insert(lower)
+            running.contains(lower.as_str()) && !is_shell_owned(&lower) && seen.insert(lower)
         })
         .collect()
 }
@@ -479,12 +479,12 @@ fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
 }
 
 pub fn list() -> Vec<TrayIcon> {
-    let entries = live_entries();
+    let procs = running();
+    let entries = live_entries(&procs);
     // Live UIA names when Windows already exposes the tray (never revealed for this).
     if let Ok(Some((names, complete))) = on_uia_thread(exposed_tray_names) {
         reconcile(&entries, &names, complete);
     }
-    let procs = running();
     let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
     let own = own_exe();
     let seen = SEEN_NAMES.lock().clone();
@@ -924,7 +924,7 @@ fn quit_target(t: &Target) -> Result<Outcome, String> {
 }
 
 fn target_by_id(id: &str) -> Result<Target, String> {
-    let e = live_entries().into_iter().find(|e| e.id == id).ok_or_else(|| "this tray app is no longer running".to_string())?;
+    let e = live_entries(&running()).into_iter().find(|e| e.id == id).ok_or_else(|| "this tray app is no longer running".to_string())?;
     let lower = e.exe.to_ascii_lowercase();
     Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
 }

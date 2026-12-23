@@ -474,6 +474,7 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
   const [powerOpen, setPowerOpen] = useState(false);
   const [powerMenu, setPowerMenu] = useState(false);
   const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
   const [results, setResults] = useState<AppHit[]>([]);
   const [pinned, setPinned] = useState<{ name: string; path: string; iconKey: string }[]>([]);
   const [userName, setUserName] = useState("");
@@ -506,7 +507,7 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
         .searchInstalledApps(q)
         .then((r) => alive && setResults(r))
         .catch(() => alive && setResults([]));
-    }, 90);
+    }, 50);
     return () => {
       alive = false;
       window.clearTimeout(timer);
@@ -626,9 +627,15 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
           aria-label={t("sysmenu.searchPlaceholder")}
           className="min-w-0 flex-1 border-none bg-transparent text-[13px] outline-none placeholder:text-[var(--lb-muted)]"
           style={{ color: "var(--lb-text)" }}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setQuery(e.target.value); setResults([]); setSelected(0); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && hits?.[0]) launch(hits[0].path, e.ctrlKey && e.shiftKey);
+            if (e.nativeEvent.isComposing) return;
+            const count = Math.min(hits?.length ?? 0, PINNED_MAX);
+            if (count && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+              e.preventDefault();
+              setSelected((i) => (i + (e.key === "ArrowUp" ? -1 : 1) + count) % count);
+            }
+            if (e.key === "Enter" && hits?.[selected]) launch(hits[selected].path, e.ctrlKey && e.shiftKey);
             if (e.key === "Escape" && query) {
               e.preventDefault();
               e.stopPropagation();
@@ -640,10 +647,11 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
 
       <div className="flex items-baseline px-2 pb-1 pt-4">
         <span className="flex-1 text-[13px] font-semibold">{hits ? t("sysmenu.results") : t("sysmenu.pinned")}</span>
+        {hits && <kbd className="lb-muted text-[11px]">↑↓ · Enter · Esc</kbd>}
       </div>
       <div className="grid min-h-[150px] grid-cols-6 content-start gap-1" role="list">
         {hits
-          ? hits.slice(0, PINNED_MAX).map((hit, i) => <AppCell key={hit.path} testId="sysmenu-hit" name={hit.name} iconKey={hit.path} active={i === 0} {...cellProps(hit.path, hit.name)} />)
+          ? hits.slice(0, PINNED_MAX).map((hit, i) => <AppCell key={hit.path} testId="sysmenu-hit" name={hit.name} iconKey={hit.path} active={i === selected} {...cellProps(hit.path, hit.name)} />)
           : pinned.map((app) => <AppCell key={app.path} testId="sysmenu-pin" name={app.name} iconKey={app.iconKey} {...cellProps(app.path, app.name)} />)}
         {(hits ? hits.length === 0 : pinned.length === 0) && (
           <div className="col-span-6 px-2 py-6 text-center text-[12px] lb-muted">{hits ? t("search.noResults") : t("sysmenu.noPins")}</div>

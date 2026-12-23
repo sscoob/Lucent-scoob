@@ -41,7 +41,48 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{BOOL, w};
 
 /// Keeps the named mutex handle alive for the lifetime of the process.
-pub struct SingleInstanceGuard(#[allow(dead_code)] HANDLE);
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); }
+    }
+}
+
+/// Each successful CoInitializeEx, including S_FALSE on a pooled thread, needs a matching
+/// CoUninitialize on that thread after the last interface drops.
+pub(super) struct ComApartment(bool, std::marker::PhantomData<*const ()>);
+
+impl ComApartment {
+    pub fn mta() -> Self {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(), std::marker::PhantomData)
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_com_calls_release_their_apartment() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    std::thread::spawn(|| {
+        let first = ComApartment::mta();
+        assert!(first.0 && ComApartment::mta().0);
+        drop(first);
+        unsafe {
+            assert!(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+            assert!(!ComApartment::mta().0);
+            CoUninitialize();
+        }
+    }).join().unwrap();
+}
 
 // The handle is only held, never used across threads.
 unsafe impl Send for SingleInstanceGuard {}
@@ -51,11 +92,11 @@ unsafe impl Sync for SingleInstanceGuard {}
 /// The name predates both renames and stays: an old WinGlass / WinGloss and Lucent must never run side by side.
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     unsafe {
-        let handle = CreateMutexW(None, true, w!("Global\\WinGlassSingleInstanceMutex")).ok()?;
+        let handle = SingleInstanceGuard(CreateMutexW(None, false, w!("Global\\WinGlassSingleInstanceMutex")).ok()?);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return None;
         }
-        Some(SingleInstanceGuard(handle))
+        Some(handle)
     }
 }
 

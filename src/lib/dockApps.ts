@@ -34,3 +34,14 @@ export function moveId(ids: readonly string[], from: number, to: number): string
   if (moved !== undefined) next.splice(Math.max(0, Math.min(to, next.length)), 0, moved);
   return next;
 }
+
+/** The browser rounds scroll offsets to physical pixels. Always snap once a frame stops moving. */
+export function scrollDestination(base: number, delta: number, max: number, rtl: boolean): number {
+  const next = Math.max(0, Math.min(max, Math.abs(base) + delta));
+  return rtl && next ? -next : next;
+}
+
+/** Position within the always-LTR media track, including drags beyond its edges. */
+export function seekTarget(x: number, left: number, width: number, duration: number): number {
+  return width > 0 ? Math.round(Math.max(0, Math.min(1, (x - left) / width)) * duration) : 0;
+}

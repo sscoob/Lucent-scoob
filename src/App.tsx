@@ -9,7 +9,7 @@ import { applyTheme } from "./engine/ThemeEngine";
 import { I18nProvider, normalizeLang } from "./i18n";
 import { isMiniPlayerDetached, MiniPlayer } from "./widgets/MediaController";
 import { useSettings } from "./lib/hooks";
-import { broadcast, ipc, subscribe } from "./lib/ipc";
+import { broadcast, ipc, isExtraDock, subscribe } from "./lib/ipc";
 import { installTooltips } from "./lib/tooltips";
 import { installActivityTrail, installErrorReporter } from "./lib/reportErrors";
 
@@ -63,10 +63,11 @@ function DockWindow() {
   }, [needsSetup]);
   // The music player was left detached last session: bring its floating window back.
   useEffect(() => {
-    if (isMiniPlayerDetached()) void ipc.openWindow("mini-player").catch(() => undefined);
+    if (!isExtraDock && isMiniPlayerDetached()) void ipc.openWindow("mini-player").catch(() => undefined);
   }, []);
   useEffect(() => {
     const stopHub = startHub({ calendarTicks: true });
+    if (isExtraDock) return stopHub;
     const stopEngine = AutomationEngine.start();
     const offTest = subscribe("automation:test", ({ rule }) => {
       const result = AutomationEngine.test(rule);

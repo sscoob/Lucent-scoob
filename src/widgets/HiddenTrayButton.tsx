@@ -12,9 +12,10 @@
 
 import { AppWindow, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, Menu, Pin, PinOff, Power, Settings, type LucideIcon } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import { Popover, placeBeside } from "../components/ui";
 import { UsbDriveRows, useUsbDrives } from "./UsbEjectWidget";
+import { pollSnapshot, samePayload } from "../lib/snapshots";
 import { getHub, useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { useCapture } from "../lib/hitRegions";
@@ -102,18 +103,22 @@ function TrayMenu(props: {
       if (ref.current?.contains(e.target as Node)) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      onClose();
+    };
     const t0 = window.setTimeout(() => {
       document.addEventListener("pointerdown", onDown, true);
       document.addEventListener("contextmenu", onDown as unknown as EventListener, true);
     }, 0);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", onClose);
     return () => {
       window.clearTimeout(t0);
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("contextmenu", onDown as unknown as EventListener, true);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", onClose);
     };
   }, [onClose]);
@@ -191,17 +196,12 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   const pinnedKeys = useSettings()?.trayPinned ?? [];
   const isPinned = (icon: TrayIcon) => pinnedKeys.includes(exeKey(icon.exe));
 
-  const load = useCallback(() => {
-    if (getHub().fullscreen) return Promise.resolve();
-    return ipc
-      .getTrayIcons()
-      .then((list) => {
-        lastIcons = list;
-        setIcons(list);
-        setLoaded(true);
-      })
-      .catch((e) => setError(errorMessage(e)));
-  }, []);
+  const poll = useMemo(() => pollSnapshot(ipc.getTrayIcons, (list) => {
+    lastIcons = list;
+    setIcons((prev) => samePayload(prev, list) ? prev : list);
+    setLoaded(true);
+  }, (e) => setError(errorMessage(e))), []);
+  const load = useCallback(() => getHub().fullscreen ? Promise.resolve() : poll.load(), [poll]);
 
   // Warm once so the first open is instant, then refresh only while the card is open.
   useEffect(() => {
@@ -224,6 +224,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
     const off = subscribe("tray:icon", ({ exe, iconPng, gone }) => {
       const known = iconsRef.current.some((i) => i.exe.toLowerCase() === exe);
       if (known && !gone) {
+        poll.invalidate();
         lastIcons = iconsRef.current.map((i) => (i.exe.toLowerCase() === exe ? { ...i, iconPng: iconPng ?? i.iconPng, hasMenu: true } : i));
         iconsRef.current = lastIcons;
         setIcons(lastIcons);
@@ -235,6 +236,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
     });
     return () => {
       window.clearTimeout(timer);
+      poll.invalidate();
       off();
     };
   }, [preview, load]);

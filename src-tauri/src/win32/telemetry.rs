@@ -20,7 +20,6 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -386,9 +385,7 @@ fn hotspot_state() -> Option<bool> {
 
 /// `kind`: "wifi" | "bluetooth". Must run on a thread with COM initialised (MTA).
 pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win32::ComApartment::mta();
     let wanted = match kind {
         "wifi" => RadioKind::WiFi,
         "bluetooth" => RadioKind::Bluetooth,
@@ -414,9 +411,7 @@ pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
 }
 
 pub fn set_hotspot(on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = crate::win32::ComApartment::mta();
     let manager = tethering_manager().ok_or("no internet connection profile to share")?;
     let op = if on { manager.StartTetheringAsync() } else { manager.StopTetheringAsync() };
     let result = op.and_then(|o| o.join()).map_err(|e| e.to_string())?;
@@ -475,18 +470,21 @@ pub fn start(app: AppHandle) {
         .name("lucent-telemetry".into())
         .spawn(move || {
             let _ = THREAD.set(std::thread::current());
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = crate::win32::ComApartment::mta();
             let mut cpu = CpuMeter { last: None };
             let mut net = NetMeter { last: None };
             let mut radios = RadioStatus::default();
             let mut connection: (&'static str, Option<String>) = ("disconnected", None);
             let mut disk_cache = (0.0, 0.0);
             let mut pdh: Option<Pdh> = None;
-            let gpu = gpu_adapter();
+            let gpu = once_cell::unsync::Lazy::new(gpu_adapter);
             let mut tick: u64 = 0;
             loop {
+                while DEMAND.lock().is_empty() {
+                    pdh = None;
+                    tick = 0;
+                    std::thread::park();
+                }
                 // Wildcard counters list the instances alive when added: rebuild now and then so
                 // GPU engines of apps started later are counted.
                 if tick % 60 == 0 {
@@ -533,10 +531,6 @@ pub fn start(app: AppHandle) {
                 tick += 1;
                 let hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
                 std::thread::park_timeout(if hidden { HIDDEN_EVERY } else if super::os::eco() { ECO_EVERY } else { VISIBLE_EVERY });
-                // No tile shows telemetry: sleep until one does (`set_demand` unparks).
-                while DEMAND.lock().is_empty() {
-                    std::thread::park();
-                }
             }
         })
         .expect("spawn telemetry thread");

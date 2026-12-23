@@ -35,12 +35,12 @@ import { patchSettings, useSettings } from "../lib/hooks";
 import { broadcast, ipc, isExtraDock, subscribe, type HitRect } from "../lib/ipc";
 import { forgetMiniPlayerSpot, setMiniPlayerSpot } from "../widgets/MediaController";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { clamp } from "../lib/format";
 import { CREST_PX } from "../lib/ambient";
 import { useAmbientColors } from "../lib/useAmbient";
 import { getWidget, sanitizeLayout, widgetName } from "../widgets/WidgetRegistry";
 import { SearchWidget } from "../widgets/SearchWidget";
 import type { LayoutItem, Span } from "../types/lucent";
+import { scrollDestination } from "../lib/dockApps";
 import { isRtl } from "../lib/rtl";
 
 const SPRING = "transform 280ms cubic-bezier(0.2, 0.9, 0.3, 1.15)";
@@ -269,14 +269,19 @@ export function DockContainer() {
   // ------------------------------------------------------------ layout load / sync / persist
 
   useEffect(() => {
-    void ipc.getLayout().then((stored) => {
-      const clean = sanitizeLayout(stored);
-      setLayout(clean);
-      if (!stored) void ipc.saveLayout(clean);
-    });
-    return subscribe("layout:changed", ({ source, layout: next }) => {
+    let stale = false;
+    const off = subscribe("layout:changed", ({ source, layout: next }) => {
+      stale = true;
       if (source !== getCurrentWindow().label) setLayout(sanitizeLayout(next));
+    }, () => {
+      void ipc.getLayout().then((stored) => {
+        if (stale) return;
+        const clean = sanitizeLayout(stored);
+        setLayout(clean);
+        if (!stored && !isExtraDock) void ipc.saveLayout(clean);
+      });
     });
+    return () => { stale = true; off(); };
   }, []);
 
   const persist = useCallback((next: LayoutItem[]) => {
@@ -291,6 +296,7 @@ export function DockContainer() {
     const pill = pillRef.current;
     if (!pill) return;
     let sent: number[] | null = null;
+    let moved = 0;
     const report = (force = false) => {
       // Nothing is captured while hidden behind a fullscreen app.
       if (getHub().fullscreen) return;
@@ -302,9 +308,10 @@ export function DockContainer() {
       const next: HitRect = [r.left * dpr, r.top * dpr, r.width * dpr, r.height * dpr];
       // Each new rect forces a full re-capture: sub-4 px jitter is not worth one, the 2 s tick still lands it exactly.
       const last = sent;
-      if (!force && last && next.every((v, i) => Math.abs(v - last[i]) < 4)) return;
-      sent = next;
-      void ipc.setGlassRect(next).catch(() => undefined);
+      const signature = [...next, window.screenX, window.screenY, dpr];
+      if (last && signature.every((v, i) => v === last[i] || (!force && i < 4 && Math.abs(v - last[i]) < 4))) return;
+      sent = signature;
+      void ipc.setGlassRect(next).catch(() => { if (sent === signature) sent = null; });
     };
     const settled = (e: TransitionEvent) => {
       if (e.target === pill && e.propertyName === "transform") report();
@@ -313,10 +320,15 @@ export function DockContainer() {
     ro.observe(pill);
     report();
     pill.addEventListener("transitionend", settled);
-    const off = subscribe("dock:layout", () => window.setTimeout(() => report(), 50));
+    const off = subscribe("dock:layout", () => {
+      sent = null;
+      window.clearTimeout(moved);
+      moved = window.setTimeout(() => report(), 50);
+    });
     const t = window.setInterval(() => report(true), 2000);
     return () => {
       ro.disconnect();
+      window.clearTimeout(moved);
       pill.removeEventListener("transitionend", settled);
       off();
       window.clearInterval(t);
@@ -356,15 +368,33 @@ export function DockContainer() {
 
   // ------------------------------------------------------------ wheel -> horizontal scroll with inertia
 
+  useEffect(() => () => {
+    cancelAnimationFrame(scrollAnim.current);
+    scrollAnim.current = 0;
+    scrollTarget.current = null;
+  }, [vertical, fullscreen]);
+
   const onWheel = (e: React.WheelEvent) => {
+    if (e.ctrlKey || (e.target as Element).closest('input, [role="slider"], [role="menu"]')) return;
     const el = scrollRef.current;
     if (!el) return;
     const axis = vertical ? "scrollTop" : "scrollLeft";
     const max = vertical ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
     if (max <= 1) return;
-    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    // Let native horizontal trackpad movement and vertical strips scroll just once.
+    const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    if (horizontal !== vertical) {
+      scrollTarget.current = null;
+      return;
+    }
+    const delta = (horizontal ? e.deltaX : e.deltaY) * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1);
     const base = scrollTarget.current ?? el[axis];
-    scrollTarget.current = clamp(base + delta, 0, max);
+    scrollTarget.current = scrollDestination(base, delta, max, !vertical && isRtl());
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      el[axis] = scrollTarget.current;
+      scrollTarget.current = null;
+      return;
+    }
     if (scrollAnim.current) return;
     const step = () => {
       const target = scrollTarget.current;
@@ -372,14 +402,15 @@ export function DockContainer() {
         scrollAnim.current = 0;
         return;
       }
-      const diff = target - el[axis];
-      if (Math.abs(diff) < 0.5) {
+      const before = el[axis];
+      const diff = target - before;
+      el[axis] = before + diff * 0.2;
+      if (Math.abs(diff) < 1 || el[axis] === before) {
         el[axis] = target;
         scrollTarget.current = null;
         scrollAnim.current = 0;
         return;
       }
-      el[axis] += diff * 0.2;
       scrollAnim.current = requestAnimationFrame(step);
     };
     scrollAnim.current = requestAnimationFrame(step);
@@ -734,6 +765,7 @@ export function DockContainer() {
             radius={dockRadius}
             frost={frost}
             ambient={flat ? GLASS_TINTS.clear : ambient}
+            hidden={fullscreen}
             waves={waves}
             edgeGap={edgeGap}
             edge={position}

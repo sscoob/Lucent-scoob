@@ -1263,7 +1263,8 @@ pub fn start(app: AppHandle) {
             tokio::time::sleep(Duration::from_secs(60)).await;
             minute += 1;
             let (poll, simulation) = {
-                let s = app.state::<AppState>().settings.read().clone();
+                let state = app.state::<AppState>();
+                let s = state.settings.read();
                 (s.providers.poll_minutes.max(1) as u64, s.simulation)
             };
             // Simulation refreshes every minute so drifting values exercise the automations.

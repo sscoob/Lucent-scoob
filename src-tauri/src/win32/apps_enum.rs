@@ -154,7 +154,7 @@ static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
             for job in rx {
                 job();
             }
-            unsafe { CoUninitialize() };
+            if hr.is_ok() { unsafe { CoUninitialize() }; }
         })
         .expect("spawn shell STA thread");
     Mutex::new(tx)
@@ -680,25 +680,26 @@ fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> 
 // Icons
 // ---------------------------------------------------------------------------------------------
 
-struct DibCanvas {
-    dc: windows::Win32::Graphics::Gdi::HDC,
+pub(super) struct DibCanvas {
+    pub(super) dc: windows::Win32::Graphics::Gdi::HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
-    size: i32,
+    len: usize,
 }
 
 impl DibCanvas {
-    unsafe fn new(size: i32) -> Option<DibCanvas> {
+    pub(super) fn new(width: i32, height: i32) -> Option<DibCanvas> {
+        if width <= 0 || height <= 0 { return None; }
+        let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            ReleaseDC(None, screen);
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() { return None; }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size,
-                    biHeight: -size,
+                    biWidth: width,
+                    biHeight: -height,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -715,13 +716,18 @@ impl DibCanvas {
                 }
             };
             let old = SelectObject(dc, bitmap.into());
-            std::ptr::write_bytes(bits as *mut u8, 0, (size * size * 4) as usize);
-            Some(DibCanvas { dc, bitmap, old, bits: bits as *mut u8, size })
+            let canvas = DibCanvas { dc, bitmap, old, bits: bits.cast(), len };
+            if bits.is_null() || old.is_invalid() { return None; }
+            std::ptr::write_bytes(canvas.bits, 0, len);
+            Some(canvas)
         }
     }
 
-    fn pixels(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.bits, (self.size * self.size * 4) as usize) }
+    pub(super) fn pixels(&self) -> &[u8] {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, self.len)
+        }
     }
 }
 
@@ -764,7 +770,7 @@ fn icon_size(icon: HICON) -> i32 {
 pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
     let size = icon_size(icon).min(64).max(32);
     unsafe {
-        let color = DibCanvas::new(size)?;
+        let color = DibCanvas::new(size, size)?;
         DrawIconEx(color.dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).ok()?;
         let mut rgba = Vec::with_capacity((size * size * 4) as usize);
         let px = color.pixels();
@@ -773,7 +779,7 @@ pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
         let mask_pixels = if has_alpha {
             None
         } else {
-            let mask = DibCanvas::new(size)?;
+            let mask = DibCanvas::new(size, size)?;
             DrawIconEx(mask.dc, 0, 0, icon, size, size, 0, None, DI_MASK).ok()?;
             Some(mask.pixels().to_vec())
         };

@@ -74,6 +74,7 @@ export function setHub(patch: Partial<HubState>): void {
     setTimeFormat(patch.settings.timeFormat);
     setActiveLang(normalizeLang(patch.settings.language));
   }
+  if ((Object.keys(patch) as (keyof HubState)[]).every((key) => patch[key] === state[key])) return;
   state = { ...state, ...patch };
   for (const l of Array.from(listeners)) l();
 }
@@ -129,7 +130,7 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
 
   let closed = false;
   cleanups.push(() => { closed = true; });
-  void ipc.getProviders().then((list) => { if (!closed) list.forEach(acceptProvider); });
+
 
   // Register first. A delayed snapshot must never overwrite a newer event (or a remounted window).
   const acceptSettings = (settings: Settings) => setHub({ settings, position: settings.position });
@@ -139,7 +140,15 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
       if (!closed && state.settings === previous) acceptSettings(settings);
     });
   }));
-  cleanups.push(subscribe("provider:update", acceptProvider));
+  cleanups.push(subscribe("provider:update", acceptProvider, () => {
+    const previous = state.providers;
+    void ipc.getProviders().then((list) => {
+      if (closed) return;
+      for (const result of list) {
+        if (state.providers[result.id] === previous[result.id]) acceptProvider(result);
+      }
+    }).catch(() => undefined);
+  }));
   cleanups.push(
     subscribe("telemetry:sample", (sample) => {
       // Hidden behind a fullscreen app: keep the bus fed but skip the 1 Hz widget re-render.
@@ -215,7 +224,7 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
     );
   }
 
-  if (options.calendarTicks) {
+  if (options.calendarTicks && !isExtraDock) {
     const timer = window.setInterval(emitCalendarTick, 5000);
     cleanups.push(() => window.clearInterval(timer));
   }

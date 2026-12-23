@@ -10,10 +10,6 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDC, ReleaseDC, SelectObject,
-};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsHungAppWindow, IsIconic, PostMessageW, SC_CLOSE, SW_RESTORE, ShowWindow, WM_SYSCOMMAND,
@@ -85,38 +81,10 @@ fn capture(hwnd: HWND) -> Option<String> {
             (0, 0, w, h)
         };
 
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        ReleaseDC(None, screen);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        let old = SelectObject(dc, bitmap.into());
-        let printed = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT).as_bool();
-        let pixels = if printed && !bits.is_null() {
-            Some(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec())
-        } else {
-            None
-        };
-        SelectObject(dc, old);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
-        let pixels = pixels?;
-
+        let canvas = apps_enum::DibCanvas::new(w, h)?;
+        if !PrintWindow(hwnd, canvas.dc, PW_RENDERFULLCONTENT).as_bool() { return None; }
+        // Copy only the visible crop. A separate full-window BGRA clone cost 31.6 MiB at 4K.
+        let pixels = canvas.pixels();
         let (cl, ct, cw, ch) = crop;
         let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
         for y in ct..ct + ch {
@@ -126,6 +94,7 @@ fn capture(hwnd: HWND) -> Option<String> {
                 rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
             }
         }
+        drop(canvas);
         if is_blank(&rgba) {
             return None;
         }
@@ -273,6 +242,16 @@ pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Res
 mod tests {
     use super::{fit, fit_in, is_blank};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn rectangular_dib_is_zeroed_and_reusable() {
+        use crate::win32::apps_enum::DibCanvas;
+        assert!(DibCanvas::new(0, 2).is_none());
+        for _ in 0..32 {
+            let canvas = DibCanvas::new(13, 7).unwrap();
+            assert_eq!(canvas.pixels(), &[0; 13 * 7 * 4]);
+        }
+    }
 
     #[test]
     fn live_thumbnails_are_centred_in_their_box() {

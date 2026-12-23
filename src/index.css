@@ -199,7 +199,7 @@ textarea {
   border-radius: var(--lb-menu-radius);
   backdrop-filter: blur(30px) saturate(180%);
   -webkit-backdrop-filter: blur(30px) saturate(180%);
-  box-shadow: var(--lb-shadow);
+  box-shadow: inset 0 1px rgb(255 255 255 / 0.09), var(--lb-shadow);
 }
 
 /* Hoverable list row (volume devices, launcher results). */
@@ -230,16 +230,98 @@ textarea {
   cursor: default;
   transition: background-color 140ms ease, transform 120ms ease;
 }
-.lb-icon-btn:hover {
+.lb-icon-btn:hover:not(:disabled) {
   background: var(--lb-card-hover);
 }
-.lb-icon-btn:active {
-  transform: scale(0.92);
+.lb-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
 }
 .lb-icon-btn:focus-visible,
 .lb-focus:focus-visible {
   outline: 2px solid var(--lb-accent);
   outline-offset: 1px;
+}
+
+.lb-menu :is(.lb-faint, kbd) {
+  color: color-mix(in srgb, var(--lb-text) 74%, transparent);
+}
+.lb-menu :is(button, [role="menuitem"]):focus-visible,
+.lb-range:focus-visible {
+  outline: 2px solid var(--lb-accent);
+  outline-offset: -2px;
+}
+.lb-picker-tile {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lb-text) 7%, transparent);
+  transition: box-shadow 140ms ease;
+}
+.lb-picker-tile:focus-within,
+.lb-picker-tile:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lb-text) 19%, transparent);
+}
+.lb-picker-tile button {
+  transition: scale 120ms ease, background-color 140ms ease;
+}
+.lb-picker-tile button:active:enabled {
+  scale: 0.96;
+}
+
+/* Keep the native range semantics with a larger target than the painted rail. */
+.lb-range {
+  appearance: none;
+  height: 24px;
+  margin: 0;
+  background: linear-gradient(currentColor, currentColor) left center no-repeat;
+  color: var(--lb-accent);
+  cursor: pointer;
+  border-radius: 8px;
+}
+.lb-range:dir(rtl) { background-position: right center; }
+.lb-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lb-text) 16%, transparent);
+}
+.lb-range::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: -5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 4px #0004, 0 0 0 1px #0002;
+  transition: scale 120ms ease, box-shadow 120ms ease;
+}
+.lb-range:hover::-webkit-slider-thumb,
+.lb-range:focus-visible::-webkit-slider-thumb {
+  scale: 1.15;
+  box-shadow: 0 1px 5px #0004, 0 0 0 3px color-mix(in srgb, currentColor 32%, transparent);
+}
+.lb-percent {
+  min-width: 44px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--lb-card-hover);
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.lb-art {
+  position: relative;
+  box-shadow: 0 2px 5px #0002;
+}
+.lb-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.15);
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lb-picker-tile button:active:enabled,
+  .lb-icon-btn:active:not(:disabled) { scale: none; transform: none; }
+  .lb-range::-webkit-slider-thumb { transition: none; }
 }
 
 @keyframes lb-toast-in-up {
@@ -722,17 +804,32 @@ html[data-hidden="true"] *::after {
   cursor: default;
 }
 
-/* Seek bar on the media tile's bottom edge: a 3 px line in a 9 px hit strip, 5 px on hover. */
+/* Seek bar on the media tile's bottom edge: a 3 px line in a 12 px hit strip, 5 px on hover. */
 .lb-seek {
   position: absolute;
   left: 10px;
   right: 10px;
   bottom: 0;
-  height: 9px;
+  height: 12px;
+  touch-action: none;
+  cursor: pointer;
   display: flex;
   align-items: center;
   border-radius: 999px;
   z-index: 1;
+}
+.lb-player-seek .lb-seek { inset: 0; height: 100%; }
+.lb-seek-time {
+  position: absolute;
+  bottom: 100%;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 6px;
+  font: 600 11px/16px "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: rgb(12 12 16 / 0.94);
+  color: white;
+  pointer-events: none;
 }
 .lb-seek-track {
   width: 100%;
