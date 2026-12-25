@@ -250,6 +250,7 @@ fn resolve_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
 }
 
 /// Application User Model ID of a packaged process (None for classic desktop apps). Windows 8+.
+#[cfg(test)]
 fn process_aumid(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -300,43 +301,88 @@ pub(crate) fn own_app_id(window: Option<String>, process: Option<&str>) -> Optio
     (app && !process.is_some_and(|p| p.eq_ignore_ascii_case(&id))).then_some(id)
 }
 
+/// Open `pid` once and fetch both its Win32 image path and (for packaged apps) AUMID.
+fn process_identity(pid: u32) -> (String, Option<String>) {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (String::new(), None);
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let exe = if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let mut alen = 0u32;
+        let aumid = if GetApplicationUserModelId(handle, &mut alen, None) == ERROR_INSUFFICIENT_BUFFER && alen > 0 {
+            let mut abuf = vec![0u16; alen as usize];
+            if GetApplicationUserModelId(handle, &mut alen, Some(windows::core::PWSTR(abuf.as_mut_ptr()))).is_ok() {
+                let s = from_wide(&abuf);
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseHandle(handle);
+        (exe, aumid)
+    }
+}
+
+/// Only Chromium/browser windows host web apps with per-window `_crx_` or Store PWA AUMIDs.
+fn may_host_web_app(exe: &str) -> bool {
+    let Some(stem) = Path::new(exe).file_stem().and_then(|s| s.to_str()) else { return false };
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "chrome" | "msedge" | "brave" | "vivaldi" | "opera" | "arc" | "chromium" | "thorium" | "zen" | "firefox" | "floorp" | "waterfox"
+    )
+}
+
+struct EnumCtx {
+    own_pid: u32,
+    pids: std::collections::HashMap<u32, (String, Option<String>)>,
+    out: Vec<RawWindow>,
+}
+
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<RawWindow>) };
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
     if !is_taskbar_window(hwnd) {
         return BOOL(1);
     }
     let pid = window_pid(hwnd);
-    if pid == unsafe { GetCurrentProcessId() } {
+    if pid == ctx.own_pid {
         return BOOL(1);
     }
-    let mut pid = pid;
-    let mut exe = process_image_path(pid).unwrap_or_default();
+    let (mut exe, mut aumid) = ctx.pids.entry(pid).or_insert_with(|| process_identity(pid)).clone();
     if exe.to_ascii_lowercase().ends_with("applicationframehost.exe") {
         if let Some(real_pid) = resolve_uwp_pid(hwnd, pid) {
-            if let Some(real) = process_image_path(real_pid) {
-                exe = real;
-                pid = real_pid;
+            let (real_exe, real_aumid) = ctx.pids.entry(real_pid).or_insert_with(|| process_identity(real_pid)).clone();
+            if !real_exe.is_empty() {
+                exe = real_exe;
+                aumid = real_aumid;
             }
         }
     }
-    let aumid = process_aumid(pid);
-    let app_id = own_app_id(window_aumid(hwnd), aumid.as_deref());
-    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id });
+    let app_id = if may_host_web_app(&exe) { own_app_id(window_aumid(hwnd), aumid.as_deref()) } else { None };
+    ctx.out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id });
     BOOL(1)
 }
 
 pub(crate) fn enumerate_windows() -> Vec<RawWindow> {
-    use windows::Win32::System::Com::COINIT_MULTITHREADED;
-    let mut out: Vec<RawWindow> = Vec::new();
+    let _com = crate::win32::ComApartment::mta();
+    let mut ctx = EnumCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        pids: std::collections::HashMap::with_capacity(32),
+        out: Vec::with_capacity(32),
+    };
     unsafe {
-        // `window_aumid` needs COM; a thread that already has an apartment keeps it (RPC_E_CHANGED_MODE).
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut out as *mut _ as isize));
-        if com.is_ok() {
-            CoUninitialize();
-        }
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    out
+    ctx.out
 }
 
 static START_NAMES: Lazy<Mutex<LruCache<String>>> = Lazy::new(|| Mutex::new(LruCache::new(32)));
@@ -651,19 +697,29 @@ pub fn list_apps() -> Vec<AppEntry> {
                     None => (first.title.clone(), format!("hwnd:{}", first.hwnd.0 as i64), None),
                 }
             }
-            None => (
-                display_name(&first.exe, &first.title),
-                match (&first.aumid, first.exe.is_empty()) {
-                    (Some(aumid), _) => format!("{}{aumid}", super::app_search::APPS_FOLDER_PREFIX),
-                    (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
-                    (None, false) => first.exe.clone(),
-                },
-                exe_path.clone(),
-            ),
+            None => {
+                let (icon_key, launch_path) = unpinned_icon_and_launch(first.aumid.as_deref(), &first.exe, first.hwnd.0 as i64);
+                (display_name(&first.exe, &first.title), icon_key, launch_path)
+            }
         };
         out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
     }
     out
+}
+
+/// Icon key and launch target for an unpinned non-PWA window group.
+/// Packaged / Win11 native apps (with an AUMID) fail `ShellExecuteExW` on their `WindowsApps\...\App.exe` path,
+/// so both icon lookup and launching must use `shell:AppsFolder\<AUMID>`.
+fn unpinned_icon_and_launch(aumid: Option<&str>, exe: &str, hwnd: i64) -> (String, Option<String>) {
+    if let Some(aumid) = aumid.filter(|s| !s.is_empty()) {
+        let target = format!("{}{aumid}", super::app_search::APPS_FOLDER_PREFIX);
+        return (target.clone(), Some(target));
+    }
+    if exe.is_empty() {
+        (format!("hwnd:{hwnd}"), None)
+    } else {
+        (exe.to_string(), Some(exe.to_string()))
+    }
 }
 
 /// A pin collects the windows of its executable, or of its AUMID for a `shell:AppsFolder` pin (Store apps, web apps).
@@ -734,7 +790,9 @@ impl DibCanvas {
 impl Drop for DibCanvas {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.old);
+            if !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
@@ -1170,6 +1228,15 @@ pub fn run_uninstaller(file: String, args: String, elevate: bool) -> Result<(), 
 const PKEY_LINK_TARGET_PARSING_PATH: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2 };
 
+fn desktop_exe_aumid_allowed(aumid: &str) -> bool {
+    !aumid.contains("_crx_")
+}
+
+fn is_desktop_exe_candidate(exe: &str) -> bool {
+    let lower = exe.to_ascii_lowercase();
+    lower.ends_with(".exe") && !lower.contains(r"\windowsapps\") && Path::new(exe).exists()
+}
+
 /// The desktop executable behind a launch target: a `.lnk`'s target, an `.exe`, or the program a Start entry
 /// (`shell:AppsFolder\Chrome`) runs. None for Store apps (WindowsApps) and web apps. Needs COM on this thread.
 fn desktop_exe(target: &str) -> Option<String> {
@@ -1180,7 +1247,7 @@ fn desktop_exe(target: &str) -> Option<String> {
             target.to_ascii_lowercase().ends_with(".exe").then(|| target.to_string())
         };
     };
-    if aumid.contains("_crx_") || aumid.contains('!') {
+    if !desktop_exe_aumid_allowed(aumid) {
         return None;
     }
     known_folder_exe(aumid).or_else(|| {
@@ -1194,8 +1261,7 @@ fn desktop_exe(target: &str) -> Option<String> {
             CoTaskMemFree(Some(text.0 as *const core::ffi::c_void));
             s?
         };
-        let lower = exe.to_ascii_lowercase();
-        (lower.ends_with(".exe") && !lower.contains(r"\windowsapps\") && Path::new(&exe).exists()).then_some(exe)
+        is_desktop_exe_candidate(&exe).then_some(exe)
     })
 }
 
@@ -1620,5 +1686,58 @@ mod aumid_tests {
     #[test]
     fn desktop_process_has_no_aumid() {
         assert_eq!(super::process_aumid(std::process::id()), None);
+    }
+
+    #[test]
+    fn unpinned_packaged_apps_launch_via_apps_folder() {
+        use super::super::app_search::APPS_FOLDER_PREFIX;
+        use super::unpinned_icon_and_launch;
+
+        let aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+        let windows_apps_exe = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        let expected = format!("{APPS_FOLDER_PREFIX}{aumid}");
+        assert_eq!(
+            unpinned_icon_and_launch(Some(aumid), windows_apps_exe, 100),
+            (expected.clone(), Some(expected))
+        );
+
+        let desktop = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+        assert_eq!(
+            unpinned_icon_and_launch(None, desktop, 101),
+            (desktop.to_string(), Some(desktop.to_string()))
+        );
+        assert_eq!(
+            unpinned_icon_and_launch(Some(""), desktop, 102),
+            (desktop.to_string(), Some(desktop.to_string()))
+        );
+        assert_eq!(
+            unpinned_icon_and_launch(None, "", 103),
+            ("hwnd:103".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn desktop_exe_allows_store_aumids_but_rejects_crx_and_windowsapps() {
+        use super::super::app_search::APPS_FOLDER_PREFIX;
+        use super::{desktop_exe, desktop_exe_aumid_allowed, is_desktop_exe_candidate};
+
+        assert!(!desktop_exe_aumid_allowed("Chrome._crx_abcdef"));
+        assert!(desktop_exe_aumid_allowed("Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App"));
+        assert!(desktop_exe_aumid_allowed("MSEdge"));
+        assert_eq!(desktop_exe(&format!("{APPS_FOLDER_PREFIX}Chrome._crx_abcdef")), None);
+
+        let root = std::env::temp_dir().join(format!("lucent-desktop-exe-{}", std::process::id()));
+        let normal_exe = root.join("Browser").join("browser.exe");
+        let store_exe = root.join("WindowsApps").join("Pkg_1.0").join("browser.exe");
+        std::fs::create_dir_all(normal_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(store_exe.parent().unwrap()).unwrap();
+        std::fs::write(&normal_exe, b"").unwrap();
+        std::fs::write(&store_exe, b"").unwrap();
+
+        assert!(is_desktop_exe_candidate(&normal_exe.to_string_lossy()));
+        assert!(!is_desktop_exe_candidate(&store_exe.to_string_lossy()));
+        assert!(!is_desktop_exe_candidate(&root.join("missing.exe").to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

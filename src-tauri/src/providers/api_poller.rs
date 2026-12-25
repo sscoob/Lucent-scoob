@@ -1239,18 +1239,64 @@ pub async fn refresh(app: &AppHandle, id: &str) -> ProviderResult {
     };
     if id == "weather" && result.status == "ok" {
         if let Some(data) = result.data.as_ref().and_then(|d| serde_json::to_string(d).ok()) {
-            let _ = app.state::<AppState>().db.kv_set(WEATHER_CACHE_KEY, &data);
+            let db = &app.state::<AppState>().db;
+            if db.kv_get(WEATHER_CACHE_KEY).as_deref() != Some(data.as_str()) {
+                let _ = db.kv_set(WEATHER_CACHE_KEY, &data);
+            }
         }
     }
-    CACHE.lock().insert(id.to_string(), result.clone());
-    let _ = app.emit("provider:update", &result);
+    let changed = {
+        let mut cache = CACHE.lock();
+        let prev = cache.get(id);
+        let changed = prev.is_none_or(|p| p.status != result.status || p.data != result.data || p.error != result.error);
+        cache.insert(id.to_string(), result.clone());
+        changed
+    };
+    if changed {
+        let _ = app.emit("provider:update", &result);
+    }
     result
+}
+
+/// Providers relevant to the user's current dock layout (skipping unmounted widgets such as
+/// `weather` when not on the bar so no needless HTTPS/DNS/WAL churn runs every 5 minutes).
+fn active_providers(app: &AppHandle) -> Vec<&'static str> {
+    let state = app.state::<AppState>();
+    let settings = state.settings.read().clone();
+    if settings.simulation {
+        return PROVIDERS.to_vec();
+    }
+    let layout_json = state.db.kv_get("layout").unwrap_or_default();
+    let mounted: std::collections::HashSet<String> = serde_json::from_str::<Vec<Value>>(&layout_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.get("widgetId")?.as_str().map(str::to_string))
+        .collect();
+    let auto = &settings.automations;
+    PROVIDERS
+        .iter()
+        .copied()
+        .filter(|&id| match id {
+            "weather" => mounted.contains("weather"),
+            "prayer" => mounted.contains("prayer") || !settings.prayer.city.is_empty() || !settings.prayer.mosque_slug.is_empty(),
+            "calendar" => mounted.contains("calendar") || auto.pre_meeting_pause.enabled,
+            "gmail" => mounted.contains("gmail") || auto.renewal_reminder.enabled,
+            "claude" | "chatgpt" | "gemini" | "grok" | "deepseek" | "glm" => {
+                mounted.contains(id) || mounted.contains("ai-usage") || auto.ai_limit_warning.enabled
+            }
+            "stripe" | "polar" | "dodo" | "datafast" => {
+                mounted.contains(id) || mounted.contains("revenue") || auto.revenue_milestone.enabled
+            }
+            "api_counter" => mounted.contains("api-counter") || !settings.providers.api_counter_url.is_empty(),
+            _ => mounted.contains(id),
+        })
+        .collect()
 }
 
 /// Sequential on purpose: unconfigured providers return instantly, and serial requests keep
 /// lucent a polite API citizen.
 pub async fn refresh_all(app: &AppHandle) {
-    for id in PROVIDERS {
+    for id in active_providers(app) {
         refresh(app, id).await;
     }
 }
@@ -1270,7 +1316,7 @@ pub fn start(app: AppHandle) {
             // Simulation refreshes every minute so drifting values exercise the automations.
             if simulation || minute % poll == 0 {
                 refresh_all(&app).await;
-            } else if minute % 30 == 0 {
+            } else if minute % 30 == 0 && active_providers(&app).contains(&"weather") {
                 refresh(&app, "weather").await;
             }
         }

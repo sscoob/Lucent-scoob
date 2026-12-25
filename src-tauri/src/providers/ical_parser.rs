@@ -137,7 +137,8 @@ fn zone_for(tzid: Option<&str>) -> Zone {
 fn parse_value(value: &str, tzid: Option<&str>, date_only_hint: bool) -> Option<EventTime> {
     let v = value.trim();
     if date_only_hint || v.len() == 8 {
-        let date = NaiveDate::parse_from_str(&v[..8.min(v.len())], "%Y%m%d").ok()?;
+        let date_str = if v.len() >= 8 { v.get(..8)? } else { v };
+        let date = NaiveDate::parse_from_str(date_str, "%Y%m%d").ok()?;
         return Some(EventTime { naive: date.and_time(NaiveTime::MIN), zone: Zone::Local, all_day: true });
     }
     if let Some(stripped) = v.strip_suffix('Z') {
@@ -173,18 +174,22 @@ fn parse_duration(raw: &str) -> Option<Duration> {
             _ => {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
-                total += match (c, in_time) {
-                    ('W', _) => Duration::weeks(n),
-                    ('D', _) => Duration::days(n),
-                    ('H', true) => Duration::hours(n),
-                    ('M', true) => Duration::minutes(n),
-                    ('S', true) => Duration::seconds(n),
+                let part = match (c, in_time) {
+                    ('W', _) => Duration::try_weeks(n)?,
+                    ('D', _) => Duration::try_days(n)?,
+                    ('H', true) => Duration::try_hours(n)?,
+                    ('M', true) => Duration::try_minutes(n)?,
+                    ('S', true) => Duration::try_seconds(n)?,
                     _ => return None,
                 };
+                total = total.checked_add(&part)?;
             }
         }
     }
-    Some(if neg { -total } else { total })
+    if !num.is_empty() {
+        return None;
+    }
+    if neg { Duration::zero().checked_sub(&total) } else { Some(total) }
 }
 
 fn unescape(text: &str) -> String {
@@ -230,10 +235,15 @@ fn parse_rrule(raw: &str, start: &EventTime) -> Option<RRule> {
             "INTERVAL" => rule.interval = v.parse().unwrap_or(1).max(1),
             "COUNT" => rule.count = v.parse().ok(),
             "UNTIL" => {
-                rule.until = parse_value(v, None, v.len() == 8).map(|t| {
-                    let t = if t.all_day { t.with_naive(t.naive + Duration::days(1) - Duration::seconds(1)) } else { t };
+                rule.until = parse_value(v, None, v.len() == 8).and_then(|t| {
+                    let t = if t.all_day {
+                        let end_of_day = Duration::try_days(1)?.checked_sub(&Duration::try_seconds(1)?)?;
+                        t.with_naive(t.naive.checked_add_signed(end_of_day)?)
+                    } else {
+                        t
+                    };
                     let t = if matches!(t.zone, Zone::Local) && !v.ends_with('Z') { EventTime { zone: start.zone, ..t } } else { t };
-                    t.to_utc()
+                    Some(t.to_utc())
                 })
             }
             "BYDAY" => {
@@ -242,7 +252,11 @@ fn parse_rrule(raw: &str, start: &EventTime) -> Option<RRule> {
                     if item.len() < 2 {
                         continue;
                     }
-                    let (ord, code) = item.split_at(item.len() - 2);
+                    let split_at = item.len() - 2;
+                    if !item.is_char_boundary(split_at) {
+                        continue;
+                    }
+                    let (ord, code) = item.split_at(split_at);
                     if let Some(day) = weekday(code) {
                         rule.by_day.push((ord.parse::<i32>().unwrap_or(0), day));
                     }
@@ -256,7 +270,14 @@ fn parse_rrule(raw: &str, start: &EventTime) -> Option<RRule> {
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let (ny, nm) = if month == 12 {
+        match year.checked_add(1) {
+            Some(y) => (y, 1),
+            None => return 31,
+        }
+    } else {
+        (year, month + 1)
+    };
     NaiveDate::from_ymd_opt(ny, nm, 1).and_then(|d| d.pred_opt()).map(|d| d.day()).unwrap_or(30)
 }
 
@@ -264,19 +285,27 @@ fn nth_weekday(year: i32, month: u32, ord: i32, day: Weekday) -> Option<NaiveDat
     if ord > 0 {
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
         let offset = (7 + day.num_days_from_monday() as i64 - first.weekday().num_days_from_monday() as i64) % 7;
-        let date = first + Duration::days(offset + (ord as i64 - 1) * 7);
+        let weeks = (ord as i64).checked_sub(1)?.checked_mul(7)?;
+        let days = offset.checked_add(weeks)?;
+        let date = first.checked_add_signed(Duration::try_days(days)?)?;
         (date.month() == month).then_some(date)
-    } else {
+    } else if ord < 0 {
         let last = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))?;
         let offset = (7 + last.weekday().num_days_from_monday() as i64 - day.num_days_from_monday() as i64) % 7;
-        let date = last - Duration::days(offset + ((-ord) as i64 - 1) * 7);
+        let weeks = (-(ord as i64)).checked_sub(1)?.checked_mul(7)?;
+        let days = offset.checked_add(weeks)?;
+        let date = last.checked_sub_signed(Duration::try_days(days)?)?;
         (date.month() == month).then_some(date)
+    } else {
+        None
     }
 }
 
-fn add_months(year: i32, month: u32, add: i64) -> (i32, u32) {
-    let total = year as i64 * 12 + (month as i64 - 1) + add;
-    ((total / 12) as i32, (total % 12) as u32 + 1)
+fn add_months(year: i32, month: u32, add: i64) -> Option<(i32, u32)> {
+    let total = (year as i64).checked_mul(12)?.checked_add(month as i64 - 1)?.checked_add(add)?;
+    let new_year = i32::try_from(total.div_euclid(12)).ok()?;
+    let new_month = total.rem_euclid(12) as u32 + 1;
+    Some((new_year, new_month))
 }
 
 /// Occurrence start times (in event-local wall time) between dtstart and `window_end`.
@@ -313,7 +342,13 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
     match rule.freq.as_str() {
         "DAILY" => {
             for i in 0..MAX_ITER {
-                if !push(date0 + Duration::days(i as i64 * rule.interval), &mut out) {
+                let Some(delta) = (i as i64).checked_mul(rule.interval).and_then(Duration::try_days) else {
+                    break;
+                };
+                let Some(date) = date0.checked_add_signed(delta) else {
+                    break;
+                };
+                if !push(date, &mut out) {
                     break;
                 }
             }
@@ -324,11 +359,27 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
             let mut offsets: Vec<i64> = days.iter().map(|d| d.num_days_from_monday() as i64).collect();
             offsets.sort_unstable();
             offsets.dedup();
-            let week0 = date0 - Duration::days(date0.weekday().num_days_from_monday() as i64);
+            let Some(week0_offset) = Duration::try_days(date0.weekday().num_days_from_monday() as i64) else {
+                return out;
+            };
+            let Some(week0) = date0.checked_sub_signed(week0_offset) else {
+                return out;
+            };
             'weeks: for w in 0..MAX_ITER {
-                let week = week0 + Duration::weeks(w as i64 * rule.interval);
+                let Some(weeks_delta) = (w as i64).checked_mul(rule.interval).and_then(Duration::try_weeks) else {
+                    break 'weeks;
+                };
+                let Some(week) = week0.checked_add_signed(weeks_delta) else {
+                    break 'weeks;
+                };
                 for off in &offsets {
-                    if !push(week + Duration::days(*off), &mut out) {
+                    let Some(off_delta) = Duration::try_days(*off) else {
+                        break 'weeks;
+                    };
+                    let Some(date) = week.checked_add_signed(off_delta) else {
+                        break 'weeks;
+                    };
+                    if !push(date, &mut out) {
                         break 'weeks;
                     }
                 }
@@ -336,14 +387,19 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
         }
         "MONTHLY" => {
             'months: for m in 0..MAX_ITER {
-                let (y, mo) = add_months(date0.year(), date0.month(), m as i64 * rule.interval);
+                let Some(month_delta) = (m as i64).checked_mul(rule.interval) else {
+                    break 'months;
+                };
+                let Some((y, mo)) = add_months(date0.year(), date0.month(), month_delta) else {
+                    break 'months;
+                };
                 let mut dates: Vec<NaiveDate> = Vec::new();
                 if !rule.by_month_day.is_empty() {
                     for &d in &rule.by_month_day {
                         let dim = days_in_month(y, mo) as i32;
-                        let day = if d < 0 { dim + d + 1 } else { d };
-                        if let Some(date) = NaiveDate::from_ymd_opt(y, mo, day.max(1) as u32) {
-                            if day >= 1 && day <= dim {
+                        let day = if d < 0 { dim.saturating_add(d).saturating_add(1) } else { d };
+                        if day >= 1 && day <= dim {
+                            if let Some(date) = NaiveDate::from_ymd_opt(y, mo, day as u32) {
                                 dates.push(date);
                             }
                         }
@@ -380,7 +436,12 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
         }
         "YEARLY" => {
             for i in 0..MAX_ITER.min(500) {
-                let year = date0.year() + (i as i64 * rule.interval) as i32;
+                let Some(year_offset) = (i as i64).checked_mul(rule.interval).and_then(|v| i32::try_from(v).ok()) else {
+                    break;
+                };
+                let Some(year) = date0.year().checked_add(year_offset) else {
+                    break;
+                };
                 let Some(date) = NaiveDate::from_ymd_opt(year, date0.month(), date0.day()) else { continue };
                 if !push(date, &mut out) {
                     break;
@@ -465,7 +526,9 @@ fn to_raw(props: &[Property]) -> Option<RawEvent> {
 pub fn parse_ics(text: &str, days_ahead: i64) -> Result<Vec<CalendarEvent>, String> {
     let now = Utc::now();
     let window_start = now - Duration::hours(1);
-    let window_end = now + Duration::days(days_ahead);
+    let window_end = Duration::try_days(days_ahead)
+        .and_then(|d| now.checked_add_signed(d))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
     let mut out = Vec::new();
 
     for calendar in IcalParser::new(BufReader::new(text.as_bytes())) {
@@ -502,7 +565,9 @@ pub fn parse_ics(text: &str, days_ahead: i64) -> Result<Vec<CalendarEvent>, Stri
             let exdates: HashSet<i64> = raw.exdates.iter().map(|d| d.timestamp()).collect();
             for occ in starts {
                 let start = occ.to_utc();
-                let end = start + length;
+                let Some(end) = start.checked_add_signed(length) else {
+                    continue;
+                };
                 if end < window_start || start > window_end || exdates.contains(&start.timestamp()) {
                     continue;
                 }
@@ -591,5 +656,41 @@ mod tests {
         assert_eq!(parse_duration("PT1H30M"), Some(Duration::minutes(90)));
         assert_eq!(parse_duration("P1D"), Some(Duration::days(1)));
         assert_eq!(parse_duration("-PT15M"), Some(Duration::minutes(-15)));
+        assert_eq!(parse_duration("P999999999999W"), None);
+        assert_eq!(parse_duration("P99999999999999999999D"), None);
+    }
+
+    #[test]
+    fn multibyte_utf8_does_not_panic() {
+        let today = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+             BEGIN:VEVENT\r\nUID:utf8-date\r\nSUMMARY:BadDate\r\nDTSTART;VALUE=DATE:2026012\u{00e9}\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:utf8-emoji\r\nSUMMARY:EmojiDate\r\nDTSTART;VALUE=DATE:\u{1F389}\u{1F389}\u{1F389}\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:utf8-byday\r\nSUMMARY:EmojiByDay\r\nDTSTART:{today}\r\nDURATION:PT10M\r\nRRULE:FREQ=WEEKLY;BYDAY=\u{1F389},1\u{00e9},MO;COUNT=2\r\nEND:VEVENT\r\n\
+             END:VCALENDAR\r\n"
+        );
+        let events = parse_ics(&ics, 30).unwrap();
+        assert!(events.iter().all(|e| e.title == "EmojiByDay"));
+    }
+
+    #[test]
+    fn extreme_intervals_and_durations_do_not_panic() {
+        let start = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ext-{freq}\r\nSUMMARY:{freq}\r\nDTSTART:{start}\r\nDURATION:P999999999999W\r\nRRULE:FREQ={freq};INTERVAL=999999999999999999\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let events = parse_ics(&ics, 14).unwrap();
+            assert_eq!(events.len(), 1, "expected initial occurrence for {freq}");
+            assert_eq!(events[0].title, freq);
+        }
+
+        // Duration that fits in chrono::Duration but overflows DateTime<Utc>::checked_add_signed.
+        let ics_dt_overflow = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:dt-overflow\r\nSUMMARY:Overflow\r\nDTSTART:{start}\r\nDURATION:P20000000W\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let events = parse_ics(&ics_dt_overflow, 14).unwrap();
+        assert!(events.is_empty());
     }
 }

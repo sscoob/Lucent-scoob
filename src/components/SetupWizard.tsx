@@ -5,6 +5,7 @@
 // until a language is picked, then follows it (French fully; the other languages fall back to English
 // for these strings). « Get Started » saves `hasCompletedSetup`; closing early brings it back next launch.
 
+import "../styles/wizard.css";
 import { AppWindow, Gamepad2, Menu } from "lucide-react";
 import { useEffect, useState, type CSSProperties } from "react";
 import { LiquidGlassToggle } from "./LiquidGlassToggle";

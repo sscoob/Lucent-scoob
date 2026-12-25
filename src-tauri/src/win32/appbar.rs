@@ -85,6 +85,9 @@ pub fn band_rect(band: &Band, allowed: RECT) -> RECT {
 static DESIRED: Lazy<Mutex<Vec<Band>>> = Lazy::new(|| Mutex::new(Vec::new()));
 /// Window of each slot whose appbar the shell knows, 0 = none. Atomics so `release_all` never waits on a lock.
 static REGISTERED: [AtomicIsize; MAX_BANDS] = [const { AtomicIsize::new(0) }; MAX_BANDS];
+/// Set by `invalidate_and_sync()` so the next `sync()` re-queries `ABM_QUERYPOS` and re-applies `ABM_SETPOS`
+/// against the restored native taskbar even when a slot already had an `applied` rect.
+static RESYNC: AtomicBool = AtomicBool::new(false);
 static CLASS_READY: AtomicBool = AtomicBool::new(false);
 
 /// Sentinel-thread state: each slot's window and the rect last set for it.
@@ -110,6 +113,15 @@ pub fn set_bands(bands: Vec<Band>) {
     super::sentinel::post_appbar_sync();
 }
 
+/// Re-negotiate existing `DESIRED` bands against a newly restored native taskbar without removing them.
+pub(super) fn invalidate_and_sync() {
+    if super::taskbar::quitting() {
+        return;
+    }
+    RESYNC.store(true, Ordering::SeqCst);
+    super::sentinel::post_appbar_sync();
+}
+
 /// Explorer restarted: it forgot every appbar. Register them again.
 pub fn explorer_restarted() {
     for slot in &REGISTERED {
@@ -131,6 +143,7 @@ fn remove(hwnd: isize) {
 
 /// Give the whole screen back now (every exit path, via `taskbar::restore`). Lock-free and idempotent.
 pub fn release_all() {
+    RESYNC.store(false, Ordering::SeqCst);
     let mut any = false;
     for slot in &REGISTERED {
         let hwnd = slot.swap(0, Ordering::SeqCst);
@@ -222,10 +235,15 @@ fn create_window() -> Option<HWND> {
     }
 }
 
+fn resolve_applied(newly_registered: bool, resync: bool, applied: Option<RECT>) -> Option<RECT> {
+    if newly_registered || resync { None } else { applied }
+}
+
 /// Sentinel thread only: register / move / remove appbars until they match the wanted bands. Each rect is set only when
 /// it changes (every ABM_SETPOS makes Windows resize all maximized windows), so a re-check is cheap and loop-free.
 pub(crate) fn sync() {
     let desired = DESIRED.lock().clone();
+    let resync = RESYNC.swap(false, Ordering::SeqCst);
     let mut changed = false;
     let icons = std::cell::OnceCell::new();
     SLOTS.with(|slots| {
@@ -238,7 +256,7 @@ pub(crate) fn sync() {
             let Some(band) = desired.get(i) else {
                 let hwnd = REGISTERED[i].swap(0, Ordering::SeqCst);
                 if hwnd != 0 {
-                    icons.get_or_init(super::desktop_icons::snapshot);
+                    icons.get_or_init(super::desktop_icons::begin_preserve);
                     remove(hwnd);
                     changed = true;
                 }
@@ -246,14 +264,15 @@ pub(crate) fn sync() {
                 continue;
             };
             let mut abd = appbar_data(slot.hwnd);
-            if REGISTERED[i].load(Ordering::SeqCst) == 0 {
+            let newly_registered = REGISTERED[i].load(Ordering::SeqCst) == 0;
+            if newly_registered {
                 abd.uCallbackMessage = WM_APPBAR_NOTIFY;
                 unsafe {
                     SHAppBarMessage(ABM_NEW, &mut abd);
                 }
                 REGISTERED[i].store(slot.hwnd.0 as isize, Ordering::SeqCst);
-                slot.applied = None;
             }
+            slot.applied = resolve_applied(newly_registered, resync, slot.applied);
             abd.uEdge = band.edge;
             abd.rc = band.proposed();
             unsafe {
@@ -263,7 +282,7 @@ pub(crate) fn sync() {
             if slot.applied == Some(rect) {
                 continue;
             }
-            icons.get_or_init(super::desktop_icons::snapshot);
+            icons.get_or_init(super::desktop_icons::begin_preserve);
             abd.rc = rect;
             unsafe {
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
@@ -277,8 +296,8 @@ pub(crate) fn sync() {
     if changed {
         persist();
         // A smaller work area re-flows the desktop icons (« mes raccourcis se mélangent »): put them back.
-        if let Some(Some(icons)) = icons.into_inner() {
-            let _ = std::thread::Builder::new().name("lucent-icons-settle".into()).spawn(move || icons.settle(&[250, 800, 2000]));
+        if let Some(icons) = icons.into_inner() {
+            icons.settle_async(&[250, 800, 2000]);
         }
     }
 }

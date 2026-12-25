@@ -53,14 +53,15 @@ out vec4 o;
 uniform sampler2D u_tex;
 uniform vec2 u_halfpixel;
 uniform float u_offset;
-uniform float u_bgra;   // 1.0 for the raw capture (BGRA byte order), 0.0 afterwards
+uniform float u_bgra;   // 1.0 for the raw capture (BGRA + top-down -> bottom-up flip), 0.0 afterwards
 void main() {
+  vec2 uv = vec2(v_uv.x, mix(v_uv.y, 1.0 - v_uv.y, u_bgra));
   vec2 hp = u_halfpixel * u_offset;
-  vec4 sum = texture(u_tex, v_uv) * 4.0;
-  sum += texture(u_tex, v_uv - hp);
-  sum += texture(u_tex, v_uv + hp);
-  sum += texture(u_tex, v_uv + vec2(hp.x, -hp.y));
-  sum += texture(u_tex, v_uv - vec2(hp.x, -hp.y));
+  vec4 sum = texture(u_tex, uv) * 4.0;
+  sum += texture(u_tex, uv - hp);
+  sum += texture(u_tex, uv + hp);
+  sum += texture(u_tex, uv + vec2(hp.x, -hp.y));
+  sum += texture(u_tex, uv - vec2(hp.x, -hp.y));
   sum /= 8.0;
   o = vec4(mix(sum.rgb, sum.bgr, u_bgra), 1.0);
 }`;
@@ -85,25 +86,27 @@ void main() {
   o = sum / 12.0;
 }`;
 
-// Separable Gaussian over 1 + 2×12 taps; `u_dir` = texel step along one axis (bilinear taps).
+// Separable Gaussian using CPU-precomputed bilinear-paired weights/offsets (zero exp() in shader;
+// 5 taps at default/medium frost, max 19 taps at full frost — 5x-8x faster than fixed 25-tap loop).
+const MAX_GAUSS_PAIRS = 9;
 const GAUSS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_tex;
 uniform vec2 u_dir;
-uniform float u_sigma;  // in taps
+uniform int u_taps;
+uniform float u_w0;
+uniform float u_off[${MAX_GAUSS_PAIRS}];
+uniform float u_w[${MAX_GAUSS_PAIRS}];
 void main() {
-  vec4 sum = texture(u_tex, v_uv);
-  float wsum = 1.0;
-  float k = -0.5 / (u_sigma * u_sigma);
-  for (int i = 1; i <= 12; i++) {
-    float x = float(i);
-    float w = exp(k * x * x);
-    sum += (texture(u_tex, v_uv + u_dir * x) + texture(u_tex, v_uv - u_dir * x)) * w;
-    wsum += 2.0 * w;
+  vec4 sum = texture(u_tex, v_uv) * u_w0;
+  for (int i = 0; i < ${MAX_GAUSS_PAIRS}; i++) {
+    if (i >= u_taps) break;
+    vec2 d = u_dir * u_off[i];
+    sum += (texture(u_tex, v_uv + d) + texture(u_tex, v_uv - d)) * u_w[i];
   }
-  o = sum / wsum;
+  o = sum;
 }`;
 
 const COMPOSITE = `#version 300 es
@@ -113,7 +116,7 @@ out vec4 o;
 uniform sampler2D u_blur;     // frosted desktop
 uniform sampler2D u_sharp;    // first pyramid level: barely blurred desktop, seen through the rim
 uniform vec2 u_size;          // canvas size in device px
-uniform vec4 u_pad;          // left, bottom, right, top in device px
+uniform vec4 u_pad;           // left, bottom, right, top in device px
 uniform float u_radius;       // corner radius in device px
 uniform float u_dpr;
 uniform vec4 u_tint;          // veil colour + base opacity
@@ -140,8 +143,6 @@ uniform vec3 u_amb[3];        // the dock's live ambient palette (cover art), ea
 uniform float u_ambientMix;   // 0 neutral white highlights .. 1 tinted by u_ambient
 uniform float u_tintFill;     // 0 .. 1 coloured-glass body from u_amb (chosen glass tint; 0 for the music glow)
 
-// One layer of the music tint: same ellipse (42% × 150% of the resting pill) and fade (opaque
-// centre -> clear at 72%) as the old CSS .lb-ambient overlay, but drawn inside the deformed capsule.
 float ambLayer(vec2 uv, float cx, float k) {
   return k * max(0.0, 1.0 - length((uv - vec2(cx, 0.5)) / vec2(0.42, 1.5)) / 0.72);
 }
@@ -151,27 +152,30 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// Pill-space uv -> captured-frame uv (the frame has a capture margin around the pill).
 vec3 frost(vec2 uv) { return texture(u_blur, u_inner.xy + uv * u_inner.zw).rgb; }
 vec3 clear(vec2 uv) { return texture(u_sharp, u_inner.xy + uv * u_inner.zw).rgb; }
 
 float sigma() { return max(u_hoverRadius, 1.0); }
-// Cursor x in canvas-centred device px.
 float cursorX() { return u_hoverX - (u_size.x + u_pad.x - u_pad.z) * 0.5; }
 
-// Outward swell of the rim (device px): Gaussian droplet of 8.5px minus a wider Gaussian, so
-// capillary pinches (≈ −1.8px at ±2.5σ) flank it. Motion leans it: the trailing side stretches
-// (surface tension pulling a tail), the leading side steepens.
 float dropletPx(float x) {
+  if (u_hoverActive <= 0.0001) return 0.0;
+  float sig = sigma();
   float dx = x - cursorX();
   float lean = clamp(u_hoverVel / 1400.0, -1.0, 1.0);
-  float R = sigma() * (1.0 - 0.3 * lean * tanh(1.5 * dx / sigma()));
+  float R = sig * (1.0 - 0.3 * lean * tanh(1.5 * dx / sig));
   float u2 = dx * dx / (R * R);
   return u_hoverActive * u_dpr * (13.71 * exp(-0.5 * u2) - 5.21 * exp(-0.125 * u2));
 }
 
-// Move only the inward edge. The hover droplet adds its full displacement.
-float sdPill(vec2 p, vec2 hp, float r) {
+struct PillGeom {
+  vec2 p;
+  vec2 c;
+  vec2 hb;
+  float r;
+};
+
+PillGeom pillGeom(vec2 p, vec2 hp, float r) {
   if (u_wave.y > 0.0) {
     vec2 axis = abs(u_inward.yx);
     float span = max(1.0, dot(hp, axis) - r);
@@ -180,8 +184,11 @@ float sdPill(vec2 p, vec2 hp, float r) {
     p -= 0.5 * swell * u_inward;
     hp += 0.5 * swell * abs(u_inward);
   }
+  if (u_hoverActive <= 0.0001) {
+    return PillGeom(p, vec2(0.0), hp, r);
+  }
   float b = dropletPx(p.x);
-  float riding = smoothstep(0.1, 0.9, -u_hoverY);   // cursor near the screen-edge rim
+  float riding = smoothstep(0.1, 0.9, -u_hoverY);
   float bc = b * (1.0 - 0.25 * riding);
   float be = min(b * 0.32 * riding, max(0.0, u_gap.x - 1.0) * u_dpr);
   float bTop = u_edgeDir > 0.0 ? bc : be;
@@ -192,7 +199,12 @@ float sdPill(vec2 p, vec2 hp, float r) {
   float sL = u_hoverActive * 3.0 * u_dpr * smoothstep(hp.x - reach, hp.x, -cx);
   vec2 hb = vec2(hp.x + 0.5 * (sL + sR), hp.y + 0.5 * (bTop + bBot));
   vec2 c = vec2(0.5 * (sR - sL), 0.5 * (bTop - bBot));
-  return sdRoundedBox(p - c, hb, clamp(r + 0.5 * (bTop + bBot), 0.0, hb.y));
+  return PillGeom(p, c, hb, clamp(r + 0.5 * (bTop + bBot), 0.0, hb.y));
+}
+
+float sdPill(vec2 p, vec2 hp, float r) {
+  PillGeom g = pillGeom(p, hp, r);
+  return sdRoundedBox(g.p - g.c, g.hb, g.r);
 }
 
 void main() {
@@ -200,145 +212,167 @@ void main() {
   vec2 pill_size = hp * 2.0;
   vec2 p = v_uv * u_size - u_pad.xy - hp;
   float r = min(u_radius, min(hp.x, hp.y));
-  float d = sdPill(p, hp, r);
+  PillGeom g = pillGeom(p, hp, r);
+  float d = sdRoundedBox(g.p - g.c, g.hb, g.r);
 
-  // Screen derivatives include the slope of both deformations. Correct the
-  // bevel width on steep flanks while keeping the outer halo bounded.
+  // Derivatives MUST run in uniform control flow before any early return.
   vec2 gradient = vec2(dFdx(d), dFdy(d));
-  float ds = sdPill(p + vec2(0.0, 2.0 * u_dpr), hp, r);
-  float dsw = sdPill(p + vec2(0.0, 5.0 * u_dpr), hp, r);
-  if (d > 20.0 * u_dpr && dsw > 16.0 * u_dpr && ds > 5.0 * u_dpr) {
+
+  // Fast bounding cull before shadow/glow or any texture fetch (max shadow shift is 5*dpr + 16*dpr).
+  if (d > 22.0 * u_dpr) {
     o = vec4(0.0);
     return;
   }
-  vec2 n = normalize(gradient + 1e-6);
+
   float outerD = d;
   d /= max(1.0, length(gradient));
-  float wet = u_wave.y * max(dot(n, u_inward), 0.0);
+  float alpha = 1.0 - smoothstep(-0.75 * u_dpr, 0.75 * u_dpr, d);
 
-  float dxc = p.x - cursorX();
-  float prox = u_hoverActive * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
   vec2 puv = (p + hp) / pill_size;
-
-  // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
-  float s = clamp(-d / (26.0 * u_dpr), 0.0, 1.0);
-  float h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
-  float rimF = 1.0 - h;
-  float bend = pow(rimF, 1.85);
-
-  // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-  vec2 uv = puv - n * bend * u_refract * (1.0 + 0.35 * prox + 0.42 * wet) / pill_size;
-
-  // Liquid lens under the cursor: radial magnification toward the droplet centre.
-  vec2 lensCenter = vec2((u_hoverX - u_pad.x) / pill_size.x, 0.5);
-  vec2 toC = uv - lensCenter;
-  float lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
-  uv = lensCenter + toC * (1.0 - lens);
-
-  // Prism rim: R and B pulled apart along the normal (isotropic in px), only in the outermost 2px
-  // bevel and faded out under the droplet. A cursor-scaled split over the whole meniscus turned
-  // bright pixels into an RGB halo around the pointer.
-  float bevel2 = smoothstep(-2.0 * u_dpr, 0.0, d);
-  vec2 disp = n * 0.0012 * bevel2 * (1.0 - prox) * vec2(1.0, pill_size.x / pill_size.y);
-  // The flat centre also reads part of the barely blurred level (clear glass stays crisp, not just
-  // its rim); clarity falls to 0 with frost, so the deep matte end is unchanged. Over bright
-  // backdrops (documents, web pages) the centre goes back to the blurred level: text behind the
-  // glass must not compete with the dock's own type. The rim keeps its crisp refraction.
-  float centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum));
-  float sharpMix = u_clarity * mix(centreSharp, 1.0, pow(rimF, 0.8));
-  sharpMix += (1.0 - sharpMix) * wet * sqrt(rimF) * 0.52;
-  vec3 col;
-  col.r = mix(frost(uv + disp).r, clear(uv + disp).r, sharpMix);
-  col.g = mix(frost(uv).g, clear(uv).g, sharpMix);
-  col.b = mix(frost(uv - disp).b, clear(uv - disp).b, sharpMix);
-
-  // Vibrancy: luminance-preserving saturation boost, so colour glows through instead of greying.
-  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  col = max(mix(vec3(luma), col, u_vibrancy), 0.0);
-
-  // Adaptive veil: thicker over bright desktops (eased scene luminance + a local term) so white
-  // text stays legible over a white window; a faint lift keeps the pane visible on pitch black.
-  // (Halved for clarity: a white window greys the glass a little, never into opaque plastic.)
-  // Clear Apple-style glass: a thin dark veil only where legibility needs it, then a faint white lift.
-  float veil = clamp(0.26 * u_tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
-  col = mix(col, u_tint.rgb, veil);
-  col = mix(col, vec3(1.0), 0.02 + 0.2 * u_tint.a);
-
-  // Chosen glass tint (Settings / Setup Wizard swatches): coloured glass over the whole body, under
-  // the highlights so the rim stays crisp. The backdrop shows through as a colour filter (multiply
-  // keeps its detail), blended with the tint itself, sweeping left -> right across the palette.
   float along = dot(puv, abs(u_inward.yx));
   float drift = u_wave.y * 0.15 * sin(4.0 * along - 1.7 * u_wave.x);
-  float hue = mix(along + drift, puv.x, u_tintFill);
-  vec3 sweep = mix(mix(u_amb[0], u_amb[1], clamp(hue * 2.0, 0.0, 1.0)), u_amb[2], clamp(hue * 2.0 - 1.0, 0.0, 1.0));
-  col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill);
+  vec3 sweep = vec3(1.0);
+  if (u_tintFill > 0.0001 || u_ambientMix > 0.0001) {
+    float hue = mix(along + drift, puv.x, u_tintFill);
+    sweep = mix(mix(u_amb[0], u_amb[1], clamp(hue * 2.0, 0.0, 1.0)), u_amb[2], clamp(hue * 2.0 - 1.0, 0.0, 1.0));
+  }
 
-  // Soft inner ambient shadow, heavier along the bottom, for depth.
-  float inner = smoothstep(-16.0 * u_dpr, 0.0, d);
-  col *= 1.0 - 0.07 * inner * inner * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
+  vec3 col = vec3(0.0);
+  if (alpha > 0.0001) {
+    if (u_pure > 0.999) {
+      col = u_body;
+    } else {
+      vec2 n = normalize(gradient + 1e-6);
+      float wet = u_wave.y * max(dot(n, u_inward), 0.0);
+      float sig = sigma();
+      float dxc = p.x - cursorX();
+      float prox = u_hoverActive > 0.0001 ? u_hoverActive * exp(-0.5 * dxc * dxc / (sig * sig)) : 0.0;
 
-  // Highlights take the dock's live colour so rim, bevel and droplet shift with the bar's glow.
-  vec3 hl = mix(vec3(1.0), u_ambient, 0.62 * u_ambientMix);
-  // Tinted glow inside the curved meniscus.
-  col += u_ambient * pow(rimF, 2.0) * 0.14 * u_ambientMix;
+      // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
+      float s = clamp(-d / (26.0 * u_dpr), 0.0, 1.0);
+      float h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
+      float rimF = 1.0 - h;
+      float bend = pow(rimF, 1.85);
 
-  float top = smoothstep(0.0, 0.95, n.y);
-  float bottom = smoothstep(0.25, 0.9, -n.y);
-  // Layer 1: crisp 1px Fresnel reflection on the outer edge, all the way round, brightest on top.
-  // Tighter band than before; the top edge peaks near 0.55 white at the default level (rim ≈ 1.05).
-  float fresnel = smoothstep(-1.0 * u_dpr, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * u_dpr, d));
-  col = mix(col, hl, fresnel * u_rim * (0.18 + 0.34 * top + 0.12 * bottom));
-  // Definition line just inside the white rim, only over bright desktops: a white window would
-  // otherwise swallow the bright edge and the pill would lose its outline.
-  float defLine = smoothstep(-2.4 * u_dpr, -1.6 * u_dpr, d) * (1.0 - smoothstep(-1.2 * u_dpr, -0.8 * u_dpr, d));
-  // A rim switched off (« Contour » off) takes this line with it.
-  col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum) * step(0.001, u_rim);
-  // Layer 2: thick-glass top lip lit from above, fading smoothly down the sides.
-  col = mix(col, hl, pow(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim);
-  // Polished-crystal sheen over the upper glass, and light bouncing back up the bottom lip.
-  col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim);
-  // Wet-crystal reflection: a soft slanted band plus a thin companion across the left third.
-  float slant = p.x + 0.9 * hp.x - 1.3 * p.y;
-  float wide = 14.0 * u_dpr;
-  float thin = 4.0 * u_dpr;
-  float gap = slant - 26.0 * u_dpr;
-  float diag = 0.07 * exp(-0.5 * slant * slant / (wide * wide)) + 0.05 * exp(-0.5 * gap * gap / (thin * thin));
-  col = mix(col, hl, diag * step(d, 0.0) * (1.0 - fresnel) * u_rim);
-  // Caustic: light focused through the glass gathers along the bottom inside edge, opposite the lip.
-  col = mix(col, hl, pow(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim);
-  // Specular glint gliding along the warped rim with the cursor (strongest on the swelling side).
-  float centreSide = u_edgeDir > 0.0 ? top : smoothstep(0.0, 0.95, -n.y);
-  float band = smoothstep(-5.0 * u_dpr, -0.5 * u_dpr, d) * (1.0 - smoothstep(-0.5 * u_dpr, 0.6 * u_dpr, d));
-  float glint = u_hoverActive * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
-  // One colour for the whole glint (white, or tinted by the bar colour): never per-channel.
-  vec3 glintCol = mix(vec3(1.0), u_ambient, 0.55 * u_ambientMix);
-  col = mix(col, glintCol, glint * u_rim * (0.38 * centreSide + 0.10));
+      vec2 uv = puv - n * bend * u_refract * (1.0 + 0.35 * prox + 0.42 * wet) / pill_size;
 
-  // Music tint over the whole glass, droplet included, so the bulge never shows a colour seam.
-  vec2 musicUV = mix(vec2(along + drift, dot(puv, abs(u_inward))), puv, u_tintFill);
-  float musicMix = u_ambientMix * (1.0 + 0.22 * u_wave.y);
-  col = mix(col, u_amb[2], ambLayer(musicUV, 0.92, 0.34) * musicMix);
-  col = mix(col, u_amb[1], ambLayer(musicUV, 0.52, 0.30) * musicMix);
-  col = mix(col, u_amb[0], ambLayer(musicUV, 0.10, 0.40) * musicMix);
-  float catchLight = pow(max(0.0, dot(n, 0.94*u_inward - 0.34*abs(u_inward.yx))), 12.0);
-  col = mix(col, mix(vec3(1.0), sweep, 0.25), wet * u_rim * (0.28 * fresnel + band * (0.22 + 0.5 * catchLight)));
+      if (prox > 0.0001) {
+        vec2 lensCenter = vec2((u_hoverX - u_pad.x) / pill_size.x, 0.5);
+        vec2 toC = uv - lensCenter;
+        float lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
+        uv = lensCenter + toC * (1.0 - lens);
+      }
 
-  col = mix(col, u_body, u_pure);
-  float alpha = 1.0 - smoothstep(-0.75 * u_dpr, 0.75 * u_dpr, d);
-  // Drop shadow cast by the same deformed capsule (light from above), premultiplied black.
-  // Two layers like a real object on a surface: a tight contact shadow for separation and a wide,
-  // faint, eased penumbra. The single 0.26 slab read as a grey smudge over white windows.
-  // Offset + falloff stay inside the canvas pad even with a full crest and droplet.
+      float centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum));
+      float sharpMix = u_clarity * mix(centreSharp, 1.0, pow(rimF, 0.8));
+      sharpMix += (1.0 - sharpMix) * wet * sqrt(rimF) * 0.52;
+
+      // Only split R/B on the outermost 2px bevel (away from the droplet). Interior pixels fetch 1-2x instead of 6x.
+      float bevel2 = smoothstep(-2.0 * u_dpr, 0.0, d);
+      if (bevel2 > 0.0001 && prox < 0.9999) {
+        vec2 disp = n * 0.0012 * bevel2 * (1.0 - prox) * vec2(1.0, pill_size.x / pill_size.y);
+        vec3 fr = vec3(frost(uv + disp).r, frost(uv).g, frost(uv - disp).b);
+        if (sharpMix > 0.001) {
+          vec3 cl = vec3(clear(uv + disp).r, clear(uv).g, clear(uv - disp).b);
+          col = mix(fr, cl, sharpMix);
+        } else {
+          col = fr;
+        }
+      } else {
+        col = frost(uv);
+        if (sharpMix > 0.001) {
+          col = mix(col, clear(uv), sharpMix);
+        }
+      }
+
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = max(mix(vec3(luma), col, u_vibrancy), 0.0);
+
+      float veil = clamp(0.26 * u_tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
+      col = mix(col, u_tint.rgb, veil);
+      col = mix(col, vec3(1.0), 0.02 + 0.2 * u_tint.a);
+
+      if (u_tintFill > 0.0001) {
+        col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill);
+      }
+
+      float inner = smoothstep(-16.0 * u_dpr, 0.0, d);
+      col *= 1.0 - 0.07 * inner * inner * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
+
+      vec3 hl = mix(vec3(1.0), u_ambient, 0.62 * u_ambientMix);
+      if (u_ambientMix > 0.0001) {
+        col += u_ambient * pow(rimF, 2.0) * 0.14 * u_ambientMix;
+      }
+
+      float top = smoothstep(0.0, 0.95, n.y);
+      float bottom = smoothstep(0.25, 0.9, -n.y);
+      float fresnel = smoothstep(-1.0 * u_dpr, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * u_dpr, d));
+      if (u_rim > 0.0001) {
+        col = mix(col, hl, fresnel * u_rim * (0.18 + 0.34 * top + 0.12 * bottom));
+        float defLine = smoothstep(-2.4 * u_dpr, -1.6 * u_dpr, d) * (1.0 - smoothstep(-1.2 * u_dpr, -0.8 * u_dpr, d));
+        col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum);
+        col = mix(col, hl, pow(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim);
+        col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim);
+        float slant = p.x + 0.9 * hp.x - 1.3 * p.y;
+        float wide = 14.0 * u_dpr;
+        float thin = 4.0 * u_dpr;
+        float gap = slant - 26.0 * u_dpr;
+        float diag = 0.07 * exp(-0.5 * slant * slant / (wide * wide)) + 0.05 * exp(-0.5 * gap * gap / (thin * thin));
+        col = mix(col, hl, diag * step(d, 0.0) * (1.0 - fresnel) * u_rim);
+        col = mix(col, hl, pow(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim);
+      }
+
+      float band = smoothstep(-5.0 * u_dpr, -0.5 * u_dpr, d) * (1.0 - smoothstep(-0.5 * u_dpr, 0.6 * u_dpr, d));
+      if (u_hoverActive > 0.0001 && u_rim > 0.0001) {
+        float centreSide = u_edgeDir > 0.0 ? top : smoothstep(0.0, 0.95, -n.y);
+        float glint = u_hoverActive * exp(-dxc * dxc / (1.44 * sig * sig)) * band;
+        vec3 glintCol = mix(vec3(1.0), u_ambient, 0.55 * u_ambientMix);
+        col = mix(col, glintCol, glint * u_rim * (0.38 * centreSide + 0.10));
+      }
+
+      if (u_ambientMix > 0.0001) {
+        vec2 musicUV = mix(vec2(along + drift, dot(puv, abs(u_inward))), puv, u_tintFill);
+        float musicMix = u_ambientMix * (1.0 + 0.22 * u_wave.y);
+        col = mix(col, u_amb[2], ambLayer(musicUV, 0.92, 0.34) * musicMix);
+        col = mix(col, u_amb[1], ambLayer(musicUV, 0.52, 0.30) * musicMix);
+        col = mix(col, u_amb[0], ambLayer(musicUV, 0.10, 0.40) * musicMix);
+      }
+      if (wet > 0.0001 && u_rim > 0.0001) {
+        float catchLight = pow(max(0.0, dot(n, 0.94 * u_inward - 0.34 * abs(u_inward.yx))), 12.0);
+        col = mix(col, mix(vec3(1.0), sweep, 0.25), wet * u_rim * (0.28 * fresnel + band * (0.22 + 0.5 * catchLight)));
+      }
+      if (u_pure > 0.0001) {
+        col = mix(col, u_body, u_pure);
+      }
+    }
+  }
+
+  // Only compute drop shadow & outer music halo outside the opaque pill core.
+  if (alpha >= 0.9999) {
+    o = vec4(clamp(col, 0.0, 1.0), 1.0);
+    return;
+  }
+
+  float ds;
+  float dsw;
+  if (abs(u_inward.y) > 0.5) {
+    // Horizontal dock: p.x is unchanged for the vertical shadow offsets, so reuse g directly (0 extra LUT/droplet math).
+    ds = sdRoundedBox(g.p + vec2(0.0, 2.0 * u_dpr) - g.c, g.hb, g.r);
+    dsw = sdRoundedBox(g.p + vec2(0.0, 5.0 * u_dpr) - g.c, g.hb, g.r);
+  } else {
+    ds = sdPill(p + vec2(0.0, 2.0 * u_dpr), hp, r);
+    dsw = sdPill(p + vec2(0.0, 5.0 * u_dpr), hp, r);
+  }
   float contact = 0.13 * (1.0 - smoothstep(-1.0 * u_dpr, 5.0 * u_dpr, ds));
   float penumbra = 1.0 - smoothstep(-4.0 * u_dpr, 16.0 * u_dpr, dsw);
   float shadow = contact + 0.1 * penumbra * penumbra - contact * 0.1 * penumbra * penumbra;
-  // Music glow around the deformed capsule (replaces the rectangular CSS box-shadow).
-  // Fade the outward halo within the actual window, even at a small dock offset.
   vec2 room = u_gap + vec2(dot(hp, abs(u_inward)) + dot(p, u_inward),
                            dot(hp - abs(p), abs(u_inward.yx))) / u_dpr;
   float fade = smoothstep(0.5, 9.0, min(room.x, room.y));
   shadow *= fade;
-  float glow = fade * (0.55 + 0.18 * u_wave.y) * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, outerD));
+  float glow = u_ambientMix > 0.0001
+    ? fade * (0.55 + 0.18 * u_wave.y) * u_ambientMix * (1.0 - smoothstep(-6.0 * u_dpr, 20.0 * u_dpr, outerD))
+    : 0.0;
   vec3 halo = mix(u_ambient, sweep, 1.0 - u_tintFill);
   float outA = shadow + glow - shadow * glow;
   o = vec4(clamp(col, 0.0, 1.0) * alpha + (1.0 - alpha) * glow * halo, alpha + (1.0 - alpha) * outA);
@@ -395,12 +429,65 @@ function makeTarget(gl: WebGL2RenderingContext, w: number, h: number): Target {
   return { fb, tex, w, h };
 }
 
+/** Compute bilinear-paired 1D Gaussian tap offsets & normalized weights for `sigma` (old stride-1.5 taps). */
+function gaussianKernel(sigma: number): { taps: number; w0: number; off: Float32Array; w: Float32Array } {
+  const sigmaPx = Math.max(0.5, sigma) * 1.5;
+  const maxR = Math.min(MAX_GAUSS_PAIRS * 2, Math.max(2, Math.ceil(sigmaPx * 2.8)));
+  const inv2s2 = -0.5 / (sigmaPx * sigmaPx);
+  const off = new Float32Array(MAX_GAUSS_PAIRS);
+  const w = new Float32Array(MAX_GAUSS_PAIRS);
+  let taps = 0;
+  let total = 1.0;
+  for (let t1 = 1; t1 <= maxR && taps < MAX_GAUSS_PAIRS; t1 += 2) {
+    const t2 = t1 + 1;
+    const wa = Math.exp(inv2s2 * t1 * t1);
+    const wb = t2 <= maxR ? Math.exp(inv2s2 * t2 * t2) : 0;
+    const sum = wa + wb;
+    if (sum < 1e-4) break;
+    off[taps] = (t1 * wa + t2 * wb) / sum;
+    w[taps] = sum;
+    total += 2 * sum;
+    taps++;
+  }
+  const w0 = 1.0 / total;
+  for (let i = 0; i < taps; i++) w[i] /= total;
+  return { taps, w0, off, w };
+}
+
+/** CPU fallback luminance on a top-down BGRA buffer when `X-Lum`/`X-Rel-Lum` headers are absent. */
+function bgraLuminanceCpu(px: Uint8Array, w: number, h: number, inner: [number, number, number, number]): [number, number] {
+  const x0 = Math.min(Math.max(0, inner[0]), Math.max(0, w - 1));
+  const y0 = Math.min(Math.max(0, inner[1]), Math.max(0, h - 1));
+  const x1 = Math.min(w, x0 + Math.max(1, inner[2]));
+  const y1 = Math.min(h, y0 + Math.max(1, inner[3]));
+  const sx = Math.max(1, Math.min(4, (x1 - x0) >> 4));
+  const sy = Math.max(1, Math.min(4, (y1 - y0) >> 3));
+  let sum = 0;
+  let rel = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y += sy) {
+    const row = y * w;
+    for (let x = x0; x < x1; x += sx) {
+      const i = (row + x) * 4;
+      const b = px[i];
+      const g = px[i + 1];
+      const r = px[i + 2];
+      sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      rel += 0.2126 * SRGB_LINEAR[r] + 0.7152 * SRGB_LINEAR[g] + 0.0722 * SRGB_LINEAR[b];
+      count++;
+    }
+  }
+  return count ? [sum / (count * 255), rel / count] : [0, 0];
+}
+
 class GlassRenderer {
   /** « Effet de bulle »: 0 keeps the capsule rigid under the cursor (no droplet, lens or glint). */
   bulge = 1;
   gap = 10;
   readonly waves = new MusicWaves();
   private heights: WebGLTexture;
+  private solidTex: WebGLTexture;
+  private solidMode = false;
   private gl: WebGL2RenderingContext;
   private down: WebGLProgram;
   private up: WebGLProgram;
@@ -414,11 +501,11 @@ class GlassRenderer {
   private inner: [number, number, number, number] = [0, 0, 0, 0];
   /** What `pure` paints: the solid surface colour, 0..1 sRGB, exact (no vibrancy, veil or rim on top). */
   body: [number, number, number] = [0, 0, 0];
-  /** `levels` downsample targets, `levels - 1` upsample targets, then two half-res Gaussian targets. */
+  /** `levels` downsample targets (`chain[0]` kept as `u_sharp`), plus 2 half-res ping-pong targets. */
   private chain: Target[] = [];
   private chainKey = "";
+  private gaussSigma = -1;
   private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
-  private lumBuf = new Uint8Array(0);
   /** Mean luminance (0..1) of the desktop behind the pill for the latest frame; −1 before any. */
   luminance = -1;
   /** WCAG 2.x relative luminance (linearised sRGB, 0..1) of the same area; −1 before any frame. */
@@ -428,8 +515,10 @@ class GlassRenderer {
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, alpha: true, preserveDrawingBuffer: false });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.gl = gl;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     this.heights = makeTexture(gl, this.waves.lut.length, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, this.waves.lut.length, 1, 0, gl.RED, gl.FLOAT, null);
+    this.solidTex = makeTexture(gl, 1, 1);
     this.down = program(gl, KAWASE_DOWN);
     this.up = program(gl, KAWASE_UP);
     this.gauss = program(gl, GAUSS);
@@ -456,9 +545,44 @@ class GlassRenderer {
     return m.get(name) ?? null;
   }
 
-  /** `pixels` is the capture's raw BGRA buffer; the first blur pass swizzles it. */
-  upload(width: number, height: number, pixels: Uint8Array, inner: [number, number, number, number]): void {
+  private clearChain(): void {
+    for (const t of this.chain) {
+      this.gl.deleteFramebuffer(t.fb);
+      this.gl.deleteTexture(t.tex);
+    }
+    this.chain = [];
+    this.chainKey = "";
+  }
+
+  /** Zero-FBO flat colour mode for solid themes and extra docks without live capture. */
+  setSolid(r: number, g: number, b: number): void {
     const gl = this.gl;
+    this.body = [r, g, b];
+    this.solidMode = true;
+    this.inner = [0, 0, 1, 1];
+    this.srcW = 1;
+    this.srcH = 1;
+    const rb = Math.round(r * 255);
+    const gb = Math.round(g * 255);
+    const bb = Math.round(b * 255);
+    this.luminance = (0.2126 * rb + 0.7152 * gb + 0.0722 * bb) / 255;
+    this.relLuminance = 0.2126 * SRGB_LINEAR[rb] + 0.7152 * SRGB_LINEAR[gb] + 0.0722 * SRGB_LINEAR[bb];
+    gl.bindTexture(gl.TEXTURE_2D, this.solidTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([rb, gb, bb, 255]));
+    if (this.chain.length > 0) this.clearChain();
+    if (this.source) {
+      gl.deleteTexture(this.source);
+      this.source = null;
+    }
+    this.blurred = this.solidTex;
+    this.frameSeq++;
+    this.blurredSeq = this.frameSeq;
+  }
+
+  /** `pixels` is the capture's raw top-down BGRA buffer; pass 0 swizzles BGRA and flips Y on GPU (zero CPU copy). */
+  upload(width: number, height: number, pixels: Uint8Array, inner: [number, number, number, number], lum?: number, relLum?: number): void {
+    const gl = this.gl;
+    this.solidMode = false;
     this.inner = inner;
     if (!this.source || width !== this.srcW || height !== this.srcH) {
       if (this.source) gl.deleteTexture(this.source);
@@ -467,24 +591,28 @@ class GlassRenderer {
       this.srcH = height;
     }
     gl.bindTexture(gl.TEXTURE_2D, this.source);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    if (lum !== undefined && relLum !== undefined && Number.isFinite(lum) && Number.isFinite(relLum)) {
+      this.luminance = lum;
+      this.relLuminance = relLum;
+    } else {
+      const [l, rl] = bgraLuminanceCpu(pixels, width, height, inner);
+      this.luminance = l;
+      this.relLuminance = rl;
+    }
     this.frameSeq++;
   }
 
   private ensureChain(levels: number): void {
     const key = `${this.srcW}x${this.srcH}x${levels}`;
     if (key === this.chainKey) return;
-    for (const t of this.chain) {
-      this.gl.deleteFramebuffer(t.fb);
-      this.gl.deleteTexture(t.tex);
-    }
+    this.clearChain();
     const size = (level: number) => [Math.max(1, Math.round(this.srcW / 2 ** level)), Math.max(1, Math.round(this.srcH / 2 ** level))];
+    // `chain[0..levels-1]` = downsample pyramid (`chain[0]` kept intact as `u_sharp`),
+    // `chain[levels]` and `chain[levels+1]` = half-res ping-pong targets for final up + separable Gauss.
     const downs = Array.from({ length: levels }, (_, i) => size(i + 1));
-    const ups = Array.from({ length: levels - 1 }, (_, i) => size(levels - 1 - i));
     const half = size(1);
-    this.chain = [...downs, ...ups, half, half].map(([w, h]) => makeTarget(this.gl, w, h));
+    this.chain = [...downs, half, half].map(([w, h]) => makeTarget(this.gl, w, h));
     this.chainKey = key;
   }
 
@@ -510,6 +638,7 @@ class GlassRenderer {
 
   /** Blur when the frame / optics / size changed. False until a frame has been uploaded. */
   prepare(frost: FrostPreset): boolean {
+    if (this.solidMode) return true;
     if (!this.source) return false;
     const prev = this.blurPreset;
     if (!this.blurred || this.blurredSeq !== this.frameSeq || prev?.levels !== frost.levels || prev.offset !== frost.offset || prev.gauss !== frost.gauss) {
@@ -528,41 +657,50 @@ class GlassRenderer {
     gl.bindVertexArray(this.vao);
     gl.disable(gl.BLEND);
 
-    // Down the pyramid…
+    // Down the pyramid (chain[0] stays preserved as `u_sharp`)…
     let input = source;
     let inW = this.srcW;
     let inH = this.srcH;
     for (let i = 0; i < levels; i++) {
       const target = this.chain[i];
       this.pass(this.down, input, inW, inH, target, frost.offset, i === 0);
-      // Luminance from a level every preset has (levels >= 2): read from the deepest one, it followed the
-      // blur that `brightDiffusion` picks from it, and the bar looped between clear and frosted over apps.
-      if (i === 1) this.measureLuminance(target);
       input = target.tex;
       inW = target.w;
       inH = target.h;
     }
-    // …and back up to half resolution.
-    const pyramid = 2 * levels - 1;
-    for (let i = levels; i < pyramid; i++) {
-      const target = this.chain[i];
+    // …and back up to half resolution, reusing intermediate down targets and landing in `chain[levels]`.
+    for (let level = levels - 2; level >= 1; level--) {
+      const target = this.chain[level];
       this.pass(this.up, input, inW, inH, target, frost.offset);
       input = target.tex;
       inW = target.w;
       inH = target.h;
     }
-    // Separable Gaussian smoothing (horizontal, then vertical) at half resolution.
-    const stride = 1.5;
-    for (const [k, horizontal] of [[pyramid, true], [pyramid + 1, false]] as const) {
-      const target = this.chain[k];
-      gl.useProgram(this.gauss);
+    const halfA = this.chain[levels];
+    const halfB = this.chain[levels + 1];
+    this.pass(this.up, input, inW, inH, halfA, frost.offset);
+    input = halfA.tex;
+    inW = halfA.w;
+    inH = halfA.h;
+
+    // Separable bilinear-paired Gaussian smoothing (horizontal -> halfB, vertical -> halfA).
+    const sigma = Math.max(0.5, frost.gauss);
+    gl.useProgram(this.gauss);
+    if (sigma !== this.gaussSigma) {
+      this.gaussSigma = sigma;
+      const k = gaussianKernel(sigma);
+      gl.uniform1i(this.loc(this.gauss, "u_taps"), k.taps);
+      gl.uniform1f(this.loc(this.gauss, "u_w0"), k.w0);
+      gl.uniform1fv(this.loc(this.gauss, "u_off[0]"), k.off);
+      gl.uniform1fv(this.loc(this.gauss, "u_w[0]"), k.w);
+    }
+    gl.uniform1i(this.loc(this.gauss, "u_tex"), 0);
+    for (const [target, horizontal] of [[halfB, true], [halfA, false]] as const) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
       gl.viewport(0, 0, target.w, target.h);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, input);
-      gl.uniform1i(this.loc(this.gauss, "u_tex"), 0);
-      gl.uniform2f(this.loc(this.gauss, "u_dir"), horizontal ? stride / inW : 0, horizontal ? 0 : stride / inH);
-      gl.uniform1f(this.loc(this.gauss, "u_sigma"), Math.max(0.5, frost.gauss));
+      gl.uniform2f(this.loc(this.gauss, "u_dir"), horizontal ? 1 / inW : 0, horizontal ? 0 : 1 / inH);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       input = target.tex;
       inW = target.w;
@@ -572,42 +710,14 @@ class GlassRenderer {
     return input;
   }
 
-  /** Mean luminance of the pill area from the second (quarter-size) pyramid level: one small readback per new frame. */
-  private measureLuminance(t: Target): void {
-    const gl = this.gl;
-    const size = t.w * t.h * 4;
-    if (this.lumBuf.length !== size) this.lumBuf = new Uint8Array(size);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
-    gl.readPixels(0, 0, t.w, t.h, gl.RGBA, gl.UNSIGNED_BYTE, this.lumBuf);
-    // Pill rect in this level's texels; rows run bottom-up (the source was uploaded flipped).
-    const [ix, iy, iw, ih] = this.inner;
-    const x0 = Math.floor((ix / this.srcW) * t.w);
-    const x1 = Math.min(t.w, Math.max(x0 + 1, Math.ceil(((ix + iw) / this.srcW) * t.w)));
-    const y0 = Math.floor(((this.srcH - iy - ih) / this.srcH) * t.h);
-    const y1 = Math.min(t.h, Math.max(y0 + 1, Math.ceil(((this.srcH - iy) / this.srcH) * t.h)));
-    let sum = 0;
-    let rel = 0;
-    let count = 0;
-    const b = this.lumBuf;
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const i = (y * t.w + x) * 4;
-        sum += 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2];
-        rel += 0.2126 * SRGB_LINEAR[b[i]] + 0.7152 * SRGB_LINEAR[b[i + 1]] + 0.0722 * SRGB_LINEAR[b[i + 2]];
-        count++;
-      }
-    }
-    this.luminance = count ? sum / count / 255 : 0;
-    this.relLuminance = count ? rel / count : 0;
-  }
-
   /** Composite pass only (hover animation, optics, radius, luminance / ambient easing). */
   composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number): boolean {
     const gl = this.gl;
     const input = this.blurred;
+    const sharp = this.solidMode ? this.solidTex : this.chain[0]?.tex;
     const w = this.canvas.width;
     const h = this.canvas.height;
-    if (!input || w === 0 || h === 0) return false;
+    if (!input || !sharp || w === 0 || h === 0) return false;
     const dpr = window.devicePixelRatio || 1;
     const hover = getGlassHover();
     const u = (name: string) => this.loc(this.comp, name);
@@ -621,7 +731,7 @@ class GlassRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, input);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.chain[0].tex);
+    gl.bindTexture(gl.TEXTURE_2D, sharp);
     gl.uniform1i(u("u_blur"), 0);
     gl.uniform1i(u("u_sharp"), 1);
     gl.uniform2f(u("u_size"), w, h);
@@ -670,13 +780,9 @@ class GlassRenderer {
    *  (StrictMode / theme toggles), and a lost context cannot compile shaders again. */
   dispose(): void {
     const gl = this.gl;
-    for (const t of this.chain) {
-      gl.deleteFramebuffer(t.fb);
-      gl.deleteTexture(t.tex);
-    }
-    this.chain = [];
-    this.chainKey = "";
+    this.clearChain();
     gl.deleteTexture(this.heights);
+    gl.deleteTexture(this.solidTex);
     if (this.source) gl.deleteTexture(this.source);
     this.source = null;
     this.blurred = null;
@@ -798,7 +904,8 @@ export function LiquidGlassCanvas(props: {
   frostRef.current = frost;
   const activeCb = useRef(onActiveChange);
   activeCb.current = onActiveChange;
-  const redraw = useRef<((music?: boolean) => void) | null>(null);
+  const redraw = useRef<((paced?: boolean) => void) | null>(null);
+  const kickPull = useRef<(() => void) | null>(null);
   // Bumped when the browser gives back a lost WebGL context: the renderer is rebuilt from scratch.
   const [generation, setGeneration] = useState(0);
 
@@ -825,24 +932,25 @@ export function LiquidGlassCanvas(props: {
     let fetched = -1;
     let hasFrame = false;
     let raf = 0;
-    let musicOnly = false;
+    let paceTimer = 0;
+    let paced60 = false;
     let nextFrame = 0;
     let lum = -1;
     let easedAt = 0;
     let lumCss = "";
     let ink = -1;
-    let boostCss = "";
+    let inkAttr = "";
     const amb = [1, 1, 1, 1, 1, 1, 1, 1, 1];
     let ambMix = 0;
     let tintMix = 0;
 
     const host = canvas.parentElement;
     const mirrorLuminance = () => {
-      // 0 = white foreground, 1 = dark ink (index.css mixes the text / icon colours with it).
-      const boost = ink.toFixed(3);
-      if (host && boost !== boostCss) {
-        boostCss = boost;
-        host.style.setProperty("--glass-contrast-boost", boost);
+      // Discrete light/dark foreground switch transitioned by CSS (avoids 165 Hz JS style recalc + SVG filter storms).
+      const nextInk = ink >= 0.5 ? "dark" : "light";
+      if (host && nextInk !== inkAttr) {
+        inkAttr = nextInk;
+        host.dataset.glassInk = nextInk;
       }
       const css = lum.toFixed(2);
       if (!host || css === lumCss) return;
@@ -854,12 +962,19 @@ export function LiquidGlassCanvas(props: {
     const draw = (now: number) => {
       raf = 0;
       if (disposed || lost || hidden.current) return;
-      // Cap music-only composites at 60 Hz. Hover and desktop changes can preempt.
-      if (musicOnly && now + 0.5 < nextFrame) {
-        scheduleDraw(true);
+      // Cap music-wave and ambient/luminance easing composites at 60 Hz using a timer sleep instead
+      // of spinning Chromium's BeginMainFrame at 165 Hz on skipped ticks.
+      if (paced60 && now + 0.5 < nextFrame) {
+        const delay = Math.max(1, Math.floor(nextFrame - now - 2));
+        if (!paceTimer) {
+          paceTimer = window.setTimeout(() => {
+            paceTimer = 0;
+            scheduleDraw(true);
+          }, delay);
+        }
         return;
       }
-      nextFrame = (musicOnly && now - nextFrame < 16 ? nextFrame : now) + 1000 / 60;
+      nextFrame = (paced60 && now - nextFrame < 16 ? nextFrame : now) + 1000 / 60;
       // More diffusion over bright backdrops (from the eased luminance), in 0.1 steps so the cached
       // blur pyramid is rebuilt at most ~10 times while the luminance eases.
       const frost = brightDiffusion(frostRef.current, lum < 0 ? 0 : Math.round(10 * smoothstep(0.4, 0.8, lum)) / 10);
@@ -871,8 +986,7 @@ export function LiquidGlassCanvas(props: {
         const target = renderer.luminance;
         const k = 1 - Math.exp(-dt / LUM_TAU);
         lum = lum < 0 ? target : lum + (target - lum) * k;
-        const inkGoal = inkTarget(renderer.relLuminance, ink);
-        ink = ink < 0 ? inkGoal : ink + (inkGoal - ink) * k;
+        ink = inkTarget(renderer.relLuminance, ink);
         // Ambient colour: glides between tracks; appears / fades out through the mix.
         const goal = ambientRef.current;
         const a = 1 - Math.exp(-dt / AMBIENT_TAU);
@@ -884,11 +998,13 @@ export function LiquidGlassCanvas(props: {
         const moving = renderer.waves.step(now, dt, wavesRef.current);
         ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000);
         mirrorLuminance();
-        // Keep easing (composite-only frames, ~1 s at most).
+        // Keep easing (composite-only frames, 60 Hz capped; CSS handles ink transition).
         const easing =
-          Math.abs(target - lum) > 0.004 ||
-          Math.abs(inkGoal - ink) > 0.002 || Math.abs((goal ? 1 : 0) - ambMix) > 0.004 || Math.abs(tintGoal - tintMix) > 0.004 || (goal !== null && goal.some((v, i) => Math.abs(v - amb[i]) > 0.004));
-        if (easing || moving) scheduleDraw(!easing);
+          Math.abs(target - lum) > 0.005 ||
+          Math.abs((goal ? 1 : 0) - ambMix) > 0.005 ||
+          Math.abs(tintGoal - tintMix) > 0.005 ||
+          (goal !== null && goal.some((v, i) => Math.abs(v - amb[i]) > 0.005));
+        if (easing || moving) scheduleDraw(true);
         else easedAt = 0;
       }
       if (ok !== hasFrame) {
@@ -898,17 +1014,23 @@ export function LiquidGlassCanvas(props: {
         activeCb.current(ok);
       }
     };
-    const scheduleDraw = (music = false) => {
+    const scheduleDraw = (paced = false) => {
       if (disposed || lost || hidden.current) return;
+      if (!paced && paceTimer) {
+        window.clearTimeout(paceTimer);
+        paceTimer = 0;
+      }
       if (!raf) {
-        musicOnly = music;
+        paced60 = paced;
         raf = requestAnimationFrame(draw);
-      } else if (!music) musicOnly = false;
+      } else if (!paced) {
+        paced60 = false;
+      }
     };
     redraw.current = scheduleDraw;
 
     const pull = async () => {
-      if (inflight || disposed || wanted === fetched) return;
+      if (inflight || disposed || hidden.current || wanted === fetched) return;
       inflight = true;
       const seq = wanted;
       try {
@@ -916,9 +1038,13 @@ export function LiquidGlassCanvas(props: {
         if (resp.status === 200) {
           const w = Number(resp.headers.get("X-Width"));
           const h = Number(resp.headers.get("X-Height"));
+          const lumHdr = resp.headers.get("X-Lum");
+          const relHdr = resp.headers.get("X-Rel-Lum");
+          const lumVal = lumHdr !== null ? Number(lumHdr) : undefined;
+          const relVal = relHdr !== null ? Number(relHdr) : undefined;
           const buf = new Uint8Array(await resp.arrayBuffer());
           if (w > 0 && h > 0 && buf.length === w * h * 4 && !disposed && !lost) {
-            renderer.upload(w, h, buf, parseInner(resp.headers.get("X-Inner"), w, h));
+            renderer.upload(w, h, buf, parseInner(resp.headers.get("X-Inner"), w, h), lumVal, relVal);
             scheduleDraw();
           }
         }
@@ -928,9 +1054,10 @@ export function LiquidGlassCanvas(props: {
         console.warn("[lucent] glass frame fetch failed", err);
       } finally {
         inflight = false;
-        if (wanted !== fetched) void pull();
+        if (wanted !== fetched && !hidden.current) void pull();
       }
     };
+    kickPull.current = () => void pull();
 
     // Device-pixel layout size: unlike getBoundingClientRect it ignores the pill's slide-away scale (0.94), which
     // left the buffer under-resolved after a reveal, and it also fires when the dock moves to a screen of another scale.
@@ -944,7 +1071,11 @@ export function LiquidGlassCanvas(props: {
         canvas.height = h;
         // Resizing clears the buffer: repaint before this frame is shown (an rAF draw left the bar transparent for one).
         if (raf) cancelAnimationFrame(raf);
-        musicOnly = false;
+        if (paceTimer) {
+          window.clearTimeout(paceTimer);
+          paceTimer = 0;
+        }
+        paced60 = false;
         draw(performance.now());
       }
     };
@@ -961,7 +1092,9 @@ export function LiquidGlassCanvas(props: {
       e.preventDefault();
       lost = true;
       if (raf) cancelAnimationFrame(raf);
+      if (paceTimer) window.clearTimeout(paceTimer);
       raf = 0;
+      paceTimer = 0;
       if (hasFrame) {
         hasFrame = false;
         activeCb.current(false);
@@ -977,17 +1110,18 @@ export function LiquidGlassCanvas(props: {
       ? () => undefined
       : subscribe("glass:frame", (seq) => {
           wanted = seq;
-          void pull();
+          if (!hidden.current) void pull();
         });
     // Pick up a frame captured before this component mounted.
     if (!solidRef.current) {
       wanted = Number.MAX_SAFE_INTEGER;
-      void pull();
+      if (!hidden.current) void pull();
     }
 
     return () => {
       disposed = true;
       redraw.current = null;
+      kickPull.current = null;
       rendererRef.current = null;
       off();
       offHover();
@@ -995,35 +1129,33 @@ export function LiquidGlassCanvas(props: {
       canvas.removeEventListener("webglcontextlost", onLost);
       canvas.removeEventListener("webglcontextrestored", onRestored);
       if (raf) cancelAnimationFrame(raf);
+      if (paceTimer) window.clearTimeout(paceTimer);
       // A lost context's objects are already gone (deleting them on the restored one only warns).
       if (!lost) renderer.dispose();
       host?.style.removeProperty("--lb-glass-lum");
-      host?.style.removeProperty("--glass-contrast-boost");
-      if (host) delete host.dataset.glassBright;
+      if (host) {
+        delete host.dataset.glassBright;
+        delete host.dataset.glassInk;
+      }
       activeCb.current(false);
     };
   }, [generation]);
 
-  // Solid source: a small flat frame of the theme's surface colour (BGRA, like the capture).
+  // Solid source: zero-FBO 1x1 colour texture (skips Kawase pyramid + Gaussian blur on solid themes and extra docks).
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     // Keep listening for capture frames. The first real upload replaces this provisional surface.
     if (!solid && (!props.fallback || renderer.luminance >= 0)) return;
     const [r, g, b] = cssRgb(solid ?? "#16161a");
-    renderer.body = [r, g, b];
-    const w = 32;
-    const h = 16;
-    const px = new Uint8Array(w * h * 4);
-    for (let i = 0; i < px.length; i += 4) {
-      px[i] = Math.round(b * 255);
-      px[i + 1] = Math.round(g * 255);
-      px[i + 2] = Math.round(r * 255);
-      px[i + 3] = 255;
-    }
-    renderer.upload(w, h, px, [0, 0, w, h]);
+    renderer.setSolid(r, g, b);
     redraw.current?.();
   }, [solid, generation, props.fallback]);
+
+  // Resume fetching any desktop frame that arrived while auto-hidden.
+  useEffect(() => {
+    if (!props.hidden && !solid) kickPull.current?.();
+  }, [props.hidden, solid]);
 
   useEffect(() => {
     if (!props.waves) return;

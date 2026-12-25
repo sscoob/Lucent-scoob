@@ -11,9 +11,23 @@ import { ipc, subscribe, type HitRect } from "./ipc";
 const elements = new Set<HTMLElement>();
 const holdElements = new Set<HTMLElement>();
 let captureCount = 0;
-let lastSent = "";
+let lastRects: HitRect[] = [];
+let lastCapture = false;
+let lastHold = false;
+let lastCssWidth = -1;
+let hasSent = false;
 let frame = 0;
 let started = false;
+
+function sameRects(a: HitRect[], b: HitRect[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x[0] !== y[0] || x[1] !== y[1] || x[2] !== y[2] || x[3] !== y[3]) return false;
+  }
+  return true;
+}
 
 function flush(): void {
   frame = 0;
@@ -32,13 +46,24 @@ function flush(): void {
   // frame's file picker did) and would keep an auto-hiding dock shown forever.
   const textInput = active instanceof HTMLInputElement && !["file", "checkbox", "radio", "button", "submit", "range", "color"].includes(active.type);
   const typing = document.hasFocus() && (textInput || active instanceof HTMLTextAreaElement);
-  const hold = capture || typing || [...holdElements].some((el) => el.isConnected);
+  let hold = capture || typing;
+  if (!hold) {
+    for (const el of holdElements) {
+      if (el.isConnected) {
+        hold = true;
+        break;
+      }
+    }
+  }
   const cssWidth = window.innerWidth;
-  const key = JSON.stringify([rects, capture, hold, cssWidth]);
-  if (key === lastSent) return;
-  lastSent = key;
+  if (hasSent && capture === lastCapture && hold === lastHold && cssWidth === lastCssWidth && sameRects(rects, lastRects)) return;
+  hasSent = true;
+  lastRects = rects;
+  lastCapture = capture;
+  lastHold = hold;
+  lastCssWidth = cssWidth;
   void ipc.setHitRegions(rects, capture, hold, cssWidth).catch(() => {
-    lastSent = "";
+    hasSent = false;
   });
 }
 
@@ -49,10 +74,11 @@ export function scheduleHitFlush(): void {
 function ensureStarted(): void {
   if (started) return;
   started = true;
-  // Catch CSS transitions / layout shifts that no observer reports.
-  // Not while the dock is slid away (DataHub sets data-hidden): nothing is interactive then.
-  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 250);
+  // Event-driven updates + 1 s safety net while visible (down from 250 ms forever).
+  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 1000);
   window.addEventListener("resize", scheduleHitFlush);
+  window.addEventListener("transitionend", scheduleHitFlush);
+  window.addEventListener("animationend", scheduleHitFlush);
   window.addEventListener("focusin", scheduleHitFlush);
   window.addEventListener("focusout", scheduleHitFlush);
   window.addEventListener("blur", scheduleHitFlush);
@@ -62,6 +88,7 @@ function ensureStarted(): void {
   subscribe("dock:release-holds", (target) => {
     if (target === label) window.dispatchEvent(new Event("blur"));
   });
+  subscribe("dock:layout", scheduleHitFlush);
 }
 
 /** `hold`: while registered, the element keeps an auto-hiding dock shown (flyouts, previews). */

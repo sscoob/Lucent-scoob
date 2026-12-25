@@ -332,22 +332,24 @@ fn expand_known_folder(path: &str) -> String {
 }
 
 /// Windows 11's `NotifyIconSettings` when it has entries, else Windows 10's `IconStreams`.
-fn read_entries() -> Vec<Entry> {
-    let entries = read_notify_settings();
+/// Filters against `running` before reading binary `IconSnapshot` blobs from the registry.
+fn read_entries(running: &HashSet<&str>) -> Vec<Entry> {
+    let entries = read_notify_settings(running);
     if !entries.is_empty() {
         return entries;
     }
     let blob = reg_value(HKEY_CURRENT_USER, STREAMS_KEY, "IconStreams", RRF_RT_REG_BINARY).unwrap_or_default();
     parse_icon_streams(&blob)
         .into_iter()
-        .map(|(raw, promoted)| {
+        .filter_map(|(raw, promoted)| {
             let exe = expand_known_folder(&raw);
-            Entry { id: format!("is:{}", exe.to_ascii_lowercase()), exe, tooltip: String::new(), promoted, snapshot: None }
+            let lower = exe.to_ascii_lowercase();
+            running.contains(lower.as_str()).then_some(Entry { id: format!("is:{lower}"), exe, tooltip: String::new(), promoted, snapshot: None })
         })
         .collect()
 }
 
-fn read_notify_settings() -> Vec<Entry> {
+fn read_notify_settings(running: &HashSet<&str>) -> Vec<Entry> {
     let mut out = Vec::new();
     let wkey = wide(SETTINGS_KEY);
     let mut key = HKEY::default();
@@ -364,17 +366,31 @@ fn read_notify_settings() -> Vec<Entry> {
         index += 1;
         let id = from_wide(&name[..len as usize]);
         let Some(raw_exe) = reg_string(key, &id, "ExecutablePath") else { continue };
+        let exe = expand_known_folder(&raw_exe);
+        let lower = exe.to_ascii_lowercase();
+        // Skip historical uninstalled/closed apps before reading IsPromoted / IconSnapshot blobs.
+        if !running.contains(lower.as_str()) {
+            continue;
+        }
         let promoted = reg_value(key, &id, "IsPromoted", RRF_RT_REG_DWORD)
             .map(|b| b.first().copied().unwrap_or(0) != 0)
             .unwrap_or(false);
-        let snapshot = reg_value(key, &id, "IconSnapshot", RRF_RT_REG_BINARY).filter(|b| b.starts_with(&[0x89, b'P', b'N', b'G']));
         let tooltip = reg_string(key, &id, "InitialTooltip").unwrap_or_default();
-        out.push(Entry { id, exe: expand_known_folder(&raw_exe), tooltip, promoted, snapshot });
+        out.push(Entry { id, exe, tooltip, promoted, snapshot: None });
     }
     unsafe {
         let _ = RegCloseKey(key);
     }
     out
+}
+
+/// Lazy registry fallback for `IconSnapshot` only when live/exe/window icons all failed.
+fn read_icon_snapshot(id: &str) -> Option<Vec<u8>> {
+    if id.starts_with("is:") {
+        return None;
+    }
+    let sub = format!(r"{SETTINGS_KEY}\{id}");
+    reg_value(HKEY_CURRENT_USER, &sub, "IconSnapshot", RRF_RT_REG_BINARY).filter(|b| b.starts_with(&[0x89, b'P', b'N', b'G']))
 }
 
 /// (pid, lower-cased image path) of every process we can query.
@@ -457,7 +473,7 @@ fn remember_name(exe: &str, name: &str) {
 fn live_entries(procs: &[(u32, String)]) -> Vec<Entry> {
     let running: HashSet<&str> = procs.iter().map(|(_, p)| p.as_str()).collect();
     let mut seen = HashSet::new();
-    read_entries()
+    read_entries(&running)
         .into_iter()
         .filter(|e| {
             let lower = e.exe.to_ascii_lowercase();
@@ -478,12 +494,19 @@ fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
         .find_map(|w| apps_enum::icon_data_url(&format!("hwnd:{}", w.hwnd.0 as isize)))
 }
 
+fn tray_ui_exposed() -> bool {
+    let tray_visible = super::taskbar::primary().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+    tray_visible || overflow_window().is_some()
+}
+
 pub fn list() -> Vec<TrayIcon> {
     let procs = running();
     let entries = live_entries(&procs);
-    // Live UIA names when Windows already exposes the tray (never revealed for this).
-    if let Ok(Some((names, complete))) = on_uia_thread(exposed_tray_names) {
-        reconcile(&entries, &names, complete);
+    // Only spawn the UIA thread when Windows actually exposes the taskbar tray or overflow flyout.
+    if tray_ui_exposed() {
+        if let Ok(Some((names, complete))) = on_uia_thread(exposed_tray_names) {
+            reconcile(&entries, &names, complete);
+        }
     }
     let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
     let own = own_exe();
@@ -504,7 +527,7 @@ pub fn list() -> Vec<TrayIcon> {
         let icon_png = tray_host::icon_of(&lower)
             .or_else(|| apps_enum::icon_data_url(&e.exe))
             .or_else(|| window_icon_of(&pids(&lower)))
-            .or_else(|| e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))));
+            .or_else(|| e.snapshot.or_else(|| read_icon_snapshot(&e.id)).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))));
         out.push(TrayIcon { id: e.id, name: clean_name(&name), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu: tray_host::clickable(&lower) });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).

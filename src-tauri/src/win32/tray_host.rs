@@ -37,7 +37,7 @@ use windows::core::{BOOL, w};
 use super::{apps_enum, taskbar};
 
 /// Back above Explorer's taskbar within this long when Windows raised it.
-const TICK_MS: u32 = 250;
+const TICK_MS: u32 = 1500;
 const FORWARD_TIMEOUT_MS: u32 = 3000;
 const NOTIFY_MAGIC: u32 = 0x3475_3423;
 const NIM_ADD: u32 = 0;

@@ -1,18 +1,7 @@
 // Every user-facing string. English is the source of truth for the key set; French lives here, the
-// other eleven languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
+// other twelve languages in ./locales/<lang>.ts (lazy-loaded on demand so English/French windows do not
+// parse ~790 KB of unused locale objects into V8). Every dictionary is typed against `en`, so a missing or
 // misspelled key is a compile error; `cargo test --lib i18n` also checks empty values and placeholders.
-import { es } from "./locales/es";
-import { de } from "./locales/de";
-import { tr } from "./locales/tr";
-import { ar } from "./locales/ar";
-import { ja } from "./locales/ja";
-import { pt } from "./locales/pt";
-import { it } from "./locales/it";
-import { ru } from "./locales/ru";
-import { ko } from "./locales/ko";
-import { zh } from "./locales/zh";
-import { nl } from "./locales/nl";
-import { fa } from "./locales/fa";
 
 // Placeholders use `{name}` and are filled by `translate()` in ./index.tsx.
 // Backend-side strings (tray menu, native toasts) live in src-tauri/src/i18n.rs.
@@ -2106,4 +2095,49 @@ const fr: Dictionary = {
   "island.usbRemoved": "Clé USB retirée",
 };
 
-export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, fa };
+export const TRANSLATIONS: Partial<Record<Lang, Dictionary>> & { en: Dictionary; fr: Dictionary } = { en, fr };
+
+type LazyLang = Exclude<Lang, "en" | "fr">;
+
+const LOCALE_LOADERS: Record<LazyLang, () => Promise<Dictionary>> = {
+  es: () => import("./locales/es").then((m) => m.es),
+  de: () => import("./locales/de").then((m) => m.de),
+  tr: () => import("./locales/tr").then((m) => m.tr),
+  ar: () => import("./locales/ar").then((m) => m.ar),
+  ja: () => import("./locales/ja").then((m) => m.ja),
+  pt: () => import("./locales/pt").then((m) => m.pt),
+  it: () => import("./locales/it").then((m) => m.it),
+  ru: () => import("./locales/ru").then((m) => m.ru),
+  ko: () => import("./locales/ko").then((m) => m.ko),
+  zh: () => import("./locales/zh").then((m) => m.zh),
+  nl: () => import("./locales/nl").then((m) => m.nl),
+  fa: () => import("./locales/fa").then((m) => m.fa),
+};
+
+const localePromises = new Map<Lang, Promise<void>>();
+const localeListeners = new Set<() => void>();
+
+export function onLocaleLoaded(listener: () => void): () => void {
+  localeListeners.add(listener);
+  return () => localeListeners.delete(listener);
+}
+
+export function loadLocale(lang: Lang): Promise<void> {
+  if (TRANSLATIONS[lang]) return Promise.resolve();
+  let p = localePromises.get(lang);
+  if (!p) {
+    const loader = LOCALE_LOADERS[lang as LazyLang];
+    if (!loader) return Promise.resolve();
+    p = loader()
+      .then((dict) => {
+        TRANSLATIONS[lang] = dict;
+        for (const l of localeListeners) l();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        localePromises.delete(lang);
+      });
+    localePromises.set(lang, p);
+  }
+  return p;
+}

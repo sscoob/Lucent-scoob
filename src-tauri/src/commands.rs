@@ -209,8 +209,8 @@ pub fn toast_take_pending() -> Vec<serde_json::Value> {
 
 /// The calling window shows live telemetry, or stopped showing it (`telemetry::set_demand`).
 #[tauri::command]
-pub fn set_telemetry_demand(window: WebviewWindow, wanted: bool) {
-    telemetry::set_demand(window.label(), wanted);
+pub fn set_telemetry_demand(window: WebviewWindow, wanted: bool, caps: Option<u32>) {
+    telemetry::set_demand(window.label(), wanted, caps);
 }
 
 /// The last toast faded: the toast window and its renderer go away.
@@ -641,6 +641,7 @@ pub async fn media_open_source() -> Result<String, String> {
 
 #[tauri::command]
 pub fn get_screen_time(state: State<'_, AppState>, day: Option<String>) -> Result<ScreenTimeDay, String> {
+    crate::win32::screen_time::flush_now(&state.db);
     let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     state.db.screen_time_day(&day).map_err(|e| e.to_string())
 }

@@ -45,51 +45,85 @@ import {
   Layers,
   Inbox,
 } from "lucide-react";
+import { lazy, type ComponentType } from "react";
 import type { I18n } from "../i18n";
 import { smartFilter } from "../lib/smartSearch";
-import type { Capability, LayoutItem, Span, WidgetCategory, WidgetDefinition } from "../types/lucent";
-import { ChatGptWidget, ClaudeWidget, DeepSeekWidget, GeminiWidget, GlmWidget, GrokWidget } from "./AiUsageWidgets";
-import { CalendarWidget } from "./CalendarWidget";
-import { ApiCounterWidget, GithubWidget, LeetcodeWidget } from "./DevWidgets";
-import { MediaController } from "./MediaController";
-import { PinnedRunningApps } from "./PinnedRunningApps";
-import { DataFastWidget, DodoWidget, PolarWidget, StripeWidget } from "./RevenueWidgets";
-import { ScreenTimeWidget } from "./ScreenTimeWidget";
-import { GmailWidget, InstagramWidget, TikTokWidget, XWidget, YouTubeWidget } from "./SocialMailWidgets";
-import {
-  BatteryWidget,
-  CpuWidget,
-  GpuWidget,
-  TopCpuWidget,
-  TopRamWidget,
-  KeyboardLayoutWidget,
-  NetworkWidget,
-  QuickTogglesWidget,
-  RamWidget,
-  StorageWidget,
-  TempWidget,
-} from "./SystemWidgets";
-import {
-  ClockWidget,
-  PomodoroWidget,
-  QuickFoldersWidget,
-  QuickNotesWidget,
-  StopwatchWidget,
-  TodosWidget,
-  WorldClocksWidget,
-} from "./UtilityWidgets";
-import { WeatherWidget } from "./WeatherWidget";
-import { PrayerTimesWidget } from "./PrayerTimesWidget";
-import { SearchWidget } from "./SearchWidget";
-import { VolumeWidget } from "./VolumeWidget";
-import { HiddenTrayButton } from "./HiddenTrayButton";
-import { BrightnessWidget } from "./BrightnessWidget";
-import { ClipboardWidget } from "./ClipboardWidget";
-import { MicrophoneWidget, RecentFilesWidget } from "./ActivityWidgets";
-import { DayTimelineWidget, SunWidget } from "./DayWidgets";
-import { MediaFrameWidget } from "./MediaFrameWidget";
-import { UsbEjectWidget } from "./UsbEjectWidget";
-import { DesktopsWidget, ShelfWidget } from "./WorkspaceWidgets";
+import type { Capability, LayoutItem, Span, WidgetCategory, WidgetDefinition, WidgetProps } from "../types/lucent";
+
+type WidgetComponent = ComponentType<WidgetProps>;
+
+function lazyWidget<M extends Record<string, unknown>, K extends keyof M>(
+  load: () => Promise<M>,
+  key: K,
+): WidgetComponent {
+  return lazy(() => load().then((m) => ({ default: m[key] as WidgetComponent })));
+}
+
+const loadAi = () => import("./AiUsageWidgets");
+const loadDev = () => import("./DevWidgets");
+const loadRevenue = () => import("./RevenueWidgets");
+const loadSocial = () => import("./SocialMailWidgets");
+const loadSystem = () => import("./SystemWidgets");
+const loadUtility = () => import("./UtilityWidgets");
+const loadActivity = () => import("./ActivityWidgets");
+const loadDay = () => import("./DayWidgets");
+const loadWorkspace = () => import("./WorkspaceWidgets");
+
+const ChatGptWidget = lazyWidget(loadAi, "ChatGptWidget");
+const ClaudeWidget = lazyWidget(loadAi, "ClaudeWidget");
+const DeepSeekWidget = lazyWidget(loadAi, "DeepSeekWidget");
+const GeminiWidget = lazyWidget(loadAi, "GeminiWidget");
+const GlmWidget = lazyWidget(loadAi, "GlmWidget");
+const GrokWidget = lazyWidget(loadAi, "GrokWidget");
+const CalendarWidget = lazyWidget(() => import("./CalendarWidget"), "CalendarWidget");
+const ApiCounterWidget = lazyWidget(loadDev, "ApiCounterWidget");
+const GithubWidget = lazyWidget(loadDev, "GithubWidget");
+const LeetcodeWidget = lazyWidget(loadDev, "LeetcodeWidget");
+const MediaController = lazyWidget(() => import("./MediaController"), "MediaController");
+const PinnedRunningApps = lazyWidget(() => import("./PinnedRunningApps"), "PinnedRunningApps");
+const DataFastWidget = lazyWidget(loadRevenue, "DataFastWidget");
+const DodoWidget = lazyWidget(loadRevenue, "DodoWidget");
+const PolarWidget = lazyWidget(loadRevenue, "PolarWidget");
+const StripeWidget = lazyWidget(loadRevenue, "StripeWidget");
+const ScreenTimeWidget = lazyWidget(() => import("./ScreenTimeWidget"), "ScreenTimeWidget");
+const GmailWidget = lazyWidget(loadSocial, "GmailWidget");
+const InstagramWidget = lazyWidget(loadSocial, "InstagramWidget");
+const TikTokWidget = lazyWidget(loadSocial, "TikTokWidget");
+const XWidget = lazyWidget(loadSocial, "XWidget");
+const YouTubeWidget = lazyWidget(loadSocial, "YouTubeWidget");
+const BatteryWidget = lazyWidget(loadSystem, "BatteryWidget");
+const CpuWidget = lazyWidget(loadSystem, "CpuWidget");
+const GpuWidget = lazyWidget(loadSystem, "GpuWidget");
+const TopCpuWidget = lazyWidget(loadSystem, "TopCpuWidget");
+const TopRamWidget = lazyWidget(loadSystem, "TopRamWidget");
+const KeyboardLayoutWidget = lazyWidget(loadSystem, "KeyboardLayoutWidget");
+const NetworkWidget = lazyWidget(loadSystem, "NetworkWidget");
+const QuickTogglesWidget = lazyWidget(loadSystem, "QuickTogglesWidget");
+const RamWidget = lazyWidget(loadSystem, "RamWidget");
+const StorageWidget = lazyWidget(loadSystem, "StorageWidget");
+const TempWidget = lazyWidget(loadSystem, "TempWidget");
+const ClockWidget = lazyWidget(loadUtility, "ClockWidget");
+const PomodoroWidget = lazyWidget(loadUtility, "PomodoroWidget");
+const QuickFoldersWidget = lazyWidget(loadUtility, "QuickFoldersWidget");
+const QuickNotesWidget = lazyWidget(loadUtility, "QuickNotesWidget");
+const StopwatchWidget = lazyWidget(loadUtility, "StopwatchWidget");
+const TodosWidget = lazyWidget(loadUtility, "TodosWidget");
+const WorldClocksWidget = lazyWidget(loadUtility, "WorldClocksWidget");
+const WeatherWidget = lazyWidget(() => import("./WeatherWidget"), "WeatherWidget");
+const PrayerTimesWidget = lazyWidget(() => import("./PrayerTimesWidget"), "PrayerTimesWidget");
+const SearchWidget = lazyWidget(() => import("./SearchWidget"), "SearchWidget");
+const VolumeWidget = lazyWidget(() => import("./VolumeWidget"), "VolumeWidget");
+const HiddenTrayButton = lazyWidget(() => import("./HiddenTrayButton"), "HiddenTrayButton");
+const BrightnessWidget = lazyWidget(() => import("./BrightnessWidget"), "BrightnessWidget");
+const ClipboardWidget = lazyWidget(() => import("./ClipboardWidget"), "ClipboardWidget");
+const MicrophoneWidget = lazyWidget(loadActivity, "MicrophoneWidget");
+const RecentFilesWidget = lazyWidget(loadActivity, "RecentFilesWidget");
+const DayTimelineWidget = lazyWidget(loadDay, "DayTimelineWidget");
+const SunWidget = lazyWidget(loadDay, "SunWidget");
+const MediaFrameWidget = lazyWidget(() => import("./MediaFrameWidget"), "MediaFrameWidget");
+const UsbEjectWidget = lazyWidget(() => import("./UsbEjectWidget"), "UsbEjectWidget");
+const DesktopsWidget = lazyWidget(loadWorkspace, "DesktopsWidget");
+const ShelfWidget = lazyWidget(loadWorkspace, "ShelfWidget");
 
 const S1: Span[] = ["1x1"];
 const S12: Span[] = ["1x1", "2x1"];

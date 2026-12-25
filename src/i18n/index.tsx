@@ -4,8 +4,8 @@
 // * Non-React code (formatters, the AutomationEngine) calls `t()` / `getLang()`, which follow the
 //   active language set by the DataHub whenever settings arrive.
 
-import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { DEFAULT_LANG, LANGUAGES, TRANSLATIONS, type Lang, type TranslationKey } from "./translations";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { DEFAULT_LANG, LANGUAGES, TRANSLATIONS, loadLocale, onLocaleLoaded, type Lang, type TranslationKey } from "./translations";
 
 export { DEFAULT_LANG, LANGUAGES, type Lang, type TranslationKey };
 
@@ -22,6 +22,7 @@ export function normalizeLang(value: unknown): Lang {
 
 export function setActiveLang(lang: Lang): void {
   activeLang = lang;
+  if (!TRANSLATIONS[lang]) void loadLocale(lang);
   if (typeof document !== "undefined") {
     document.documentElement.lang = lang;
     // Arabic reads right to left: the whole UI mirrors (flex rows, text, logical CSS properties).
@@ -43,7 +44,7 @@ export function getLocale(): string {
 }
 
 export function translate(lang: Lang, key: TranslationKey, params?: Params): string {
-  const template = TRANSLATIONS[lang][key] ?? TRANSLATIONS.en[key] ?? key;
+  const template = TRANSLATIONS[lang]?.[key] ?? TRANSLATIONS.en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) => (name in params ? String(params[name]) : match));
 }
@@ -78,9 +79,18 @@ function makeI18n(lang: Lang): I18n {
 const I18nContext = createContext<I18n>(makeI18n(DEFAULT_LANG));
 
 export function I18nProvider(props: { lang: Lang; children: ReactNode }) {
+  const [loadedTick, setLoadedTick] = useState(0);
   // Formatters read the active language during this very render pass.
   setActiveLang(props.lang);
-  const value = useMemo(() => makeI18n(props.lang), [props.lang]);
+  useEffect(() => {
+    if (TRANSLATIONS[props.lang]) return;
+    const off = onLocaleLoaded(() => {
+      if (TRANSLATIONS[props.lang]) setLoadedTick((n) => n + 1);
+    });
+    void loadLocale(props.lang);
+    return off;
+  }, [props.lang]);
+  const value = useMemo(() => makeI18n(props.lang), [props.lang, loadedTick]);
   return <I18nContext.Provider value={value}>{props.children}</I18nContext.Provider>;
 }
 

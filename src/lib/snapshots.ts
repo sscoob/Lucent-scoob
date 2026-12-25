@@ -29,3 +29,29 @@ export function pollSnapshot<T>(read: () => Promise<T>, accept: (value: T) => vo
   };
   return { load, invalidate: () => { revision++; } };
 }
+
+/** Serialize settings mutations, apply optimistic/resolved values, and roll back on write failure. */
+export function createSettingsPatcher<S>(
+  read: () => S | Promise<S>,
+  write: (next: S) => Promise<S>,
+  apply: (settings: S) => void,
+) {
+  let queue: Promise<unknown> = Promise.resolve();
+  return (mutate: (current: S) => S): Promise<S> => {
+    const run = queue.then(async () => {
+      const prev = await read();
+      const next = mutate(structuredClone(prev));
+      apply(next);
+      try {
+        const saved = await write(next);
+        apply(saved);
+        return saved;
+      } catch (error) {
+        apply(prev);
+        throw error;
+      }
+    });
+    queue = run.catch(() => undefined);
+    return run;
+  };
+}

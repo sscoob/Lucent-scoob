@@ -19,7 +19,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { LiquidGlassCanvas } from "./LiquidGlassCanvas";
 import { WindowsButton } from "./SystemMenu";
@@ -29,19 +29,29 @@ import { createPortal } from "react-dom";
 import { getHub, useHub } from "../engine/DataHub";
 import { APP_ICON_THEMES, GLASS_TINTS, SIZE_ORDER, SIZES, THEMES, THEME_ORDER, concentric, frostPreset } from "../engine/ThemeEngine";
 import { LANGUAGES, useI18n } from "../i18n";
-import { pushDragCapture, useHitRegion } from "../lib/hitRegions";
+import { pushDragCapture, registerHitElement, useHitRegion } from "../lib/hitRegions";
 import { GLASS_BULGE, MAG_HEADROOM, attachMagnifier } from "../lib/magnify";
 import { patchSettings, useSettings } from "../lib/hooks";
 import { broadcast, ipc, isExtraDock, subscribe, type HitRect } from "../lib/ipc";
-import { forgetMiniPlayerSpot, setMiniPlayerSpot } from "../widgets/MediaController";
+import { forgetMiniPlayerSpot, setMiniPlayerSpot } from "../lib/miniPlayer";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CREST_PX } from "../lib/ambient";
 import { useAmbientColors } from "../lib/useAmbient";
 import { getWidget, sanitizeLayout, widgetName } from "../widgets/WidgetRegistry";
-import { SearchWidget } from "../widgets/SearchWidget";
-import type { LayoutItem, Span } from "../types/lucent";
+import type { LayoutItem, Span, WidgetDefinition } from "../types/lucent";
 import { scrollDestination } from "../lib/dockApps";
 import { isRtl } from "../lib/rtl";
+
+const SearchWidget = lazy(() => import("../widgets/SearchWidget").then((m) => ({ default: m.SearchWidget })));
+
+const DockWidgetTile = memo(function DockWidgetTile({ def, item, span }: { def: WidgetDefinition; item: LayoutItem; span: Span }) {
+  const Component = def.component;
+  return (
+    <WidgetBoundary span={span}>
+      <Component instance={item} span={span} />
+    </WidgetBoundary>
+  );
+});
 
 const SPRING = "transform 280ms cubic-bezier(0.2, 0.9, 0.3, 1.15)";
 
@@ -192,10 +202,27 @@ export function DockContainer() {
     [],
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  // Magnification: label pill + a hit region that also covers the headroom while icons are grown.
+  // Magnification: label pill + imperative headroom hit region (zero React re-renders on hover).
   const magLabelRef = useRef<HTMLDivElement | null>(null);
   const headroomRef = useRef<HTMLDivElement | null>(null);
-  const [magnifying, setMagnifying] = useState(false);
+  const headroomActive = useRef(false);
+  const headroomRelease = useRef<(() => void) | null>(null);
+  const syncHeadroom = useCallback(() => {
+    const want = headroomActive.current && !getHub().fullscreen;
+    if (want && !headroomRelease.current && headroomRef.current) {
+      headroomRelease.current = registerHitElement(headroomRef.current, false);
+    } else if (!want && headroomRelease.current) {
+      headroomRelease.current();
+      headroomRelease.current = null;
+    }
+  }, []);
+  useEffect(() => {
+    syncHeadroom();
+  }, [fullscreen, syncHeadroom]);
+  useEffect(() => () => {
+    headroomRelease.current?.();
+    headroomRelease.current = null;
+  }, []);
   const [playerUp, setPlayerUp] = useState(false);
   useEffect(() => subscribe("miniplayer:ready", () => setPlayerUp(true)), []);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
@@ -214,7 +241,6 @@ export function DockContainer() {
   const scrollAnim = useRef(0);
 
   useHitRegion(pillRef, !fullscreen);
-  useHitRegion(headroomRef, !fullscreen && magnifying);
 
   const theme = THEMES[settings?.theme ?? "liquid-glass"] ?? THEMES["liquid-glass"];
   const size = SIZES[settings?.size ?? "medium"];
@@ -325,7 +351,7 @@ export function DockContainer() {
       window.clearTimeout(moved);
       moved = window.setTimeout(() => report(), 50);
     });
-    const t = window.setInterval(() => report(true), 2000);
+    const t = window.setInterval(() => report(true), 10000);
     return () => {
       ro.disconnect();
       window.clearTimeout(moved);
@@ -674,9 +700,12 @@ export function DockContainer() {
       edge: () => positionRef.current,
       bulge: () => bulgeRef.current,
       label: magLabelRef.current,
-      onActiveChange: setMagnifying,
+      onActiveChange: (active) => {
+        headroomActive.current = active;
+        syncHeadroom();
+      },
     });
-  }, []);
+  }, [syncHeadroom]);
 
   const onContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -689,7 +718,10 @@ export function DockContainer() {
   const hidden = fullscreen;
   const labelLift = waves ? Math.ceil(CREST_PX + GLASS_BULGE + 5) : MAG_HEADROOM;
   const snapDy = drag?.kind === "snap" ? drag.dy : 0;
-  const ambientVars = Object.fromEntries([0, 1, 2].map((i) => [`--lb-amb-${i + 1}`, ambient[i] ?? ambient[0] ?? "transparent"]));
+  const cssAmbient = !(glass && glassActive && !flat);
+  const ambientVars = cssAmbient
+    ? Object.fromEntries([0, 1, 2].map((i) => [`--lb-amb-${i + 1}`, ambient[i] ?? ambient[0] ?? "transparent"]))
+    : undefined;
   const pillStyle: CSSProperties = {
     ...ambientVars,
     ["--lb-radius" as string]: `${dockRadius}px`,
@@ -703,8 +735,7 @@ export function DockContainer() {
     padding: vertical ? "var(--lb-padding-x) var(--lb-padding)" : "var(--lb-padding) var(--lb-padding-x)",
     maxWidth: "100%",
     maxHeight: "100%",
-    // Exit: quick ease-in sink toward the edge with a soft blur (done before the backend's 300 ms
-    // SW_HIDE). Entry: slightly longer rise with a small overshoot, scaled from the docked edge.
+    // Compositor-only hide/reveal (no full-surface filter blur repaint).
     transform: hidden
       ? vertical
         ? `translateX(${position === "right" ? 110 : -110}%) scale(0.94)`
@@ -712,15 +743,16 @@ export function DockContainer() {
       : `translateY(${snapDy}px)`,
     transformOrigin: { bottom: "50% 100%", top: "50% 0%", left: "0% 50%", right: "100% 50%" }[position],
     opacity: hidden ? 0 : 1,
-    filter: hidden ? "blur(6px)" : "none",
     transition:
       drag?.kind === "snap"
         ? "none"
         : `${
             hidden
-              ? "transform 260ms cubic-bezier(0.4, 0, 1, 1), opacity 220ms ease-in, filter 220ms ease-in"
-              : "transform 460ms cubic-bezier(0.22, 1.18, 0.36, 1), opacity 260ms ease-out, filter 320ms ease-out"
-          }, background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease, --lb-amb-1 600ms ease, --lb-amb-2 600ms ease, --lb-amb-3 600ms ease`,
+              ? "transform 260ms cubic-bezier(0.4, 0, 1, 1), opacity 220ms ease-in"
+              : "transform 460ms cubic-bezier(0.22, 1.18, 0.36, 1), opacity 260ms ease-out"
+          }, background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease${
+            cssAmbient ? ", --lb-amb-1 600ms ease, --lb-amb-2 600ms ease, --lb-amb-3 600ms ease" : ""
+          }`,
     background: glass ? (glassActive ? "transparent" : solid || !frameLate ? undefined : "rgba(22, 22, 26, 0.72)") : undefined,
     // The shader paints its own rim light; the CSS border is only for the fallback surface.
     borderColor: glass && glassActive ? "transparent" : undefined,
@@ -805,7 +837,6 @@ export function DockContainer() {
             // Side dock: every tile at 1x1; widgets that only exist wide stay in the layout but are not shown.
             const span = !vertical || item.span === "auto" ? item.span : def.sizes.includes("1x1") ? "1x1" : null;
             if (!span) return null;
-            const Component = def.component;
             return (
               <div
                 key={item.instanceId}
@@ -818,9 +849,7 @@ export function DockContainer() {
                 className={`relative flex shrink-0 items-center ${vertical ? "w-full justify-center" : "h-full"}`}
                 style={itemStyle(index, item.instanceId)}
               >
-                <WidgetBoundary span={span}>
-                  <Component instance={item} span={span} />
-                </WidgetBoundary>
+                <DockWidgetTile def={def} item={item} span={span} />
               </div>
             );
           })}
@@ -848,7 +877,9 @@ export function DockContainer() {
         )}
       </div>
       {searchPalette && (
-        <SearchWidget instance={SEARCH_PALETTE} span="1x1" palette={{ anchor: pillRef, onClose: () => setSearchPalette(false) }} />
+        <Suspense fallback={null}>
+          <SearchWidget instance={SEARCH_PALETTE} span="1x1" palette={{ anchor: pillRef, onClose: () => setSearchPalette(false) }} />
+        </Suspense>
       )}
       {menu && (
         <ContextMenu

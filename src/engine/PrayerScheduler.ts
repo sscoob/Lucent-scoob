@@ -3,6 +3,7 @@
 // toast plus a short chime. `once` (AutomationEngine) makes every alert fire a single time.
 
 import { getHub } from "./DataHub";
+import { bus } from "./EventBus";
 import { t } from "../i18n";
 import { formatTime } from "../lib/format";
 import { ipc } from "../lib/ipc";
@@ -68,6 +69,24 @@ export function startPrayerScheduler(toast: (spec: ToastSpec) => void, once: (ke
     }
   };
 
-  const timer = window.setInterval(tick, 1000);
-  return () => window.clearInterval(timer);
+  let timer = 0;
+  const syncTimer = () => {
+    const data = getHub().providers.prayer?.data as PrayerData | null | undefined;
+    const active = !!data?.days?.length;
+    if (active && !timer) {
+      tick();
+      timer = window.setInterval(tick, 1000);
+    } else if (!active && timer) {
+      window.clearInterval(timer);
+      timer = 0;
+    }
+  };
+  syncTimer();
+  const off = bus.on("provider:update", (result) => {
+    if (result.id === "prayer") syncTimer();
+  });
+  return () => {
+    off();
+    if (timer) window.clearInterval(timer);
+  };
 }

@@ -84,10 +84,34 @@ struct Adapter {
     if_type: u32,
     up: bool,
     has_gateway: bool,
+    hardware: bool,
     name: String,
 }
 
+fn hardware_interfaces() -> Option<std::collections::HashSet<u32>> {
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table).is_err() || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let hardware = flags & 0x01 != 0;
+            let filter = flags & 0x02 != 0;
+            // 24 = IF_TYPE_SOFTWARE_LOOPBACK, 53 = IF_TYPE_PROP_VIRTUAL, 131 = IF_TYPE_TUNNEL
+            if hardware && !filter && !matches!(row.Type, 24 | 53 | 131) {
+                out.insert(row.InterfaceIndex);
+            }
+        }
+        FreeMibTable(table as *const core::ffi::c_void);
+        Some(out)
+    }
+}
+
 fn adapters() -> Vec<Adapter> {
+    let hw = hardware_interfaces();
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut size: u32 = 16 * 1024;
     for _ in 0..3 {
@@ -105,11 +129,13 @@ fn adapters() -> Vec<Adapter> {
         let mut cur = head as *const IP_ADAPTER_ADDRESSES_LH;
         while !cur.is_null() {
             let a = unsafe { &*cur };
+            let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
             out.push(Adapter {
-                index: unsafe { a.Anonymous1.Anonymous.IfIndex },
+                index,
                 if_type: a.IfType,
                 up: a.OperStatus == IfOperStatusUp,
                 has_gateway: !a.FirstGatewayAddress.is_null(),
+                hardware: hw.as_ref().map_or_else(|| kind_of(a.IfType).is_some(), |set| set.contains(&index)),
                 name: unsafe { a.FriendlyName.to_string() }.unwrap_or_default(),
             });
             cur = a.Next;
@@ -127,20 +153,28 @@ fn kind_of(if_type: u32) -> Option<&'static str> {
     }
 }
 
-/// Pure decision: the default-route interface wins when it is Ethernet / Wi-Fi; behind a VPN or
-/// another virtual interface, fall back to an up physical adapter with a gateway (wired first).
+/// Pure decision: prefer hardware adapters over virtual/TUN/hypervisor adapters. When a VPN/TUN
+/// claims the default route (`best_index`) and strips `FirstGatewayAddress` from the physical NIC,
+/// fall back to an up hardware adapter (wired first).
 fn classify(best_index: Option<u32>, adapters: &[Adapter]) -> (&'static str, Option<String>) {
     if let Some(best) = best_index.and_then(|i| adapters.iter().find(|a| a.index == i && a.up)) {
-        if let Some(kind) = kind_of(best.if_type) {
-            return (kind, Some(best.name.clone()));
+        if best.hardware {
+            if let Some(kind) = kind_of(best.if_type) {
+                return (kind, Some(best.name.clone()));
+            }
         }
     }
-    if best_index.is_none() && !adapters.iter().any(|a| a.up && a.has_gateway) {
+    if best_index.is_none() && !adapters.iter().any(|a| a.up && a.hardware && a.has_gateway) {
         return ("disconnected", None);
     }
-    for wanted in [IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211] {
-        if let Some(a) = adapters.iter().find(|a| a.up && a.has_gateway && a.if_type == wanted) {
-            return (kind_of(wanted).unwrap_or("disconnected"), Some(a.name.clone()));
+    for require_gateway in [true, false] {
+        for wanted in [IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211] {
+            if let Some(a) = adapters
+                .iter()
+                .find(|a| a.up && a.hardware && (!require_gateway || a.has_gateway) && a.if_type == wanted)
+            {
+                return (kind_of(wanted).unwrap_or("disconnected"), Some(a.name.clone()));
+            }
         }
     }
     ("disconnected", None)
@@ -424,44 +458,87 @@ pub fn set_hotspot(on: bool) -> Result<(), String> {
     }
 }
 
+/// Telemetry subsystem bitmask so a dock with only a Battery tile never opens PDH GPU/thermal
+/// wildcard queries, WinRT radios, or network adapter tables.
+pub const CAP_BATTERY: u32 = 1 << 0;
+pub const CAP_CPU_RAM: u32 = 1 << 1;
+pub const CAP_GPU_TEMP: u32 = 1 << 2;
+pub const CAP_NET: u32 = 1 << 3;
+pub const CAP_RADIOS: u32 = 1 << 4;
+pub const CAP_DISK: u32 = 1 << 5;
+pub const CAP_KEYBOARD: u32 = 1 << 6;
+pub const CAP_ALL: u32 = CAP_BATTERY | CAP_CPU_RAM | CAP_GPU_TEMP | CAP_NET | CAP_RADIOS | CAP_DISK | CAP_KEYBOARD;
+
 /// Dock slid away (fullscreen app or auto-hide): nobody sees the hardware tiles.
 static DOCK_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static THREAD: once_cell::sync::OnceCell<std::thread::Thread> = once_cell::sync::OnceCell::new();
 const VISIBLE_EVERY: Duration = Duration::from_secs(1);
-const HIDDEN_EVERY: Duration = Duration::from_secs(5);
 /// « Mode économie »: one sample every 2 s while the dock is shown.
 const ECO_EVERY: Duration = Duration::from_secs(2);
+/// Battery-only cadence when visible (also woken immediately on `PBT_APMPOWERSTATUSCHANGE`).
+const BATTERY_ONLY_EVERY: Duration = Duration::from_secs(10);
 
-/// Windows whose page shows live telemetry right now (`set_demand`). Nobody: the thread sleeps.
-static DEMAND: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// Windows whose page shows live telemetry right now (`label` -> wanted capability bitmask).
+static DEMAND: Lazy<Mutex<std::collections::HashMap<String, u32>>> = Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// A window started or stopped showing telemetry (hardware tile, Quick Toggles, Windows menu,
-/// system monitor). With no window left the telemetry thread parks: no PDH, WMI or radio queries.
-pub fn set_demand(label: &str, wanted: bool) {
-    let wake = {
-        let mut demand = DEMAND.lock();
-        let was_idle = demand.is_empty();
-        demand.retain(|l| l != label);
-        if wanted {
-            demand.push(label.to_string());
+fn is_dock_window(label: &str) -> bool {
+    label == "dock" || label.starts_with("dock-")
+}
+
+/// Union of wanted capabilities across windows that are currently visible.
+fn active_caps() -> u32 {
+    let all_docks_hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst) && !super::window_manager::extra_dock_visible();
+    let demand = DEMAND.lock();
+    let mut caps = 0u32;
+    for (label, &mask) in demand.iter() {
+        if all_docks_hidden && is_dock_window(label) {
+            continue;
         }
-        was_idle && wanted
-    };
-    if wake {
-        if let Some(thread) = THREAD.get() {
-            thread.unpark();
-        }
+        caps |= mask;
+    }
+    caps
+}
+
+fn wake_telemetry() {
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
     }
 }
 
-/// One sample every 5 s instead of every second while the dock is away, and a fresh one the moment
-/// it comes back (the PDH GPU query, WMI and the radios are the costly parts of a sample).
+/// A window started or stopped showing telemetry (hardware tile, Quick Toggles, Windows menu,
+/// system monitor), optionally scoped to the capability bitmask `caps`. With no visible window
+/// demanding telemetry, the thread drops PDH and parks completely (0% CPU).
+pub fn set_demand(label: &str, wanted: bool, caps: Option<u32>) {
+    let mask = if wanted { caps.unwrap_or(CAP_ALL) } else { 0 };
+    let changed = {
+        let mut demand = DEMAND.lock();
+        let prev = demand.get(label).copied().unwrap_or(0);
+        if mask == 0 {
+            demand.remove(label);
+        } else {
+            demand.insert(label.to_string(), mask);
+        }
+        prev != mask
+    };
+    if changed && mask != 0 {
+        wake_telemetry();
+    }
+}
+
+/// Park while all docks are hidden (auto-hide / fullscreen), and take a fresh sample immediately
+/// when any dock comes back.
 pub fn set_dock_hidden(hidden: bool) {
     use std::sync::atomic::Ordering;
-    if DOCK_HIDDEN.swap(hidden, Ordering::SeqCst) && !hidden {
-        if let Some(thread) = THREAD.get() {
-            thread.unpark();
-        }
+    let was = DOCK_HIDDEN.swap(hidden, Ordering::SeqCst);
+    if was != hidden && !hidden && active_caps() != 0 {
+        wake_telemetry();
+    }
+}
+
+/// Wake immediately when an extra dock becomes visible or AC/battery status changes.
+pub fn notify_wake() {
+    if active_caps() != 0 {
+        wake_telemetry();
     }
 }
 
@@ -479,58 +556,96 @@ pub fn start(app: AppHandle) {
             let mut pdh: Option<Pdh> = None;
             let gpu = once_cell::unsync::Lazy::new(gpu_adapter);
             let mut tick: u64 = 0;
+            let mut last_caps: u32 = 0;
+            let mut last_battery: Option<(bool, Option<u8>, bool)> = None;
             loop {
-                while DEMAND.lock().is_empty() {
+                let mut caps = active_caps();
+                while caps == 0 {
                     pdh = None;
                     tick = 0;
+                    last_caps = 0;
+                    last_battery = None;
                     std::thread::park();
+                    caps = active_caps();
                 }
-                // Wildcard counters list the instances alive when added: rebuild now and then so
-                // GPU engines of apps started later are counted.
-                if tick % 60 == 0 {
-                    pdh = Pdh::open();
+                let newly_enabled = caps & !last_caps;
+                last_caps = caps;
+
+                // Only open/maintain PDH wildcard counters when GPU, VRAM, cores, or CPU temp are demanded.
+                let (gpu_percent, vram_used, cores, temp) = if caps & CAP_GPU_TEMP != 0 {
+                    if pdh.is_none() || tick % 300 == 0 {
+                        // Drop the previous query before opening a new one to avoid overlapping PerfLib handles.
+                        drop(pdh.take());
+                        pdh = Pdh::open();
+                    }
+                    pdh.as_ref().map(Pdh::sample).unwrap_or_default()
+                } else {
+                    if pdh.is_some() {
+                        pdh = None;
+                    }
+                    (None, None, Vec::new(), None)
+                };
+                if !cores.is_empty() {
+                    *CORES.lock() = cores;
                 }
-                let (gpu_percent, vram_used, cores, temp) = pdh.as_ref().map(Pdh::sample).unwrap_or_default();
-                *CORES.lock() = cores;
-                if tick % 5 == 0 {
+                if caps & CAP_RADIOS != 0 && (tick % 15 == 0 || newly_enabled & CAP_RADIOS != 0) {
                     let (wifi, bluetooth) = radio_states();
                     radios = RadioStatus { wifi, bluetooth, hotspot: hotspot_state() };
                 }
-                if tick % 2 == 0 {
+                if caps & (CAP_NET | CAP_RADIOS) != 0 && (tick % 3 == 0 || newly_enabled & (CAP_NET | CAP_RADIOS) != 0) {
                     connection = network_connection();
                 }
-                if tick % 30 == 0 {
+                if caps & CAP_DISK != 0 && (tick % 30 == 0 || newly_enabled & CAP_DISK != 0) {
                     disk_cache = disk();
                 }
-                let (ram_used, ram_total, ram_pct) = memory();
-                let (up, down) = net.sample();
-                let (has_battery, battery_percent, charging) = battery();
-                let sample = TelemetrySample {
-                    ts: chrono::Utc::now().timestamp_millis(),
-                    cpu_percent: cpu.sample(),
-                    ram_used_gb: ram_used,
-                    ram_total_gb: ram_total,
-                    ram_percent: ram_pct,
-                    cpu_temp_c: temp,
-                    net_up_bps: up,
-                    net_down_bps: down,
-                    has_battery,
-                    battery_percent,
-                    charging,
-                    disk_free_gb: disk_cache.0,
-                    disk_total_gb: disk_cache.1,
-                    keyboard_layout: keyboard_layout(),
-                    radios: radios.clone(),
-                    network_type: connection.0,
-                    network_adapter: connection.1.clone(),
-                    gpu_percent,
-                    vram_used_gb: vram_used.map(|b| b / GIB),
-                    vram_total_gb: gpu.as_ref().map(|g| g.1 / GIB),
+                let (ram_used, ram_total, ram_pct) = if caps & CAP_CPU_RAM != 0 { memory() } else { (0.0, 0.0, 0.0) };
+                let cpu_percent = if caps & CAP_CPU_RAM != 0 { cpu.sample() } else { 0.0 };
+                let (up, down) = if caps & CAP_NET != 0 { net.sample() } else { (0.0, 0.0) };
+                let (has_battery, battery_percent, charging) = if caps & CAP_BATTERY != 0 { battery() } else { (false, None, false) };
+                let kb = if caps & CAP_KEYBOARD != 0 { keyboard_layout() } else { String::new() };
+
+                let battery_only = caps == CAP_BATTERY;
+                let bat_state = (has_battery, battery_percent, charging);
+                let should_emit = !battery_only || last_battery != Some(bat_state);
+                if should_emit {
+                    if battery_only {
+                        last_battery = Some(bat_state);
+                    } else {
+                        last_battery = None;
+                    }
+                    let sample = TelemetrySample {
+                        ts: chrono::Utc::now().timestamp_millis(),
+                        cpu_percent,
+                        ram_used_gb: ram_used,
+                        ram_total_gb: ram_total,
+                        ram_percent: ram_pct,
+                        cpu_temp_c: temp,
+                        net_up_bps: up,
+                        net_down_bps: down,
+                        has_battery,
+                        battery_percent,
+                        charging,
+                        disk_free_gb: disk_cache.0,
+                        disk_total_gb: disk_cache.1,
+                        keyboard_layout: kb,
+                        radios: radios.clone(),
+                        network_type: connection.0,
+                        network_adapter: connection.1.clone(),
+                        gpu_percent,
+                        vram_used_gb: vram_used.map(|b| b / GIB),
+                        vram_total_gb: if caps & CAP_GPU_TEMP != 0 { gpu.as_ref().map(|g| g.1 / GIB) } else { None },
+                    };
+                    let _ = app.emit("telemetry:sample", &sample);
+                }
+                tick = tick.wrapping_add(1);
+                let interval = if battery_only {
+                    BATTERY_ONLY_EVERY
+                } else if super::os::eco() {
+                    ECO_EVERY
+                } else {
+                    VISIBLE_EVERY
                 };
-                let _ = app.emit("telemetry:sample", &sample);
-                tick += 1;
-                let hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
-                std::thread::park_timeout(if hidden { HIDDEN_EVERY } else if super::os::eco() { ECO_EVERY } else { VISIBLE_EVERY });
+                std::thread::park_timeout(interval);
             }
         })
         .expect("spawn telemetry thread");
@@ -888,13 +1003,16 @@ mod monitor_tests {
 mod network_tests {
     use super::*;
 
-    fn adapter(index: u32, if_type: u32, up: bool, has_gateway: bool, name: &str) -> Adapter {
-        Adapter { index, if_type, up, has_gateway, name: name.into() }
+    fn adapter(index: u32, if_type: u32, up: bool, has_gateway: bool, hardware: bool, name: &str) -> Adapter {
+        Adapter { index, if_type, up, has_gateway, hardware, name: name.into() }
     }
 
     #[test]
     fn default_route_interface_decides_the_type() {
-        let list = [adapter(4, IF_TYPE_ETHERNET_CSMACD, true, true, "Ethernet"), adapter(9, IF_TYPE_IEEE80211, true, true, "Wi-Fi")];
+        let list = [
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, true, true, true, "Ethernet"),
+            adapter(9, IF_TYPE_IEEE80211, true, true, true, "Wi-Fi"),
+        ];
         assert_eq!(classify(Some(4), &list), ("ethernet", Some("Ethernet".into())));
         assert_eq!(classify(Some(9), &list), ("wifi", Some("Wi-Fi".into())));
     }
@@ -902,17 +1020,65 @@ mod network_tests {
     #[test]
     fn vpn_falls_back_to_the_physical_adapter_wired_first() {
         // 53 = IF_TYPE_PROP_VIRTUAL (VPN tunnel carrying the default route).
-        let list = [adapter(20, 53, true, true, "VPN"), adapter(9, IF_TYPE_IEEE80211, true, true, "Wi-Fi"), adapter(4, IF_TYPE_ETHERNET_CSMACD, true, true, "Ethernet")];
+        let list = [
+            adapter(20, 53, true, true, false, "VPN"),
+            adapter(9, IF_TYPE_IEEE80211, true, true, true, "Wi-Fi"),
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, true, true, true, "Ethernet"),
+        ];
         assert_eq!(classify(Some(20), &list), ("ethernet", Some("Ethernet".into())));
-        let wifi_only = [adapter(20, 53, true, true, "VPN"), adapter(9, IF_TYPE_IEEE80211, true, true, "Wi-Fi")];
+        let wifi_only = [
+            adapter(20, 53, true, true, false, "VPN"),
+            adapter(9, IF_TYPE_IEEE80211, true, true, true, "Wi-Fi"),
+        ];
         assert_eq!(classify(Some(20), &wifi_only).0, "wifi");
     }
 
     #[test]
+    fn tun_claiming_route_without_physical_gateway_falls_back_to_hardware_ethernet() {
+        let list = [
+            adapter(20, 53, true, true, false, "sing-box Tun"),
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, true, false, true, "Ethernet"),
+        ];
+        assert_eq!(classify(Some(20), &list), ("ethernet", Some("Ethernet".into())));
+        let tunnel_131 = [
+            adapter(21, 131, true, true, false, "WireGuard Tunnel"),
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, true, false, true, "Ethernet"),
+        ];
+        assert_eq!(classify(Some(21), &tunnel_131), ("ethernet", Some("Ethernet".into())));
+    }
+
+    #[test]
+    fn virtual_ethernet_is_ignored_in_favor_of_hardware_wifi() {
+        let list = [
+            adapter(12, IF_TYPE_ETHERNET_CSMACD, true, true, false, "vEthernet (Default Switch)"),
+            adapter(9, IF_TYPE_IEEE80211, true, true, true, "Wi-Fi"),
+        ];
+        assert_eq!(classify(Some(12), &list), ("wifi", Some("Wi-Fi".into())));
+        let behind_tun = [
+            adapter(20, 53, true, true, false, "sing-box Tun"),
+            adapter(12, IF_TYPE_ETHERNET_CSMACD, true, true, false, "vEthernet (WSL)"),
+            adapter(9, IF_TYPE_IEEE80211, true, false, true, "Wi-Fi"),
+        ];
+        assert_eq!(classify(Some(20), &behind_tun), ("wifi", Some("Wi-Fi".into())));
+    }
+
+    #[test]
     fn no_route_and_no_gateway_is_disconnected() {
-        let list = [adapter(4, IF_TYPE_ETHERNET_CSMACD, false, false, "Ethernet"), adapter(9, IF_TYPE_IEEE80211, true, false, "Wi-Fi")];
+        let list = [
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, false, false, true, "Ethernet"),
+            adapter(9, IF_TYPE_IEEE80211, true, false, true, "Wi-Fi"),
+        ];
         assert_eq!(classify(None, &list), ("disconnected", None));
         assert_eq!(classify(None, &[]), ("disconnected", None));
+    }
+
+    #[test]
+    fn offline_with_only_virtual_adapters_is_disconnected() {
+        let list = [
+            adapter(12, IF_TYPE_ETHERNET_CSMACD, true, true, false, "vEthernet (Default Switch)"),
+            adapter(4, IF_TYPE_ETHERNET_CSMACD, false, false, true, "Ethernet"),
+        ];
+        assert_eq!(classify(None, &list), ("disconnected", None));
     }
 
     /// The real machine: always one of the three states, with a name when connected.

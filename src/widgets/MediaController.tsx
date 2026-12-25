@@ -11,52 +11,22 @@ import { availableMonitors, getCurrentWindow, monitorFromPoint } from "@tauri-ap
 import { Music, Pause, PictureInPicture2, Play, SkipBack, SkipForward, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
+import { useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { clamp, formatClock } from "../lib/format";
 import { broadcast, errorMessage, ipc, subscribe } from "../lib/ipc";
+import { POSITION_KEY, isMiniPlayerDetached, useDetached } from "../lib/miniPlayer";
 import { useAmbientColors } from "../lib/useAmbient";
-import { useMedia, useNow, usePreview } from "../lib/hooks";
+import { useMedia, usePreview } from "../lib/hooks";
 import type { AppAudio, MediaState, WidgetProps } from "../types/lucent";
 import { wheelStep } from "./VolumeWidget";
 import { exeKey, seekTarget } from "../lib/dockApps";
 
-// Detached state + floating window position, shared by the dock and the mini-player window (same origin).
-// Pre-rename localStorage keys, kept so the mini player keeps its place after the Lucent rename.
-const DETACHED_KEY = "winglass.miniPlayer";
-const POSITION_KEY = "winglass.miniPlayer.position";
+export { forgetMiniPlayerSpot, isMiniPlayerDetached, setMiniPlayerSpot } from "../lib/miniPlayer";
+
 /** Logical size of the floating player, the same as `modal_spec("mini-player")` in window_manager.rs. */
 const MINI_W = 330;
 const MINI_H = 60;
-
-/** Where the floating player opens next (screen physical px), e.g. under the cursor that tore it off the bar. */
-export function setMiniPlayerSpot(x: number, y: number): void {
-  localStorage.setItem(POSITION_KEY, JSON.stringify({ x: Math.round(x), y: Math.round(y) }));
-}
-
-/** The music tile is being pulled out: the player opens under the cursor, not where it was last time. */
-export function forgetMiniPlayerSpot(): void {
-  localStorage.removeItem(POSITION_KEY);
-}
-
-export function isMiniPlayerDetached(): boolean {
-  return localStorage.getItem(DETACHED_KEY) === "open";
-}
-
-/** Detached flag, live across windows: `storage` events only reach the *other* windows, so set it locally too. */
-function useDetached(): [boolean, (detached: boolean) => void] {
-  const [detached, setDetached] = useState(isMiniPlayerDetached);
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => e.key === DETACHED_KEY && setDetached(e.newValue === "open");
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-  const set = (next: boolean) => {
-    if (next) localStorage.setItem(DETACHED_KEY, "open");
-    else localStorage.removeItem(DETACHED_KEY);
-    setDetached(next);
-  };
-  return [detached, set];
-}
 
 /** `?window=mini-player`: a compact dark pill (cover, title, prev / play / next), floating on the desktop.
  * Drag anywhere but the buttons; the X on hover or a double-click puts it back in the dock. */
@@ -247,9 +217,10 @@ function livePosition(media: MediaState, now: number): number {
 function SeekBar({ media, onError }: { media: MediaState; onError: (message: string) => void }) {
   const { t } = useI18n();
   const preview = usePreview();
+  const hidden = useHub((s) => s.fullscreen);
   const playing = media.status === "Playing";
-  // One tick per ~0.4 px of a bar up to 400 px wide (a 3 min track: every 450 ms); paused = no ticks at all.
-  const now = useNow(playing && !preview ? clamp(Math.round(media.durationMs / 400), 100, 1000) : 0);
+  const sliderRef = useRef<HTMLDivElement | null>(null);
+  const fillRef = useRef<HTMLDivElement | null>(null);
   // A click shows its target at once. Expire it even when the paused clock is frozen.
   const [held, setHeld] = useState<{ ms: number; at: number; reportedAt: number } | null>(null);
   useEffect(() => {
@@ -257,10 +228,40 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
     const timeout = window.setTimeout(() => setHeld(null), 2500);
     return () => window.clearTimeout(timeout);
   }, [held]);
-  const holding = held && held.reportedAt === media.positionAt && now - held.at < 2500;
-  const position = holding ? Math.min(media.durationMs, held.ms + (playing ? Math.max(0, now - held.at) : 0)) : livePosition(media, now);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
+
+  const currentPos = (now = Date.now()) => {
+    const holding = held && held.reportedAt === media.positionAt && now - held.at < 2500;
+    return holding
+      ? Math.min(media.durationMs, held.ms + (playing ? Math.max(0, now - held.at) : 0))
+      : livePosition(media, now);
+  };
+
+  // Drive the fill bar and ARIA attributes directly on DOM refs so playback triggers 0 React renders/sec.
+  useEffect(() => {
+    let lastAriaSec = -1;
+    const paint = () => {
+      const pos = drag ?? currentPos();
+      const ratio = media.durationMs > 0 ? clamp(pos / media.durationMs, 0, 1) : 0;
+      if (fillRef.current) fillRef.current.style.transform = `scaleX(${ratio})`;
+      const sec = Math.round(pos / 1000);
+      if (sliderRef.current && sec !== lastAriaSec) {
+        lastAriaSec = sec;
+        sliderRef.current.setAttribute("aria-valuenow", String(sec));
+        sliderRef.current.setAttribute("aria-valuetext", `${formatClock(pos / 1000)} / ${formatClock(media.durationMs / 1000)}`);
+      }
+    };
+    paint();
+    if (!playing || preview || hidden || drag !== null) return;
+    const everyMs = clamp(Math.round(media.durationMs / 400), 100, 1000);
+    const timer = window.setInterval(paint, everyMs);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `currentPos` reads media/held/playing
+  }, [media, held, playing, preview, hidden, drag]);
+
+  const initialPos = drag ?? currentPos();
+  const initialLabel = `${formatClock(initialPos / 1000)} / ${formatClock(media.durationMs / 1000)}`;
   const at = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return seekTarget(e.clientX, rect.left, rect.width, media.durationMs);
@@ -274,16 +275,16 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
       onError(errorMessage(e));
     });
   };
-  const label = `${formatClock(position / 1000)} / ${formatClock(media.durationMs / 1000)}`;
   return (
     <div
+      ref={sliderRef}
       role="slider"
       tabIndex={0}
       aria-label={t("media.seek")}
       aria-valuemin={0}
       aria-valuemax={Math.round(media.durationMs / 1000)}
-      aria-valuenow={Math.round(position / 1000)}
-      aria-valuetext={label}
+      aria-valuenow={Math.round(initialPos / 1000)}
+      aria-valuetext={initialLabel}
       data-no-drag
       dir="ltr"
       className="lb-seek lb-focus"
@@ -312,7 +313,7 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         if (!step) return;
         e.preventDefault();
         e.stopPropagation();
-        seek(position + step * 5000);
+        seek(currentPos() + step * 5000);
       }}
     >
       {(drag ?? hover) !== null && (
@@ -321,7 +322,11 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         </span>
       )}
       <div className="lb-seek-track">
-        <div className="lb-seek-fill" style={{ transform: `scaleX(${media.durationMs > 0 ? clamp((drag ?? position) / media.durationMs, 0, 1) : 0})` }} />
+        <div
+          ref={fillRef}
+          className="lb-seek-fill"
+          style={{ transform: `scaleX(${media.durationMs > 0 ? clamp(initialPos / media.durationMs, 0, 1) : 0})` }}
+        />
       </div>
     </div>
   );

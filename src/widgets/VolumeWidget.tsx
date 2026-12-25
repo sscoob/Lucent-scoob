@@ -111,6 +111,7 @@ function VolumeSlider(props: {
     if (!el) return;
     let last = 0;
     const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0 || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
       e.preventDefault();
       e.stopPropagation();
       const now = performance.now();
@@ -286,7 +287,7 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
 
   // Wheel over the dock card itself (stopPropagation keeps the dock from scrolling horizontally).
   const onCardWheel = (e: React.WheelEvent) => {
-    if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    if (e.deltaY === 0 || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
     e.stopPropagation();
     const now = performance.now();
     const step = wheelStep(e.deltaY, now - lastWheel.current);

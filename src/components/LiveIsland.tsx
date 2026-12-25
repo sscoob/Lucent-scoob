@@ -105,11 +105,12 @@ export function LiveIsland({ position }: { position: DockPosition }) {
         gap: 9,
         borderRadius: HEIGHT / 2,
         opacity: shown ? 1 : 0,
+        visibility: shown ? "visible" : "hidden",
         transform: `translateX(-50%) scale(${shown ? 1 : 0.72})`,
         transformOrigin: position === "bottom" ? "50% 100%" : "50% 0%",
         transition: shown
-          ? `width ${SPRING.ms}ms ${SPRING.easing}, transform ${SPRING.ms}ms ${SPRING.easing}, opacity 140ms ease`
-          : "width 260ms cubic-bezier(0.4, 0, 1, 1), transform 260ms cubic-bezier(0.4, 0, 1, 1), opacity 220ms ease 60ms",
+          ? `width ${SPRING.ms}ms ${SPRING.easing}, transform ${SPRING.ms}ms ${SPRING.easing}, opacity 140ms ease, visibility 0s linear 0s`
+          : "width 260ms cubic-bezier(0.4, 0, 1, 1), transform 260ms cubic-bezier(0.4, 0, 1, 1), opacity 220ms ease 60ms, visibility 0s linear 280ms",
       }}
     >
       {event?.kind === "media" ? (

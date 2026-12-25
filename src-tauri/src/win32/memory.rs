@@ -39,15 +39,17 @@ pub fn trim_own_working_set() -> bool {
     unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0)).is_ok() }
 }
 
-/// `(pid, parent pid)` of every running process.
-fn process_table() -> Vec<(u32, u32)> {
+/// `(pid, parent pid, is_webview2)` of every running process.
+fn process_table() -> Vec<(u32, u32, bool)> {
     let mut out = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
-                out.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                let exe = super::from_wide(&entry.szExeFile);
+                let is_wv2 = exe.eq_ignore_ascii_case("msedgewebview2.exe");
+                out.push((entry.th32ProcessID, entry.th32ParentProcessID, is_wv2));
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
                 }
@@ -58,13 +60,15 @@ fn process_table() -> Vec<(u32, u32)> {
     out
 }
 
-/// All transitive children of `root` in a `(pid, parent)` table.
-pub fn descendants(table: &[(u32, u32)], root: u32) -> Vec<u32> {
+/// Transitive WebView2 children hosted directly by `root`. Traversal stops at any non-WebView2
+/// child so user apps launched from the dock (Brave, IDEs, games) and their own embedded WebViews
+/// are never trimmed.
+pub fn descendants(table: &[(u32, u32, bool)], root: u32) -> Vec<u32> {
     let mut found: Vec<u32> = Vec::new();
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
-        for &(pid, ppid) in table {
-            if ppid == parent && pid != root && pid != 0 && !found.contains(&pid) {
+        for &(pid, ppid, is_wv2) in table {
+            if ppid == parent && is_wv2 && pid != root && pid != 0 && !found.contains(&pid) {
                 found.push(pid);
                 frontier.push(pid);
             }
@@ -73,7 +77,7 @@ pub fn descendants(table: &[(u32, u32)], root: u32) -> Vec<u32> {
     found
 }
 
-/// Trim the WebView2 process tree hosted by this process. Returns how many were trimmed.
+/// Trim only the WebView2 process tree hosted by this process. Returns how many were trimmed.
 fn trim_child_working_sets() -> usize {
     let children = descendants(&process_table(), unsafe { GetCurrentProcessId() });
     let mut trimmed = 0;
@@ -103,7 +107,7 @@ pub fn trim_all_working_sets() -> u64 {
     let before = avail();
     let mut foreground = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
-    for (pid, _) in process_table() {
+    for (pid, _, _) in process_table() {
         if pid <= 4 || pid == foreground {
             continue;
         }
@@ -119,6 +123,8 @@ pub fn trim_all_working_sets() -> u64 {
 }
 
 pub fn trim_now() {
+    super::genie_funnel::prune_stale();
+    super::genie::prune_prepared();
     trim_own_working_set();
     trim_child_working_sets();
 }
@@ -170,8 +176,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descendants_follow_the_whole_tree() {
-        let table = [(10, 1), (11, 10), (12, 10), (13, 11), (20, 2), (21, 20), (10, 10)];
+    fn descendants_follow_only_direct_webview2_subtree() {
+        // 11, 12, 13 are Lucent's own WebView2 processes; 14 is Brave launched from the dock,
+        // and 15 is a WebView2 nested inside another launched app (must NOT be trimmed).
+        let table = [
+            (10, 1, false),
+            (11, 10, true),
+            (12, 10, true),
+            (13, 11, true),
+            (14, 10, false),
+            (15, 14, true),
+            (20, 2, true),
+            (21, 20, true),
+            (10, 10, true),
+        ];
         let mut found = descendants(&table, 10);
         found.sort_unstable();
         assert_eq!(found, vec![11, 12, 13]);
@@ -181,7 +199,7 @@ mod tests {
     #[test]
     fn descendants_survive_pid_cycles() {
         // Recycled pids can make a stale parent link point "forward"; must not loop forever.
-        let table = [(5, 6), (6, 5)];
+        let table = [(5, 6, true), (6, 5, true)];
         assert_eq!(descendants(&table, 5), vec![6]);
     }
 

@@ -42,6 +42,7 @@ export function useIcon(key: string, retries = 0): string | null {
     const cached = iconCache.get(key);
     if (!cached) setSrc(null);
     if (cached) {
+      rememberIcon(key, cached);
       setSrc(cached);
       return;
     }

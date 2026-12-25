@@ -53,6 +53,7 @@ static CURRENT_MODE: AtomicI64 = AtomicI64::new(0);
 /// Latched by `restore_for_exit`: once lucent is quitting nothing may hide the taskbar again
 /// (the state file is already gone, so a later hard kill could not repair it).
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static EXIT_RESTORE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 fn state_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("taskbar_state.json"))
@@ -155,13 +156,12 @@ fn change_state(state: u32, wait: bool) {
     if get_state() & ABS_AUTOHIDE == state & ABS_AUTOHIDE {
         return;
     }
-    let icons = super::desktop_icons::snapshot();
+    let icons = super::desktop_icons::begin_preserve();
     set_state(state);
-    let Some(icons) = icons else { return };
     if wait {
-        icons.settle(&[150, 450]);
+        icons.settle_sync(&[150, 450]);
     } else {
-        let _ = std::thread::Builder::new().name("lucent-icons-settle".into()).spawn(move || icons.settle(&[250, 800, 2000]));
+        icons.settle_async(&[250, 800, 2000]);
     }
 }
 
@@ -226,8 +226,8 @@ pub fn apply(mode: TaskbarMode) {
     }
     match mode {
         TaskbarMode::Native => {
-            restore();
-            CURRENT_MODE.store(0, Ordering::SeqCst);
+            restore_taskbar_only();
+            super::appbar::invalidate_and_sync();
         }
         TaskbarMode::AutoHide => {
             let original = capture_original_once();
@@ -274,13 +274,18 @@ pub fn enforce_hidden() {
 /// Restore for good: the process is exiting.
 pub fn restore_for_exit() {
     QUITTING.store(true, Ordering::SeqCst);
+    let _guard = EXIT_RESTORE_LOCK.lock();
     if MODIFIED.load(Ordering::SeqCst) {
+        // Capture (or reuse an active) pre-change icon baseline before releasing appbars or changing taskbar state.
+        let icons = super::desktop_icons::begin_preserve();
+        super::appbar::release_all();
         // A normal quit has time to keep the desktop icons in place; restore() below stays the plain, instant path.
         show_all();
         let original = ORIGINAL_STATE.load(Ordering::SeqCst);
         if original != u32::MAX {
             change_state(original, true);
         }
+        icons.settle_sync(&[150, 450]);
     }
     restore();
 }
@@ -290,9 +295,8 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
-/// Unconditional, idempotent restoration of the native taskbar (and of the full work area: « Réserver l'espace »).
-pub fn restore() {
-    super::appbar::release_all();
+/// Idempotent restoration of the native taskbar without releasing reserved AppBar bands.
+fn restore_taskbar_only() {
     show_all();
     let mut applied = true;
     if MODIFIED.swap(false, Ordering::SeqCst) {
@@ -310,6 +314,12 @@ pub fn restore() {
     if applied {
         clear_persisted();
     }
+}
+
+/// Unconditional, idempotent restoration of the native taskbar (and of the full work area: « Réserver l'espace »).
+pub fn restore() {
+    super::appbar::release_all();
+    restore_taskbar_only();
 }
 
 /// Explorer's taskbar exists: an ABM_SETSTATE sent now reaches the shell.

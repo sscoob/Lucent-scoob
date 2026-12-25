@@ -13,23 +13,24 @@ use std::time::{Duration, Instant};
 use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW,
     MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetClientRect, GetCursorPos, SetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsZoomed, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_THICKFRAME, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, SWP_FRAMECHANGED, SWP_NOZORDER, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, WM_NCACTIVATE, WM_NCDESTROY, WNDPROC,
+    GetClassNameW, GetClientRect, GetCursorPos, SetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsZoomed, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_THICKFRAME,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, SWP_FRAMECHANGED, SWP_NOZORDER, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, WM_NCACTIVATE, WM_NCDESTROY, WNDPROC,
 };
 
 use super::{appbar, from_wide, memory, taskbar};
@@ -167,13 +168,30 @@ fn pick_monitor(app: &AppHandle, preferred: Option<&str>) -> Option<Monitor> {
     app.primary_monitor().ok().flatten().or_else(|| monitors.into_iter().next())
 }
 
+fn dock_rect_for(settings: &crate::storage::settings::Settings, monitor: &Monitor) -> MonitorRect {
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let edge = DockEdge::parse(&settings.position);
+    let dock_h = settings.dock_height();
+    let margin = settings.edge_offset();
+    let monitor_rect = MonitorRect { x: mon_pos.x, y: mon_pos.y, width: mon_size.width, height: mon_size.height };
+    full_span(dock_geometry(monitor_rect, work.size.width, scale, dock_h, margin, edge), monitor_rect, settings.full_bar())
+}
+
+fn expected_dock_rect(app: &AppHandle) -> Option<MonitorRect> {
+    let settings = app.state::<AppState>().settings.read().clone();
+    let monitor = pick_monitor(app, settings.monitor.as_deref())?;
+    Some(dock_rect_for(&settings, &monitor))
+}
+
 /// Position dock + toast windows for the current settings. Returns the layout sent to webviews.
 pub fn layout_windows(app: &AppHandle) -> Option<DockLayout> {
     let state = app.state::<AppState>();
     let settings = state.settings.read().clone();
     let monitor = pick_monitor(app, settings.monitor.as_deref())?;
     let scale = monitor.scale_factor();
-    let work = monitor.work_area();
     let mon_pos = monitor.position();
     let mon_size = monitor.size();
     let edge = DockEdge::parse(&settings.position);
@@ -183,7 +201,7 @@ pub fn layout_windows(app: &AppHandle) -> Option<DockLayout> {
     let monitor_rect = MonitorRect { x: mon_pos.x, y: mon_pos.y, width: mon_size.width, height: mon_size.height };
 
     if let Some(dock) = app.get_webview_window("dock") {
-        place(&dock, full_span(dock_geometry(monitor_rect, work.size.width, scale, dock_h, margin, edge), monitor_rect, settings.full_bar()));
+        place(&dock, dock_rect_for(&settings, &monitor));
     }
 
     let mut bands = vec![appbar::Band::new(monitor_rect, edge, reserved_thickness(dock_h, margin, edge), scale)];
@@ -221,7 +239,74 @@ pub fn emit_to_docks<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, 
     }
 }
 
+/// Dock labels currently visible (neither fullscreen-hidden nor auto-hidden). Kept in a small
+/// RwLock so 30 Hz `media:spectrum` delivery never clones `webview_windows()` or wakes hidden docks.
+static VISIBLE_DOCKS: Lazy<parking_lot::RwLock<Vec<String>>> = Lazy::new(|| parking_lot::RwLock::new(vec!["dock".into()]));
+
+fn update_visible_docks(main_visible: bool, extra_visible_labels: &[String]) {
+    let mut next = Vec::with_capacity(extra_visible_labels.len() + usize::from(main_visible));
+    if main_visible {
+        next.push("dock".to_string());
+    }
+    next.extend(extra_visible_labels.iter().cloned());
+    let mut cur = VISIBLE_DOCKS.write();
+    if *cur != next {
+        *cur = next;
+    }
+}
+
+/// Send an event only to currently visible docks without enumerating all windows.
+pub fn emit_to_visible_docks<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    let labels = VISIBLE_DOCKS.read().clone();
+    for label in labels {
+        let _ = app.emit_to(label.as_str(), event, payload.clone());
+    }
+}
+
 static EXTRA_BUILDING: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+fn extra_dock_index(label: &str) -> Option<usize> {
+    label.strip_prefix("dock-")?.parse::<usize>().ok().filter(|&i| i > 0)
+}
+
+/// Pure reconciliation predicate: should `dock-<extra_index>` exist given `dock_all_monitors`
+/// and `monitor_count` (count of monitors other than the main dock's monitor)?
+fn extra_dock_needed(dock_all_monitors: bool, monitor_count: usize, extra_index: usize) -> bool {
+    dock_all_monitors && extra_index > 0 && extra_index <= monitor_count
+}
+
+fn is_extra_dock_needed(app: &AppHandle, label: &str) -> bool {
+    let Some(index) = extra_dock_index(label) else {
+        return false;
+    };
+    let settings = app.state::<AppState>().settings.read().clone();
+    if !settings.dock_all_monitors {
+        return false;
+    }
+    let Some(main) = pick_monitor(app, settings.monitor.as_deref()) else {
+        return false;
+    };
+    let other_count = app
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.name() != main.name())
+        .count();
+    extra_dock_needed(settings.dock_all_monitors, other_count, index)
+}
+
+fn cleanup_extra_dock_state(label: &str) {
+    super::telemetry::set_demand(label, false, None);
+    graphics::dxgi_capture::drop_extra(label);
+    HIT_REGIONS.lock().remove(label);
+    OVERLAY_READY.lock().retain(|l| l != label);
+    VISIBLE_DOCKS.write().retain(|l| l != label);
+}
+
+fn destroy_extra_dock(window: &WebviewWindow) {
+    cleanup_extra_dock_state(window.label());
+    let _ = window.destroy();
+}
 
 /// One extra dock per monitor other than the main dock's (same layout, same edge). Extra docks show the
 /// theme's flat surface (the live glass capture follows the main dock only) and do not auto-hide.
@@ -233,13 +318,10 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
         Vec::new()
     };
     for window in extra_docks(app) {
-        let index: usize = window.label()[5..].parse().unwrap_or(usize::MAX);
-        if index == 0 || index > others.len() {
-            super::telemetry::set_demand(window.label(), false);
-            graphics::dxgi_capture::drop_extra(window.label());
-            HIT_REGIONS.lock().remove(window.label());
-            OVERLAY_READY.lock().retain(|l| l != window.label());
-            let _ = window.destroy();
+        let needed = extra_dock_index(window.label())
+            .is_some_and(|index| extra_dock_needed(settings.dock_all_monitors, others.len(), index));
+        if !needed {
+            destroy_extra_dock(&window);
         }
     }
     let mut bands = Vec::new();
@@ -277,11 +359,29 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
             if let Some(args) = shared_browser_args(&app) {
                 builder = builder.additional_browser_args(&args);
             }
-            if let Ok(window) = builder.build() {
-                place(&window, g);
-                prepare_overlay(&window);
+            match builder.build() {
+                Ok(window) => {
+                    let app_main = app.clone();
+                    let label_main = label.clone();
+                    if app
+                        .run_on_main_thread(move || {
+                            EXTRA_BUILDING.lock().retain(|l| *l != label_main);
+                            if is_extra_dock_needed(&app_main, &label_main) {
+                                prepare_overlay(&window);
+                                layout_windows(&app_main);
+                            } else {
+                                destroy_extra_dock(&window);
+                            }
+                        })
+                        .is_err()
+                    {
+                        EXTRA_BUILDING.lock().retain(|l| *l != label);
+                    }
+                }
+                Err(_) => {
+                    EXTRA_BUILDING.lock().retain(|l| *l != label);
+                }
             }
-            EXTRA_BUILDING.lock().retain(|l| *l != label);
         });
     }
     bands
@@ -301,18 +401,41 @@ fn same_place(current: MonitorRect, target: MonitorRect) -> bool {
         && close(current.height.into(), target.height.into())
 }
 
-/// Move / resize an overlay, unless it already sits there (`LAYOUT_DEADBAND`).
+/// Pure helper: has the actual window `RECT` drifted from `expected` by at least `LAYOUT_DEADBAND`?
+pub fn rect_drifted(actual: RECT, expected: MonitorRect) -> bool {
+    let actual_rect = MonitorRect {
+        x: actual.left,
+        y: actual.top,
+        width: (actual.right - actual.left).max(0) as u32,
+        height: (actual.bottom - actual.top).max(0) as u32,
+    };
+    !same_place(actual_rect, expected)
+}
+
+/// Move / resize an overlay on the main thread via raw Win32 `SetWindowPos`, unless it already sits
+/// there (`LAYOUT_DEADBAND`). Calling `SetWindowPos` twice immediately overrides any mixed-DPI
+/// `WM_DPICHANGED` rescale applied on monitor transition, and invalidates cached `HIT_REGIONS`
+/// `shape` so `SetWindowRgn` re-applies cleanly for the new dimensions.
 fn place(window: &WebviewWindow, g: MonitorRect) {
-    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-        if same_place(MonitorRect { x: pos.x, y: pos.y, width: size.width, height: size.height }, g) {
-            return;
+    let w = window.clone();
+    let app = window.app_handle().clone();
+    let _ = app.run_on_main_thread(move || {
+        let Ok(raw) = w.hwnd() else { return };
+        let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
+        if let Some(cur) = hwnd_rect(raw.0 as isize) {
+            if !rect_drifted(cur, g) {
+                return;
+            }
         }
-    }
-    // Move first: landing on a monitor with another scale makes tao rescale the window (WM_DPICHANGED), so a size
-    // set before the move came out 1.25x / 0.8x on mixed-DPI setups. The second move corrects the suggested rect.
-    let _ = window.set_position(PhysicalPosition::new(g.x, g.y));
-    let _ = window.set_size(PhysicalSize::new(g.width, g.height));
-    let _ = window.set_position(PhysicalPosition::new(g.x, g.y));
+        unsafe {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, None, g.x, g.y, g.width as i32, g.height as i32, flags);
+            let _ = SetWindowPos(hwnd, None, g.x, g.y, g.width as i32, g.height as i32, flags);
+        }
+        if let Some(entry) = HIT_REGIONS.lock().get_mut(w.label()) {
+            entry.shape = None;
+        }
+    });
 }
 
 /// A left / right dock is this much thicker than the horizontal bar (`SIDE_SCALE` in DockContainer.tsx).
@@ -670,7 +793,7 @@ pub fn on_modal_destroyed(label: &str) {
         graphics::set_panel(0, None);
     }
     HIT_REGIONS.lock().remove(label);
-    super::telemetry::set_demand(label, false);
+    super::telemetry::set_demand(label, false, None);
     memory::request_trim(memory::WINDOW_CLOSE_TRIM_DELAY);
 }
 
@@ -703,6 +826,7 @@ struct HitEntry {
 
 static HIT_REGIONS: Lazy<Mutex<HashMap<String, HitEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static HIT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static HIT_DIRTY: AtomicBool = AtomicBool::new(true);
 
 pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: bool, hold: bool, css_width: f64) {
     let label = window.label().to_string();
@@ -735,6 +859,7 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
             }
         }
     }
+    HIT_DIRTY.store(true, Ordering::Release);
     if unshape != 0 {
         set_window_shape(HWND(unshape as *mut core::ffi::c_void), None);
     }
@@ -801,29 +926,54 @@ fn contains(r: &RECT, p: POINT) -> bool {
 const POLL_NEAR_PX: i32 = 240;
 const HIT_TEST_EVERY: Duration = Duration::from_millis(33);
 const HIT_TEST_IDLE_EVERY: Duration = Duration::from_millis(100);
+const HIT_TEST_HIDDEN_EVERY: Duration = Duration::from_millis(250);
+const HIT_STYLE_REASSERT_EVERY: Duration = Duration::from_secs(1);
+
+struct HitTestState {
+    last_cursor: Option<POINT>,
+    last_near: bool,
+    lingering: bool,
+    last_assert: Instant,
+    states: Vec<(isize, bool, bool, Option<Option<RECT>>)>,
+    rects: Vec<RECT>,
+}
 
 /// One hit-test pass. Returns whether the cursor is near an interactive rect (fast polling).
-fn hit_test_tick() -> bool {
+fn hit_test_tick(state: &mut HitTestState) -> bool {
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
     }
-    let mut near = false;
     let now = Instant::now();
+    let dirty = HIT_DIRTY.swap(false, Ordering::AcqRel);
+    let moved = state.last_cursor != Some(cursor);
+    let reassert = now.duration_since(state.last_assert) >= HIT_STYLE_REASSERT_EVERY;
+    if !moved && !dirty && !state.lingering && !reassert {
+        return state.last_near;
+    }
+    state.last_cursor = Some(cursor);
+    if reassert {
+        state.last_assert = now;
+    }
+    let mut near = false;
+    let mut lingering = false;
     // Decide under the lock, act after releasing it: the Tauri call dispatches to the main
     // thread, which may itself be waiting for this lock inside `set_hit_regions`.
     // (hwnd, interactive, the cursor just crossed in or out, a new window shape to apply)
-    let mut states: Vec<(isize, bool, bool, Option<Option<RECT>>)> = Vec::new();
+    state.states.clear();
     {
         let mut map = HIT_REGIONS.lock();
         for (label, entry) in map.iter_mut() {
             let mapping = client_mapping(entry.hwnd, entry.css_width);
-            let rects: Vec<RECT> = mapping.map(|(origin, scale)| entry.rects.iter().map(|r| screen_rect(r, origin, scale)).collect()).unwrap_or_default();
+            state.rects.clear();
+            if let Some((origin, scale)) = mapping {
+                state.rects.extend(entry.rects.iter().map(|r| screen_rect(r, origin, scale)));
+            }
             let interactive = if entry.capture_all {
                 true
             } else {
-                near |= near_any(cursor, &rects, POLL_NEAR_PX);
-                rects.iter().any(|r| contains(r, cursor))
+                near |= near_any(cursor, &state.rects, POLL_NEAR_PX);
+                state.rects.iter().any(|r| contains(r, cursor))
             };
             near |= interactive;
             let crossed = crossed_edge(entry.interactive, interactive);
@@ -834,8 +984,9 @@ fn hit_test_tick() -> bool {
                     entry.held_at = Some(now);
                 }
                 let open = entry.held_at.is_some_and(|t| now.duration_since(t) < SHAPE_LINGER);
+                lingering |= open && !entry.hold && !entry.capture_all;
                 let wanted = match (open, mapping, hwnd_rect(entry.hwnd)) {
-                    (false, Some((_, scale)), Some(window)) => dock_shape(&rects, window, (SHAPE_MARGIN * scale).round() as i32),
+                    (false, Some((_, scale)), Some(window)) => dock_shape(&state.rects, window, (SHAPE_MARGIN * scale).round() as i32),
                     _ => None,
                 };
                 if entry.shape != Some(wanted) {
@@ -843,12 +994,12 @@ fn hit_test_tick() -> bool {
                     reshape = Some(wanted);
                 }
             }
-            if entry.hwnd != 0 {
-                states.push((entry.hwnd, interactive, crossed, reshape));
+            if entry.hwnd != 0 && (crossed || reshape.is_some() || dirty || reassert) {
+                state.states.push((entry.hwnd, interactive, crossed, reshape));
             }
         }
     }
-    for (hwnd, interactive, crossed, reshape) in states {
+    for &(hwnd, interactive, crossed, reshape) in &state.states {
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             continue;
@@ -856,20 +1007,16 @@ fn hit_test_tick() -> bool {
         if let Some(shape) = reshape {
             set_window_shape(hwnd, shape);
         }
-        // Re-asserted on every tick, not only when the cached state flips: a click-through style lost to
-        // anything else (a tao flag setter, WebView2) left the whole dock window, popover space included
-        // (~half of a 1080p screen), swallowing clicks while the cache still said click-through.
-        // Cheap: one GetWindowLongPtrW, and a write only when the bit is wrong.
+        // Re-asserted on every state change, region update, and 1 s safety tick: a click-through
+        // style lost to anything else (a tao flag setter, WebView2) is healed immediately.
         set_click_through(hwnd, !interactive);
-        // Same for the caption tao may put back: a shaped window with one paints a title band.
         set_overlay_style(hwnd);
-        // The move that crossed the edge went to the window on the other side: in, to the app below (we were
-        // still click-through), so the hovered icon would only magnify on the next physical move; out, to the
-        // dock, so the page below (a video player's controls) would not see the pointer come back.
         if crossed {
             repost_cursor();
         }
     }
+    state.last_near = near;
+    state.lingering = lingering;
     near
 }
 
@@ -950,9 +1097,26 @@ pub fn start_hit_testing() {
     }
     std::thread::Builder::new()
         .name("lucent-hittest".into())
-        .spawn(|| loop {
-            let near = hit_test_tick();
-            std::thread::sleep(if near { HIT_TEST_EVERY } else { HIT_TEST_IDLE_EVERY });
+        .spawn(|| {
+            let mut state = HitTestState {
+                last_cursor: None,
+                last_near: false,
+                lingering: false,
+                last_assert: Instant::now() - HIT_STYLE_REASSERT_EVERY,
+                states: Vec::with_capacity(4),
+                rects: Vec::with_capacity(8),
+            };
+            loop {
+                let near = hit_test_tick(&mut state);
+                let sleep_for = if near || state.lingering {
+                    HIT_TEST_EVERY
+                } else if main_dock_hidden() && !extra_dock_visible() {
+                    HIT_TEST_HIDDEN_EVERY
+                } else {
+                    HIT_TEST_IDLE_EVERY
+                };
+                std::thread::sleep(sleep_for);
+            }
         })
         .expect("spawn hit-test thread");
 }
@@ -1029,7 +1193,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     result
 }
 
-/// Wraps an overlay's window procedure in `overlay_proc` once. GWLP_WNDPROC works from any thread of the process.
+/// Wraps an overlay's window procedure in `overlay_proc` once. Must run on the window-owning main thread.
 fn wrap_overlay_proc(hwnd: HWND) {
     let key = hwnd.0 as isize;
     let mut procs = OVERLAY_PROCS.lock();
@@ -1066,6 +1230,19 @@ static OVERLAY_READY: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::ne
 pub fn mark_overlay_ready(app: &AppHandle, label: &str) {
     if !is_dock_label(label) && label != "toast" {
         return;
+    }
+    if label.starts_with("dock-") && !is_extra_dock_needed(app, label) {
+        if let Some(window) = app.get_webview_window(label) {
+            destroy_extra_dock(&window);
+        } else {
+            cleanup_extra_dock_state(label);
+        }
+        return;
+    }
+    // Resync slide state on first load or webview reload (replaces the old 5 s global broadcast timer).
+    if label == "dock" {
+        let _ = app.emit_to("dock", "dock:autohide", MAIN_AUTO_HIDDEN.load(Ordering::SeqCst));
+        let _ = app.emit_to("dock", "dock:fullscreen", MAIN_FULLSCREEN.load(Ordering::SeqCst));
     }
     {
         let mut ready = OVERLAY_READY.lock();
@@ -1150,6 +1327,9 @@ pub const SHELL_CLASSES: &[&str] = &[
 pub struct ForegroundInfo {
     pub class: String,
     pub own_process: bool,
+    pub visible: bool,
+    pub iconic: bool,
+    pub cloaked: bool,
     pub zoomed: bool,
     pub has_caption: bool,
     /// WS_THICKFRAME: a resizable frame (normal maximized apps keep it, borderless games drop it).
@@ -1158,12 +1338,21 @@ pub struct ForegroundInfo {
     pub monitor: RECT,
 }
 
+/// Shell notification state relevant to fullscreen detection (`SHQueryUserNotificationState`).
+/// `QUNS_BUSY` is intentionally excluded because normal windowed apps/games can trigger it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenSignal {
+    None,
+    Presentation,
+    D3dFullscreen,
+}
+
 /// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
 /// (exclusive or borderless) app on the dock's monitor. A game running in the background never
 /// keeps the dock hidden: the moment Alt+Tab / Win / a click moves the foreground elsewhere this
-/// returns false. `d3d_fullscreen` (SHQueryUserNotificationState) only vouches for a foreground
+/// returns false. `signal` (`SHQueryUserNotificationState`) only vouches for a foreground
 /// window that already covers the dock's monitor.
-pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_fullscreen: bool) -> bool {
+pub fn should_hide_for_signal(fg: Option<&ForegroundInfo>, dock_monitor: RECT, signal: FullscreenSignal) -> bool {
     let Some(fg) = fg else { return false };
     if fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
         return false;
@@ -1182,13 +1371,35 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
     if fg.zoomed {
         return !fg.has_caption && !fg.has_thick_frame;
     }
-    // Exclusive fullscreen may keep a caption style; then D3D state must vouch for it.
-    !fg.has_caption || d3d_fullscreen
+    // A captioned window with a thick resize frame (e.g. a windowed game sized to the monitor)
+    // stays visible under QUNS_PRESENTATION_MODE; only exclusive D3D fullscreen overrides it.
+    if fg.has_caption {
+        if fg.has_thick_frame {
+            return signal == FullscreenSignal::D3dFullscreen;
+        }
+        return signal != FullscreenSignal::None;
+    }
+    true
+}
+
+/// Legacy boolean wrapper (`true` maps to `FullscreenSignal::Presentation`).
+#[cfg(test)]
+pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_fullscreen: bool) -> bool {
+    let signal = if d3d_fullscreen { FullscreenSignal::Presentation } else { FullscreenSignal::None };
+    should_hide_for_signal(fg, dock_monitor, signal)
+}
+
+/// Live-window fullscreen decision: ignores invisible, minimized (`IsIconic`), or DWM-cloaked
+/// foreground windows (e.g. suspended UWP apps or windows on another virtual desktop).
+fn should_hide_window(fg: Option<&ForegroundInfo>, dock_monitor: RECT, signal: FullscreenSignal) -> bool {
+    let live = fg.filter(|f| f.visible && !f.iconic && !f.cloaked);
+    should_hide_for_signal(live, dock_monitor, signal)
 }
 
 /// « Seulement sur le bureau »: the desktop, a shell surface (Start, Alt+Tab, the tray) or Lucent is in front.
+/// Invisible, iconic, or cloaked windows are not visible over the desktop.
 pub fn desktop_in_front(fg: Option<&ForegroundInfo>) -> bool {
-    fg.is_none_or(|fg| fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()))
+    fg.is_none_or(|fg| !fg.visible || fg.iconic || fg.cloaked || fg.own_process || SHELL_CLASSES.contains(&fg.class.as_str()))
 }
 
 /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
@@ -1201,10 +1412,33 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
+        let extended_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top;
+        if !extended_ok {
+            GetWindowRect(hwnd, &mut rect).ok()?;
+        }
+        let mut cloaked_val = 0u32;
+        let cloaked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked_val as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked_val != 0;
         Some(ForegroundInfo {
             class: class_name(hwnd),
             own_process: pid == GetCurrentProcessId(),
+            visible: IsWindowVisible(hwnd).as_bool(),
+            iconic: IsIconic(hwnd).as_bool(),
+            cloaked,
             zoomed: IsZoomed(hwnd).as_bool(),
             has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
             has_thick_frame: style & WS_THICKFRAME.0 != 0,
@@ -1214,27 +1448,53 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
     }
 }
 
-fn d3d_fullscreen() -> bool {
+fn fullscreen_signal() -> FullscreenSignal {
     match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_BUSY,
-        Err(_) => false,
+        Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN => FullscreenSignal::D3dFullscreen,
+        Ok(state) if state == QUNS_PRESENTATION_MODE => FullscreenSignal::Presentation,
+        _ => FullscreenSignal::None,
     }
 }
 
-/// Should the dock be hidden right now? Decided from the *current* foreground window only.
-fn fullscreen_in_front(dock_hwnd: HWND) -> bool {
-    let Some(dock_monitor) = monitor_rect_of(dock_hwnd) else { return false };
-    let fg = foreground_info(unsafe { GetForegroundWindow() });
-    should_hide_for(fg.as_ref(), dock_monitor, d3d_fullscreen())
+fn dock_should_hide(
+    fg: Option<&ForegroundInfo>,
+    dock_monitor: Option<RECT>,
+    enabled: bool,
+    desktop_only: bool,
+    signal: FullscreenSignal,
+) -> bool {
+    let app_in_front = desktop_only && !desktop_in_front(fg);
+    app_in_front || (enabled && dock_monitor.is_some_and(|m| should_hide_window(fg, m, signal)))
+}
+
+fn slide_out_interrupted(
+    interrupted: bool,
+    fg: Option<&ForegroundInfo>,
+    dock_monitor: Option<RECT>,
+    enabled: bool,
+    desktop_only: bool,
+    signal: FullscreenSignal,
+) -> bool {
+    interrupted && !dock_should_hide(fg, dock_monitor, enabled, desktop_only, signal)
 }
 
 /// Foreground-change wake-up for the watcher (fed by the sentinel's EVENT_SYSTEM_FOREGROUND hook).
 static FG_WAKE: Lazy<(Mutex<bool>, Condvar)> = Lazy::new(|| (Mutex::new(false), Condvar::new()));
+/// Display-change signal set by `sentinel::wnd_proc` on `WM_DISPLAYCHANGE`.
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// Called from the WinEvent hook: re-evaluate fullscreen immediately instead of on the next tick.
 pub fn notify_foreground_changed() {
     let (lock, cvar) = &*FG_WAKE;
     *lock.lock() = true;
+    cvar.notify_one();
+}
+
+/// Called from the sentinel window proc on `WM_DISPLAYCHANGE` (non-blocking leaf wake).
+pub fn notify_display_change() {
+    DISPLAY_CHANGED.store(true, Ordering::SeqCst);
+    let (lock, cvar) = &*FG_WAKE;
+    let _guard = lock.lock();
     cvar.notify_one();
 }
 
@@ -1248,11 +1508,61 @@ fn wait_foreground_change(timeout: Duration) -> bool {
     std::mem::replace(&mut *pending, false)
 }
 
+/// Wait up to `timeout` for either a foreground change or a display change. Returns true when a
+/// foreground change arrived.
+fn wait_watcher_wake(timeout: Duration) -> bool {
+    let (lock, cvar) = &*FG_WAKE;
+    let mut pending = lock.lock();
+    if !*pending && !DISPLAY_CHANGED.load(Ordering::SeqCst) {
+        let _ = cvar.wait_for(&mut pending, timeout);
+    }
+    std::mem::replace(&mut *pending, false)
+}
+
+/// Canonical monitor topology entry: `(name, x, y, width, height, scale_milli)`.
+pub type MonitorSnapshotEntry = (Option<String>, i32, i32, u32, u32, u64);
+
+/// Pure helper: sorted snapshot of all monitors' `(name, x, y, width, height, scale_milli)`.
+pub fn monitor_topology_snapshot<I>(monitors: I) -> Vec<MonitorSnapshotEntry>
+where
+    I: IntoIterator<Item = MonitorSnapshotEntry>,
+{
+    let mut snap: Vec<MonitorSnapshotEntry> = monitors.into_iter().collect();
+    snap.sort();
+    snap
+}
+
+/// Pure helper: did the monitor topology change between `prev` and `curr`?
+/// Ignores the initial baseline (`prev.is_none()`) and empty transient lists.
+pub fn topology_changed(prev: Option<&[MonitorSnapshotEntry]>, curr: &[MonitorSnapshotEntry]) -> bool {
+    let Some(prev) = prev else { return false };
+    if curr.is_empty() {
+        return false;
+    }
+    prev != curr
+}
+
+fn app_topology_snapshot(app: &AppHandle) -> Vec<MonitorSnapshotEntry> {
+    let monitors = app.available_monitors().unwrap_or_default();
+    monitor_topology_snapshot(monitors.into_iter().map(|m| {
+        (
+            m.name().cloned(),
+            m.position().x,
+            m.position().y,
+            m.size().width,
+            m.size().height,
+            (m.scale_factor() * 1000.0).round() as u64,
+        )
+    }))
+}
+
 /// Fallback poll when no foreground event arrives (exclusive-fullscreen transitions do not
-/// always raise one).
-const FULLSCREEN_POLL: Duration = Duration::from_millis(150);
-/// Taskbar enforcement / affinity / display-change checks keep their 500 ms cadence.
-const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(500);
+/// always raise one). Foreground changes still wake instantaneously via `EVENT_SYSTEM_FOREGROUND`.
+const FULLSCREEN_POLL: Duration = Duration::from_millis(500);
+/// Taskbar enforcement / affinity / DWM checks keep a 1 s cadence.
+const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(1000);
+/// Monitor topology safety check (`WM_DISPLAYCHANGE` still reacts immediately).
+const TOPOLOGY_SAFETY_EVERY: Duration = Duration::from_secs(5);
 /// Slide-out animation length before the dock is truly hidden.
 const SLIDE_OUT: Duration = Duration::from_millis(300);
 
@@ -1634,8 +1944,12 @@ fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     let _ = app.emit("dock:autohide", auto_hidden);
     let _ = app.emit("dock:fullscreen", fullscreen);
     if fullscreen_changed || auto_changed {
-        super::telemetry::set_dock_hidden(fullscreen || auto_hidden);
+        let main_hidden = fullscreen || auto_hidden;
+        super::telemetry::set_dock_hidden(main_hidden);
         super::audio::refresh_music();
+        if !main_hidden {
+            super::media_smtc::wake();
+        }
     }
 }
 
@@ -1653,10 +1967,10 @@ pub fn start_fullscreen_watch(app: AppHandle) {
         .name("lucent-fullscreen".into())
         .spawn(move || {
             let mut hidden = false;
-            let mut last_monitor: Option<(i32, i32, u32, u32, u64)> = None;
+            let mut last_topology: Option<Vec<MonitorSnapshotEntry>> = None;
             let mut cached_hwnd: isize = 0;
             let mut last_housekeeping = Instant::now() - HOUSEKEEPING_EVERY;
-            let mut last_broadcast = Instant::now();
+            let mut last_topo_check = Instant::now() - TOPOLOGY_SAFETY_EVERY;
             let mut auto = AutoHide::default();
             let mut fullscreen = false;
             let mut last_fullscreen_check = Instant::now() - FULLSCREEN_POLL;
@@ -1668,11 +1982,11 @@ pub fn start_fullscreen_watch(app: AppHandle) {
             let mut extra_hidden: HashMap<String, bool> = HashMap::new();
             let mut extra_auto: HashMap<String, AutoHide> = HashMap::new();
             let mut stale: HashMap<String, StaleHold> = HashMap::new();
-            let mut last_monitor_count = 0usize;
             let mut dwm = super::compositor::RestartWatch::default();
             loop {
                 let auto_on = app.state::<AppState>().settings.read().auto_hide_dock;
-                let foreground_changed = wait_foreground_change(if auto_on { auto_poll.min(FULLSCREEN_POLL) } else { FULLSCREEN_POLL });
+                let foreground_changed = wait_watcher_wake(if auto_on { auto_poll.min(FULLSCREEN_POLL) } else { FULLSCREEN_POLL });
+                let display_changed = DISPLAY_CHANGED.swap(false, Ordering::SeqCst);
 
                 let Some(dock) = app.get_webview_window("dock") else { continue };
                 if cached_hwnd == 0 {
@@ -1683,7 +1997,8 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                 }
                 let dock_hwnd = HWND(cached_hwnd as *mut core::ffi::c_void);
 
-                if last_housekeeping.elapsed() >= HOUSEKEEPING_EVERY {
+                let do_housekeeping = last_housekeeping.elapsed() >= HOUSEKEEPING_EVERY;
+                if do_housekeeping {
                     last_housekeeping = Instant::now();
                     // A new dwm.exe forgot every window's transparency: the dock became a black band.
                     if dwm.step(super::compositor::compositor_window()) {
@@ -1691,31 +2006,24 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     }
                     taskbar::enforce_hidden();
                     graphics::dxgi_capture::verify_affinity();
-                    // A screen plugged in or out: add / drop its extra dock.
-                    let count = app.available_monitors().map(|m| m.len()).unwrap_or(0);
-                    if last_monitor_count != 0 && count != last_monitor_count {
-                        relayout_and_broadcast(&app);
-                    }
-                    last_monitor_count = count;
-                    // Display configuration changes (resolution / DPI / monitor unplugged).
-                    if let Ok(Some(monitor)) = dock.current_monitor() {
-                        let key = (
-                            monitor.position().x,
-                            monitor.position().y,
-                            monitor.size().width,
-                            monitor.size().height,
-                            (monitor.scale_factor() * 1000.0) as u64,
-                        );
-                        if last_monitor.is_some_and(|prev| prev != key) {
-                            relayout_and_broadcast(&app);
-                        }
-                        last_monitor = Some(key);
-                    }
                 }
-                if last_broadcast.elapsed() >= Duration::from_secs(5) {
-                    // Periodic re-broadcast so a reloaded webview resyncs its slide state.
-                    last_broadcast = Instant::now();
-                    emit_hidden(&app, hidden, auto.is_hidden());
+                // Display changes arrive instantly via WM_DISPLAYCHANGE; run topology safety check every 5 s.
+                if display_changed || last_topology.is_none() || last_topo_check.elapsed() >= TOPOLOGY_SAFETY_EVERY {
+                    last_topo_check = Instant::now();
+                    let snap = app_topology_snapshot(&app);
+                    let topo_diff = topology_changed(last_topology.as_deref(), &snap);
+                    if !snap.is_empty() {
+                        last_topology = Some(snap);
+                    }
+                    if display_changed || topo_diff {
+                        relayout_and_broadcast(&app);
+                    } else if !hidden && !auto.is_hidden() {
+                        if let (Some(actual), Some(expected)) = (hwnd_rect(cached_hwnd), expected_dock_rect(&app)) {
+                            if rect_drifted(actual, expected) {
+                                relayout_and_broadcast(&app);
+                            }
+                        }
+                    }
                 }
 
                 let (enabled, auto_on, edge, dwell_on, desktop_only) = {
@@ -1723,33 +2031,50 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     let s = s.settings.read();
                     (s.hide_on_fullscreen, s.auto_hide_dock, DockEdge::parse(&s.position), s.fullscreen_dwell_reveal, s.desktop_only)
                 };
+                // Snapshot extra docks once per tick instead of cloning `webview_windows()` 3x per iteration.
+                let docks = extra_docks(&app);
                 // The fullscreen rule keeps its own cadence even while auto-hide polls at 35 ms.
                 if foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
                     last_fullscreen_check = Instant::now();
-                    // Desktop-only mode hides every dock over any app window, the same way a fullscreen app does.
-                    let app_in_front = desktop_only && !desktop_in_front(foreground_info(unsafe { GetForegroundWindow() }).as_ref());
-                    fullscreen = app_in_front || (enabled && fullscreen_in_front(dock_hwnd));
+                    // Query foreground window info and shell notification state ONCE for all docks.
+                    let fg = foreground_info(unsafe { GetForegroundWindow() });
+                    let signal = if enabled { fullscreen_signal() } else { FullscreenSignal::None };
+                    let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
+                    fullscreen = app_in_front || (enabled && monitor_rect_of(dock_hwnd).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
                     // Each extra dock hides only for a fullscreen app on its own monitor.
-                    let mut any_visible = false;
-                    let docks = extra_docks(&app);
+                    let mut visible_extras: Vec<String> = Vec::new();
+                    let mut extra_changed = false;
                     extra_hidden.retain(|label, _| docks.iter().any(|w| w.label() == label));
-                    for window in docks {
+                    for window in &docks {
                         let Ok(raw) = window.hwnd() else { continue };
-                        let hide = app_in_front || (enabled && fullscreen_in_front(HWND(raw.0)));
-                        let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);
-                        let tucked = extra_auto.get(window.label()).is_some_and(AutoHide::is_hidden);
-                        any_visible |= !hide && !tucked;
+                        let hide = app_in_front || (enabled && monitor_rect_of(HWND(raw.0)).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
+                        let label = window.label().to_string();
+                        let was = extra_hidden.insert(label.clone(), hide).unwrap_or(false);
+                        let tucked = extra_auto.get(&label).is_some_and(AutoHide::is_hidden);
+                        if !hide && !tucked {
+                            visible_extras.push(label.clone());
+                        }
                         if hide != was {
-                            let _ = app.emit("dock:autohide-extra", (window.label(), hide || tucked));
+                            extra_changed = true;
+                            let _ = app.emit("dock:autohide-extra", (label, hide || tucked));
                         }
                         if hide && !was {
-                            hide_overlay(&window);
+                            hide_overlay(window);
                         } else if !hide && (was || foreground_changed) {
-                            show_no_activate(&window);
+                            show_no_activate(window);
                         }
                     }
+                    if extra_changed {
+                        graphics::dxgi_capture::wake();
+                    }
+                    let any_visible = !visible_extras.is_empty();
+                    update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
                     if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
                         super::audio::refresh_music();
+                        if any_visible {
+                            super::telemetry::notify_wake();
+                            super::media_smtc::wake();
+                        }
                     }
                 }
                 // Edge hover never reveals the dock over a fullscreen app (aim flicks); only the opt-in
@@ -1831,15 +2156,15 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             None => {}
                         }
                         // Every extra dock slides away on its own, from its own rects and screen edge.
-                        let docks = extra_docks(&app);
                         extra_auto.retain(|label, _| docks.iter().any(|w| w.label() == label));
-                        for window in docks {
+                        let mut vis_changed = false;
+                        for window in &docks {
                             let label = window.label().to_string();
                             if extra_hidden.get(&label).copied().unwrap_or(false) {
                                 continue;
                             }
                             let machine = extra_auto.entry(label.clone()).or_default();
-                            let sample = if auto_on { sample_extra(&window, edge) } else { Some((AutoHideSample::default(), true)) };
+                            let sample = if auto_on { sample_extra(window, edge) } else { Some((AutoHideSample::default(), true)) };
                             let Some((mut s, near)) = sample else { continue };
                             s.hold |= genie && !machine.is_hidden();
                             if near || matches!(machine.phase, AutoHidePhase::Leaving(_)) {
@@ -1847,25 +2172,46 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             }
                             match machine.step(auto_on, s, Instant::now()) {
                                 Some(AutoHideEffect::StartHide) => {
-                                    graphics::dxgi_capture::extra_tucked(&label, true);
+                                    vis_changed = true;
                                     let _ = app.emit("dock:autohide-extra", (label, true));
                                 }
+                                Some(AutoHideEffect::FinishHide) => {
+                                    graphics::dxgi_capture::extra_tucked(&label, true);
+                                }
                                 Some(AutoHideEffect::Reveal) => {
-                                    show_no_activate(&window);
+                                    vis_changed = true;
+                                    show_no_activate(window);
                                     graphics::dxgi_capture::extra_tucked(&label, false);
                                     let _ = app.emit("dock:autohide-extra", (label, false));
                                 }
-                                _ => {}
+                                None => {}
+                            }
+                        }
+                        if vis_changed {
+                            let visible_extras: Vec<String> = docks
+                                .iter()
+                                .map(|w| w.label().to_string())
+                                .filter(|l| !extra_hidden.get(l).copied().unwrap_or(false) && !extra_auto.get(l).is_some_and(AutoHide::is_hidden))
+                                .collect();
+                            let any_visible = !visible_extras.is_empty();
+                            update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
+                            if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
+                                super::audio::refresh_music();
+                                if any_visible {
+                                    super::telemetry::notify_wake();
+                                    super::media_smtc::wake();
+                                }
                             }
                         }
                         // Watchdog: a hold whose close event never came (pointerleave lost when the window went
                         // click-through, a drag that lost its pointerup) froze auto-hide, and a stuck capture kept
                         // the whole dock window eating clicks. The dock closes what it has open (hitRegions.ts).
                         let now = Instant::now();
-                        let mut docks: Vec<(String, HWND)> = vec![("dock".to_string(), dock_hwnd)];
-                        docks.extend(extra_docks(&app).iter().filter_map(|w| Some((w.label().to_string(), HWND(w.hwnd().ok()?.0)))));
-                        stale.retain(|label, _| docks.iter().any(|(l, _)| l == label));
-                        for (label, hwnd) in docks {
+                        let mut dock_hwnds: Vec<(String, HWND)> = Vec::with_capacity(1 + docks.len());
+                        dock_hwnds.push(("dock".to_string(), dock_hwnd));
+                        dock_hwnds.extend(docks.iter().filter_map(|w| Some((w.label().to_string(), HWND(w.hwnd().ok()?.0)))));
+                        stale.retain(|label, _| dock_hwnds.iter().any(|(l, _)| l == label));
+                        for (label, hwnd) in dock_hwnds {
                             let idle = hold_is_idle(&label, hwnd);
                             if stale.entry(label.clone()).or_default().step(idle, now) {
                                 eprintln!("[lucent] released a stale hold in {label}");
@@ -1884,9 +2230,22 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                 if hide_now {
                     emit_hidden(&app, true, auto.is_hidden());
                     // Let the slide-out finish, but abort if the foreground moves on meanwhile
-                    // (Alt+Tab straight out of the game): hiding follows the current foreground only.
+                    // (Alt+Tab straight out of the game or back to the desktop): hiding follows the current foreground only.
                     let interrupted = wait_foreground_change(SLIDE_OUT);
-                    if interrupted && !(enabled && fullscreen_in_front(dock_hwnd)) {
+                    let abort_hide = if interrupted {
+                        let fg = foreground_info(unsafe { GetForegroundWindow() });
+                        slide_out_interrupted(
+                            true,
+                            fg.as_ref(),
+                            monitor_rect_of(dock_hwnd),
+                            enabled,
+                            desktop_only,
+                            fullscreen_signal(),
+                        )
+                    } else {
+                        false
+                    };
+                    if abort_hide {
                         fullscreen = false;
                         emit_hidden(&app, false, auto.is_hidden());
                         continue;
@@ -2249,7 +2608,18 @@ mod tests {
     const MON2: RECT = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
 
     fn fg(class: &str, rect: RECT) -> ForegroundInfo {
-        ForegroundInfo { class: class.into(), own_process: false, zoomed: false, has_caption: false, has_thick_frame: false, rect, monitor: MON }
+        ForegroundInfo {
+            class: class.into(),
+            own_process: false,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+            zoomed: false,
+            has_caption: false,
+            has_thick_frame: false,
+            rect,
+            monitor: MON,
+        }
     }
 
     #[test]
@@ -2350,6 +2720,60 @@ mod tests {
         // A maximized app that only dropped its caption still has its resize frame: dock stays.
         let framed = ForegroundInfo { zoomed: true, has_thick_frame: true, ..fg("Chrome_WidgetWin_1", MON) };
         assert!(!should_hide_for(Some(&framed), MON, true));
+    }
+
+    #[test]
+    fn captioned_thick_frame_windowed_game_only_hides_for_d3d_fullscreen() {
+        // Issue #176: a captioned, resizable windowed game covering the monitor (e.g. Geometry Dash
+        // windowed) must NOT hide the dock under QUNS_PRESENTATION_MODE / should_hide_for(..., true),
+        // and only hides when exclusive D3D fullscreen (QUNS_RUNNING_D3D_FULL_SCREEN) is active.
+        let windowed_game = ForegroundInfo { has_caption: true, has_thick_frame: true, ..fg("GLFW30", MON) };
+        assert!(!should_hide_for_signal(Some(&windowed_game), MON, FullscreenSignal::None));
+        assert!(!should_hide_for_signal(Some(&windowed_game), MON, FullscreenSignal::Presentation));
+        assert!(!should_hide_for(Some(&windowed_game), MON, true));
+        assert!(should_hide_for_signal(Some(&windowed_game), MON, FullscreenSignal::D3dFullscreen));
+    }
+
+    #[test]
+    fn invisible_iconic_and_cloaked_foreground_windows_never_hide_the_dock() {
+        let base = fg("UnrealWindow", MON);
+        let invisible = ForegroundInfo { visible: false, ..base.clone() };
+        let iconic = ForegroundInfo { iconic: true, ..base.clone() };
+        let cloaked = ForegroundInfo { cloaked: true, ..base.clone() };
+
+        assert!(should_hide_window(Some(&base), MON, FullscreenSignal::D3dFullscreen));
+        assert!(!should_hide_window(Some(&invisible), MON, FullscreenSignal::D3dFullscreen));
+        assert!(!should_hide_window(Some(&iconic), MON, FullscreenSignal::D3dFullscreen));
+        assert!(!should_hide_window(Some(&cloaked), MON, FullscreenSignal::D3dFullscreen));
+
+        // Desktop-only mode also ignores invisible, minimized, or cloaked windows.
+        assert!(!desktop_in_front(Some(&base)));
+        assert!(desktop_in_front(Some(&invisible)));
+        assert!(desktop_in_front(Some(&iconic)));
+        assert!(desktop_in_front(Some(&cloaked)));
+    }
+
+    #[test]
+    fn slide_out_interruption_respects_desktop_only_mode() {
+        let app_window = ForegroundInfo {
+            has_caption: true,
+            has_thick_frame: true,
+            ..fg("Chrome_WidgetWin_1", RECT { left: 100, top: 100, right: 1500, bottom: 900 })
+        };
+        let desktop = fg("Progman", MON);
+        let game = fg("UnrealWindow", MON);
+
+        // Switching to another normal app in desktop_only mode must NOT interrupt slide-out.
+        assert!(!slide_out_interrupted(true, Some(&app_window), Some(MON), false, true, FullscreenSignal::None));
+        assert!(!slide_out_interrupted(true, Some(&app_window), Some(MON), true, true, FullscreenSignal::None));
+        // Switching back to the desktop or Lucent DOES interrupt slide-out.
+        assert!(slide_out_interrupted(true, Some(&desktop), Some(MON), false, true, FullscreenSignal::None));
+        assert!(slide_out_interrupted(true, None, Some(MON), false, true, FullscreenSignal::None));
+        // Without desktop_only, switching from a game to a normal app interrupts slide-out, while staying on a game does not.
+        assert!(slide_out_interrupted(true, Some(&app_window), Some(MON), true, false, FullscreenSignal::None));
+        assert!(!slide_out_interrupted(true, Some(&game), Some(MON), true, false, FullscreenSignal::None));
+        // No interruption event means never aborted.
+        assert!(!slide_out_interrupted(false, Some(&desktop), Some(MON), true, true, FullscreenSignal::None));
     }
 
     #[test]
@@ -2522,6 +2946,73 @@ mod tests {
         assert_eq!(DockEdge::parse("bottom"), DockEdge::Bottom);
         assert_eq!(DockEdge::parse("sideways"), DockEdge::Bottom);
         assert_eq!(DockEdge::Top.as_str(), "top");
+    }
+
+    #[test]
+    fn monitor_topology_snapshot_sorts_and_ignores_order() {
+        let mon1 = (Some(r"\\.\DISPLAY1".to_string()), 0, 0, 1920, 1080, 1000);
+        let mon2 = (Some(r"\\.\DISPLAY2".to_string()), 1920, 0, 2560, 1440, 1250);
+        let snap_ab = monitor_topology_snapshot([mon1.clone(), mon2.clone()]);
+        let snap_ba = monitor_topology_snapshot([mon2, mon1]);
+        assert_eq!(snap_ab, snap_ba);
+        assert!(!topology_changed(Some(&snap_ab), &snap_ba));
+    }
+
+    #[test]
+    fn monitor_topology_diff_catches_resolution_dpi_position_and_count_changes() {
+        let mon1 = (Some(r"\\.\DISPLAY1".to_string()), 0, 0, 1920, 1080, 1000);
+        let mon2 = (Some(r"\\.\DISPLAY2".to_string()), 1920, 0, 2560, 1440, 1250);
+        let base = monitor_topology_snapshot([mon1.clone(), mon2.clone()]);
+        // Initial baseline and transient empty snapshots never trigger a relayout.
+        assert!(!topology_changed(None, &base));
+        assert!(!topology_changed(Some(&base), &[]));
+        // Same count (2 monitors): secondary resolution changed.
+        let res_changed = monitor_topology_snapshot([mon1.clone(), (mon2.0.clone(), 1920, 0, 3840, 2160, 1250)]);
+        assert!(topology_changed(Some(&base), &res_changed));
+        // Same count (2 monitors): secondary DPI changed.
+        let dpi_changed = monitor_topology_snapshot([mon1.clone(), (mon2.0.clone(), 1920, 0, 2560, 1440, 1500)]);
+        assert!(topology_changed(Some(&base), &dpi_changed));
+        // Same count (2 monitors): secondary position changed.
+        let pos_changed = monitor_topology_snapshot([mon1.clone(), (mon2.0.clone(), -2560, 0, 2560, 1440, 1250)]);
+        assert!(topology_changed(Some(&base), &pos_changed));
+        // Monitor unplugged (2 -> 1) or plugged in (1 -> 2).
+        let single = monitor_topology_snapshot([mon1]);
+        assert!(topology_changed(Some(&base), &single));
+        assert!(topology_changed(Some(&single), &base));
+    }
+
+    #[test]
+    fn rect_drifted_respects_deadband_and_detects_dpi_rescale() {
+        let expected = MonitorRect { x: 38, y: 552, width: 1843, height: 528 };
+        let exact = RECT { left: 38, top: 552, right: 38 + 1843, bottom: 552 + 528 };
+        assert!(!rect_drifted(exact, expected));
+        // 1 px rounding stays within LAYOUT_DEADBAND (2 px).
+        let within_deadband = RECT { left: 39, top: 551, right: 39 + 1842, bottom: 551 + 529 };
+        assert!(!rect_drifted(within_deadband, expected));
+        // Mixed-DPI WM_DPICHANGED rescale (e.g. 528 -> 660 px at 1.25x) or >= 2 px shift is detected.
+        let rescaled = RECT { left: 38, top: 420, right: 38 + 2304, bottom: 420 + 660 };
+        assert!(rect_drifted(rescaled, expected));
+        let shifted = RECT { left: 40, top: 552, right: 40 + 1843, bottom: 552 + 528 };
+        assert!(rect_drifted(shifted, expected));
+        let empty = RECT { left: 100, top: 100, right: 50, bottom: 50 };
+        assert!(rect_drifted(empty, expected));
+    }
+
+    #[test]
+    fn extra_dock_needed_reconciles_setting_monitors_and_index() {
+        assert!(!extra_dock_needed(false, 2, 1));
+        assert!(!extra_dock_needed(false, 0, 1));
+        assert!(!extra_dock_needed(true, 0, 1));
+        assert!(!extra_dock_needed(true, 2, 0));
+        assert!(extra_dock_needed(true, 2, 1));
+        assert!(extra_dock_needed(true, 2, 2));
+        assert!(!extra_dock_needed(true, 2, 3));
+
+        assert_eq!(extra_dock_index("dock-1"), Some(1));
+        assert_eq!(extra_dock_index("dock-2"), Some(2));
+        assert_eq!(extra_dock_index("dock-0"), None);
+        assert_eq!(extra_dock_index("dock"), None);
+        assert_eq!(extra_dock_index("dock-abc"), None);
     }
 }
 

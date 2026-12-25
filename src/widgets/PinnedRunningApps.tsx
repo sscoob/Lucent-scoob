@@ -11,10 +11,10 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppWindow as AppWindowIcon, Clock, FolderOpen, OctagonX, Pin, PinOff, Plus, ShieldCheck, UserRound, VolumeX, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { Popover } from "../components/ui";
-import { WindowPreviewCard } from "../components/WindowPreviewCard";
+import { clearWindowPreviewCache, WindowPreviewCard } from "../components/WindowPreviewCard";
 import { getHub, useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { canElevate, errorMessage, ipc, isExtraDock, subscribe } from "../lib/ipc";
@@ -61,7 +61,7 @@ const PREVIEW_DELAY_MS = 200;
 /** Grace period to reach the card from the icon (or slide to a neighbour) before it closes. */
 const PREVIEW_GRACE_MS = 250;
 
-function AppButton(props: {
+const AppButton = memo(function AppButton(props: {
   app: AppEntry;
   onError: (msg: string) => void;
   onHoverStart: (app: AppEntry, el: HTMLElement) => void;
@@ -172,10 +172,10 @@ function AppButton(props: {
   const target = app.launchPath;
   const elevatable = !!target && canElevate(target, app.exePath);
   const openProfile = (dir: string | null) => target && ipc.launchBrowserProfile(target, dir).catch((e) => onError(errorMessage(e)));
-  const ctxItems: MenuItem[] = [
+  // Build context menu items lazily only while right-click menu is open.
+  const buildCtxItems = (): MenuItem[] => [
     { id: "open", label: running ? t("apps.newWindow") : t("apps.open"), icon: AppWindowIcon, disabled: !target, onSelect: () => launch(running) },
     { id: "admin", label: t("apps.runAsAdmin"), icon: ShieldCheck, disabled: !elevatable, onSelect: () => target && ipc.launchAppAdmin(target).catch((e) => onError(errorMessage(e))) },
-    // A browser: a window in another profile, or a new profile to sign in with a second account.
     ...(profiles.length
       ? [{
           id: "profiles",
@@ -203,7 +203,6 @@ function AppButton(props: {
           icon: X,
           onSelect: closeAll,
         },
-        // Like Windows 11's taskbar (#33). Confirmed in a one-item submenu: unsaved work is lost.
         {
           id: "end-task",
           label: t("apps.endTask"),
@@ -228,7 +227,6 @@ function AppButton(props: {
           disabled: !app.launchPath,
           onSelect: () => app.launchPath && ipc.pinApp(app.launchPath, app.name, app.iconKey).then(onChanged, (e) => onError(errorMessage(e))),
         },
-    // Any program, not only the ones Lucent found: Windows' open dialog (.exe / .lnk).
     {
       id: "add-app",
       label: t("apps.addApp"),
@@ -318,31 +316,33 @@ function AppButton(props: {
           </span>
         )}
       </button>
-      <Popover anchor={ref} open={menu} onClose={() => setMenu(false)} width={260}>
-        <div className="mb-1 truncate px-1 font-semibold">{app.name}</div>
-        {app.windows.map((w) => (
-          <button
-            key={w.hwnd}
-            className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
-            onClick={() => {
-              setMenu(false);
-              activate(w.hwnd);
-            }}
-          >
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: w.isActive ? "var(--lb-accent)" : "var(--lb-muted)" }} />
-            <span className={`truncate ${w.isMinimized ? "lb-muted" : ""}`}>{w.title}</span>
-          </button>
-        ))}
-        {target && (
-          <button className="lb-card mt-1 w-full rounded-lg border-none px-2 py-1.5 text-start lb-muted" onClick={() => { setMenu(false); launch(true); }}>
-            {t("apps.newWindow")}
-          </button>
-        )}
-      </Popover>
-      {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctxItems} preferUp={getHub().position === "bottom"} onClose={() => setCtx(null)} />}
+      {(menu || app.windows.length > 1) && (
+        <Popover anchor={ref} open={menu} onClose={() => setMenu(false)} width={260}>
+          <div className="mb-1 truncate px-1 font-semibold">{app.name}</div>
+          {app.windows.map((w) => (
+            <button
+              key={w.hwnd}
+              className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
+              onClick={() => {
+                setMenu(false);
+                activate(w.hwnd);
+              }}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: w.isActive ? "var(--lb-accent)" : "var(--lb-muted)" }} />
+              <span className={`truncate ${w.isMinimized ? "lb-muted" : ""}`}>{w.title}</span>
+            </button>
+          ))}
+          {target && (
+            <button className="lb-card mt-1 w-full rounded-lg border-none px-2 py-1.5 text-start lb-muted" onClick={() => { setMenu(false); launch(true); }}>
+              {t("apps.newWindow")}
+            </button>
+          )}
+        </Popover>
+      )}
+      {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={buildCtxItems()} preferUp={getHub().position === "bottom"} onClose={() => setCtx(null)} />}
     </>
   );
-}
+});
 
 export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   const preview = usePreview() || Boolean(previewProp);
@@ -405,67 +405,70 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   const press = useRef<{ x: number; y: number; id: string; started: boolean; release: (() => void) | null } | null>(null);
   const swallowClick = useRef(false);
   const upRef = useRef<() => void>(() => undefined);
-  const shownIds = shown.map((a) => a.id);
-  const handlers: DragHandlers = {
-    onPointerDown: (e, id) => {
-      if (preview || vertical || e.button !== 0) return;
-      // A drag still open (its release lost) is ended first: overwriting it leaked its whole-window capture.
-      if (press.current?.started) handlers.onPointerUp();
-      press.current = { x: e.clientX, y: e.clientY, id, started: false, release: null };
-    },
-    onPointerMove: (e) => {
-      const p = press.current;
-      if (!p) return;
-      // No button down: the press whose release went elsewhere is stale. A plain hover must never start a drag.
-      if ((e.buttons & 1) === 0) {
-        if (p.started) handlers.onPointerUp();
-        else press.current = null;
-        return;
-      }
-      const dx = e.clientX - p.x;
-      if (!p.started) {
-        if (Math.abs(dx) <= 6 || Math.abs(dx) <= Math.abs(e.clientY - p.y) * 1.2) return;
-        const from = shownIds.indexOf(p.id);
-        const buttons = [...(stripRef.current?.querySelectorAll<HTMLElement>(":scope > [data-app-id]") ?? [])];
-        if (from < 0 || buttons.length !== shownIds.length) return void (press.current = null);
-        // The dock's own drag (pointer capture on the pill) must not see this one.
+  const shownIdsRef = useRef<string[]>([]);
+  shownIdsRef.current = shown.map((a) => a.id);
+  const orderedRef = useRef(ordered);
+  orderedRef.current = ordered;
+  const handlers: DragHandlers = useMemo(() => {
+    const h: DragHandlers = {
+      onPointerDown: (e, id) => {
+        if (preview || vertical || e.button !== 0) return;
+        if (press.current?.started) h.onPointerUp();
+        press.current = { x: e.clientX, y: e.clientY, id, started: false, release: null };
+      },
+      onPointerMove: (e) => {
+        const p = press.current;
+        if (!p) return;
+        if ((e.buttons & 1) === 0) {
+          if (p.started) h.onPointerUp();
+          else press.current = null;
+          return;
+        }
+        const dx = e.clientX - p.x;
+        if (!p.started) {
+          if (Math.abs(dx) <= 6 || Math.abs(dx) <= Math.abs(e.clientY - p.y) * 1.2) return;
+          const ids = shownIdsRef.current;
+          const from = ids.indexOf(p.id);
+          const buttons = [...(stripRef.current?.querySelectorAll<HTMLElement>(":scope > [data-app-id]") ?? [])];
+          if (from < 0 || buttons.length !== ids.length) return void (press.current = null);
+          e.stopPropagation();
+          p.started = true;
+          p.release = pushDragCapture(() => upRef.current());
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dismissPreview();
+          setDrag({ id: p.id, from, to: from, dx, rects: buttons.map((b) => b.getBoundingClientRect()) });
+          return;
+        }
         e.stopPropagation();
-        p.started = true;
-        p.release = pushDragCapture(() => upRef.current());
-        e.currentTarget.setPointerCapture(e.pointerId);
-        dismissPreview();
-        setDrag({ id: p.id, from, to: from, dx, rects: buttons.map((b) => b.getBoundingClientRect()) });
-        return;
-      }
-      e.stopPropagation();
-      setDrag((d) => {
-        if (!d) return d;
-        const center = d.rects[d.from].left + d.rects[d.from].width / 2 + dx;
-        const rtl = isRtl();
-        const to = d.rects.reduce((n, r, i) => n + (i !== d.from && (rtl ? r.left + r.width / 2 > center : r.left + r.width / 2 < center) ? 1 : 0), 0);
-        return { ...d, dx, to };
-      });
-    },
-    onPointerUp: () => {
-      const p = press.current;
-      press.current = null;
-      if (!p?.started) return;
-      p.release?.();
-      swallowClick.current = true;
-      window.setTimeout(() => (swallowClick.current = false), 400);
-      const d = dragRef.current;
-      setDrag(null);
-      if (!d || d.from === d.to) return;
-      // Visible icons are the first ones of the full order, so their indices match.
-      const appOrder = moveId(ordered.map((a) => a.id), d.from, d.to);
-      void patchSettings((x) => ({ ...x, appOrder })).catch((err) => setError(errorMessage(err)));
-    },
-    consumeClick: () => {
-      const was = swallowClick.current;
-      swallowClick.current = false;
-      return was;
-    },
-  };
+        setDrag((d) => {
+          if (!d) return d;
+          const center = d.rects[d.from].left + d.rects[d.from].width / 2 + dx;
+          const rtl = isRtl();
+          const to = d.rects.reduce((n, r, i) => n + (i !== d.from && (rtl ? r.left + r.width / 2 > center : r.left + r.width / 2 < center) ? 1 : 0), 0);
+          return { ...d, dx, to };
+        });
+      },
+      onPointerUp: () => {
+        const p = press.current;
+        press.current = null;
+        if (!p?.started) return;
+        p.release?.();
+        swallowClick.current = true;
+        window.setTimeout(() => (swallowClick.current = false), 400);
+        const d = dragRef.current;
+        setDrag(null);
+        if (!d || d.from === d.to) return;
+        const appOrder = moveId(orderedRef.current.map((a) => a.id), d.from, d.to);
+        void patchSettings((x) => ({ ...x, appOrder })).catch((err) => setError(errorMessage(err)));
+      },
+      consumeClick: () => {
+        const was = swallowClick.current;
+        swallowClick.current = false;
+        return was;
+      },
+    };
+    return h;
+  }, [preview, vertical, dismissPreview]);
   upRef.current = handlers.onPointerUp;
   const dragStyle = (index: number, id: string): React.CSSProperties | undefined => {
     if (!drag) return undefined;
@@ -576,7 +579,10 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   }, [dropId]);
 
   useEffect(() => {
-    if (slidAway) return;
+    if (slidAway) {
+      clearWindowPreviewCache();
+      return;
+    }
     let alive = true;
     let pending = false;
     const load = () => {

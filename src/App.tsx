@@ -3,12 +3,10 @@
 // by the backend and destroyed when closed (see window_manager::open_modal).
 
 import { lazy, Suspense, useEffect } from "react";
-import { AutomationEngine } from "./engine/AutomationEngine";
-import { startHub } from "./engine/DataHub";
+import { startHub, useHub } from "./engine/DataHub";
 import { applyTheme } from "./engine/ThemeEngine";
 import { I18nProvider, normalizeLang } from "./i18n";
-import { isMiniPlayerDetached, MiniPlayer } from "./widgets/MediaController";
-import { useSettings } from "./lib/hooks";
+import { isMiniPlayerDetached } from "./lib/miniPlayer";
 import { broadcast, ipc, isExtraDock, subscribe } from "./lib/ipc";
 import { installTooltips } from "./lib/tooltips";
 import { installActivityTrail, installErrorReporter } from "./lib/reportErrors";
@@ -16,6 +14,7 @@ import { installActivityTrail, installErrorReporter } from "./lib/reportErrors";
 // One chunk per window: each WebView2 renderer parses and keeps only the code it shows (the toast
 // window no longer carries Settings, the widget registry or the motion studio).
 const DockContainer = lazy(() => import("./components/DockContainer").then((m) => ({ default: m.DockContainer })));
+const MiniPlayer = lazy(() => import("./widgets/MediaController").then((m) => ({ default: m.MiniPlayer })));
 const MotionVideoStudio = lazy(() => import("./components/MotionVideoStudio").then((m) => ({ default: m.MotionVideoStudio })));
 const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 const SetupWizard = lazy(() => import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard })));
@@ -34,20 +33,22 @@ export function currentWindow(): WindowKind {
 }
 
 function useThemeSync(): void {
-  const settings = useSettings();
+  const theme = useHub((s) => s.settings?.theme);
+  const size = useHub((s) => s.settings?.size);
+  const accent = useHub((s) => s.settings?.accent);
+  const ecoMode = useHub((s) => s.settings?.ecoMode);
   useEffect(() => {
-    if (settings) applyTheme(settings.theme, settings.size, settings.accent);
+    if (theme && size && accent !== undefined) applyTheme(theme, size, accent);
     // « Mode économie »: CSS holds looping decorations still (index.css `html[data-eco]`).
-    if (settings) document.documentElement.dataset.eco = String(settings.ecoMode);
-  }, [settings]);
+    if (ecoMode !== undefined) document.documentElement.dataset.eco = String(ecoMode);
+  }, [theme, size, accent, ecoMode]);
 }
 
 function DockWindow() {
-  const settings = useSettings();
   // First launch: the Setup Wizard opens once settings say it was never finished.
-  const needsSetup = settings?.hasCompletedSetup === false;
+  const needsSetup = useHub((s) => !isExtraDock && s.settings?.hasCompletedSetup === false);
   // « CSS personnalisé » (#15): the user's own rules, after every built-in style so they win at equal specificity.
-  const customCss = settings?.customCss ?? "";
+  const customCss = useHub((s) => s.settings?.customCss ?? "");
   useEffect(() => {
     let style = document.getElementById("lucent-custom-css");
     if (!customCss) return void style?.remove();
@@ -66,18 +67,28 @@ function DockWindow() {
     if (!isExtraDock && isMiniPlayerDetached()) void ipc.openWindow("mini-player").catch(() => undefined);
   }, []);
   useEffect(() => {
-    const stopHub = startHub({ calendarTicks: true });
+    const stopHub = startHub({ calendarTicks: !isExtraDock });
     if (isExtraDock) return stopHub;
-    const stopEngine = AutomationEngine.start();
-    const offTest = subscribe("automation:test", ({ rule }) => {
-      const result = AutomationEngine.test(rule);
-      void broadcast("automation:test-result", { rule, ...result });
-    });
-    const offReset = subscribe("automation:reset", () => AutomationEngine.resetHistory());
+    let disposed = false;
+    let stopEngine: (() => void) | null = null;
+    let offTest: (() => void) | null = null;
+    let offReset: (() => void) | null = null;
+    void import("./engine/AutomationEngine")
+      .then(({ AutomationEngine }) => {
+        if (disposed) return;
+        stopEngine = AutomationEngine.start();
+        offTest = subscribe("automation:test", ({ rule }) => {
+          const result = AutomationEngine.test(rule);
+          void broadcast("automation:test-result", { rule, ...result });
+        });
+        offReset = subscribe("automation:reset", () => AutomationEngine.resetHistory());
+      })
+      .catch(() => undefined);
     return () => {
-      offTest();
-      offReset();
-      stopEngine();
+      disposed = true;
+      offTest?.();
+      offReset?.();
+      stopEngine?.();
       stopHub();
     };
   }, []);
@@ -130,7 +141,7 @@ function WindowContent({ kind }: { kind: WindowKind }) {
 
 export default function App() {
   useThemeSync();
-  const settings = useSettings();
+  const language = useHub((s) => s.settings?.language);
   const kind = currentWindow();
   useEffect(() => {
     document.documentElement.dataset.window = kind;
@@ -156,7 +167,7 @@ export default function App() {
 
   // French until settings arrive (it is the first-launch default); switches live afterwards.
   return (
-    <I18nProvider lang={normalizeLang(settings?.language)}>
+    <I18nProvider lang={normalizeLang(language)}>
       <Suspense fallback={null}>
         <WindowContent kind={kind} />
       </Suspense>

@@ -257,6 +257,12 @@ export function startTimeFormatted(start: Date, allDay: boolean, now = new Date(
   return `${formatMediumDate(start)} · ${formatTime(start)}`;
 }
 
+/** Negative animation-delay (in seconds, in `(-60, 0]`) aligning a 60s `0deg -> 360deg` sweep to `date`. */
+export function clockSweepDelaySeconds(date: Date): number {
+  const seconds = date.getSeconds() + date.getMilliseconds() / 1000;
+  return seconds === 0 ? 0 : -seconds;
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }

@@ -133,17 +133,29 @@ struct Request {
     reply: Sender<Result<(), String>>,
 }
 
-static SENDER: OnceCell<parking_lot::Mutex<Sender<Request>>> = OnceCell::new();
+enum WorkerMsg {
+    Command(Request),
+    Wake,
+}
+
+static SENDER: OnceCell<parking_lot::Mutex<Sender<WorkerMsg>>> = OnceCell::new();
 static LATEST: OnceCell<parking_lot::Mutex<MediaState>> = OnceCell::new();
 
 pub fn latest() -> MediaState {
     LATEST.get().map(|m| m.lock().clone()).unwrap_or_default()
 }
 
+/// Wake the SMTC poller immediately (e.g. when an auto-hidden dock reveals).
+pub fn wake() {
+    if let Some(sender) = SENDER.get() {
+        let _ = sender.lock().send(WorkerMsg::Wake);
+    }
+}
+
 pub fn send(command: MediaCommand) -> Result<(), String> {
     let sender = SENDER.get().ok_or("media service not running")?.lock().clone();
     let (tx, rx) = mpsc::channel();
-    sender.send(Request { command, reply: tx }).map_err(|e| e.to_string())?;
+    sender.send(WorkerMsg::Command(Request { command, reply: tx })).map_err(|e| e.to_string())?;
     rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "media command timed out".to_string())?
 }
 
@@ -348,6 +360,18 @@ fn read_thumbnail(props: &MediaProperties) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
+    // Downscale huge covers (>32 KB & >256 px) so 2-8 MB album art never bloats WebView2 RAM or JSON IPC.
+    if bytes.len() > 32 * 1024 {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            if img.width() > 256 || img.height() > 256 {
+                let small = img.thumbnail(256, 256);
+                let mut png = Vec::new();
+                if small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok() && png.len() < bytes.len() {
+                    return Some(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+                }
+            }
+        }
+    }
     // Unknown bytes keep the old default: WebView2 sniffs the real type of an <img> data URL anyway.
     let mime = image_mime(&bytes)
         .map(str::to_string)
@@ -429,6 +453,11 @@ struct Poller {
     held: Option<HeldMetadata>,
     idle_polls: u32,
     windowed: Option<MediaState>,
+    /// Cached WinRT media properties for an unchanged paused/stopped session so we skip
+    /// cross-process `TryGetMediaPropertiesAsync` RPC every second when nothing changed.
+    cached_sig: Option<(String, String, i64, i64)>,
+    cached_meta: (String, String, String),
+    cached_meta_at: Option<Instant>,
 }
 
 impl Poller {
@@ -480,9 +509,11 @@ impl Poller {
         cover.data.clone().or_else(|| cover.carried.as_ref().filter(|(_, until)| *until > now).map(|(data, _)| data.clone()))
     }
 
-    fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager) -> MediaState {
+    fn snapshot(&mut self, manager: &GlobalSystemMediaTransportControlsSessionManager, hidden: bool) -> MediaState {
         let Some((session, aumid, only_session)) = choose_session(manager) else {
             self.cover = None;
+            self.cached_sig = None;
+            self.cached_meta_at = None;
             self.progress = Progress::default();
             return self.window_only_state();
         };
@@ -490,12 +521,6 @@ impl Poller {
         self.windowed = None;
 
         let mut state = MediaState { available: true, status: Status::Unknown.name().into(), is_liner: liner::is_liner_aumid(&aumid), source_app: aumid, ..Default::default() };
-        let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
-        if let Some(props) = &props {
-            state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-            state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-            state.album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-        }
         if let Ok(info) = session.GetPlaybackInfo() {
             if let Ok(status) = info.PlaybackStatus() {
                 state.status = Status::from_winrt(status).name().to_string();
@@ -515,6 +540,32 @@ impl Poller {
             state.position_at = timeline.LastUpdatedTime().map(|t| unix_ms(t.UniversalTime)).unwrap_or(0);
         }
         state.can_seek &= state.duration_ms > 0;
+
+        let sig = (state.source_app.clone(), state.status.clone(), state.position_ms, state.position_at);
+        let cache_ttl = if hidden { Duration::from_secs(15) } else { Duration::from_secs(5) };
+        let has_cover = self.cover.as_ref().is_some_and(|c| c.data.is_some());
+        let reuse_props = state.status != "Playing"
+            && has_cover
+            && self.cached_sig.as_ref() == Some(&sig)
+            && self.cached_meta_at.is_some_and(|t| t.elapsed() < cache_ttl);
+
+        let props = if reuse_props {
+            state.title = self.cached_meta.0.clone();
+            state.artist = self.cached_meta.1.clone();
+            state.album = self.cached_meta.2.clone();
+            None
+        } else {
+            let p = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
+            if let Some(props) = &p {
+                state.title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+                state.artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+                state.album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+                self.cached_sig = Some(sig);
+                self.cached_meta = (state.title.clone(), state.artist.clone(), state.album.clone());
+                self.cached_meta_at = Some(Instant::now());
+            }
+            p
+        };
 
         if state.is_liner {
             // Media keys reach Liner even when its session does not advertise the controls.
@@ -545,7 +596,9 @@ impl Poller {
 
         // A browser mixes tabs into one process. Never attribute that audio to a paused PWA
         // when there are competing sessions, or infer playback from the default endpoint.
-        let audible = only_session && !state.title.is_empty()
+        let audible = !hidden
+            && only_session
+            && !state.title.is_empty()
             && matches!(state.status.as_str(), "Paused" | "Unknown" | "Changing" | "Opened")
             && super::audio::player_audible(&state.source_app);
         self.progress.observe(&mut state, audible);
@@ -646,7 +699,7 @@ pub(super) fn wave_source(app: &AppHandle) -> Option<String> {
         .then(|| media.source_app.clone())
 }
 
-fn run(app: AppHandle, rx: Receiver<Request>) {
+fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
     let _com = crate::win32::ComApartment::mta();
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_sent: Option<MediaState> = None;
@@ -655,19 +708,23 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
         }
-        match rx.recv_timeout(Duration::from_millis(1000)) {
-            Ok(request) => {
+        let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
+        let timeout = if hidden { Duration::from_secs(5) } else { Duration::from_secs(1) };
+        match rx.recv_timeout(timeout) {
+            Ok(WorkerMsg::Command(request)) => {
                 let result = match &manager {
                     Some(m) => execute(m, request.command),
                     None => Err("media service unavailable".into()),
                 };
                 let _ = request.reply.send(result);
             }
+            Ok(WorkerMsg::Wake) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
         let state = match &manager {
-            Some(m) => poller.snapshot(m),
+            Some(m) => poller.snapshot(m, hidden),
             None => MediaState::default(),
         };
         let playing = state.status == "Playing";
@@ -703,7 +760,7 @@ struct MediaEvent<'a> {
 }
 
 pub fn start(app: AppHandle) {
-    let (tx, rx) = mpsc::channel::<Request>();
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
     if SENDER.set(parking_lot::Mutex::new(tx)).is_err() { return; }
     let _ = LATEST.set(parking_lot::Mutex::new(MediaState::default()));
     std::thread::Builder::new()
@@ -775,7 +832,7 @@ mod tests {
         let _com = crate::win32::ComApartment::mta();
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap().join().unwrap();
         let mut poller = Poller::default();
-        let state = poller.snapshot(&manager);
+        let state = poller.snapshot(&manager, false);
         assert!(state.available);
         let cover = state.thumbnail.as_deref().expect("SMTC artwork");
         eprintln!("playback status={}", state.status);

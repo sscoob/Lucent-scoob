@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { WidgetBoundary } from "./ui";
 import { PreviewContext, useSettings } from "../lib/hooks";
+import { enqueueWrite } from "../lib/hubSync";
 import { errorMessage, ipc, subscribe } from "../lib/ipc";
 import { CATEGORIES, WIDGETS, categoryLabel, newInstance, sanitizeLayout, searchWidgets, widgetDescription, widgetName } from "../widgets/WidgetRegistry";
 import type { LayoutItem, Span, WidgetCategory, WidgetDefinition } from "../types/lucent";
@@ -102,19 +103,32 @@ export function WidgetPickerModal() {
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement | null>(null);
 
-  const writes = useRef(Promise.resolve());
+  const writeQueue = useRef<ReturnType<typeof enqueueWrite> | null>(null);
+  if (!writeQueue.current) writeQueue.current = enqueueWrite();
   useEffect(() => {
+    let disposed = false;
     let revision = 0;
     const load = () => {
       const at = ++revision;
-      void ipc.getLayout().then((l) => {
-        if (at === revision) setLayout(sanitizeLayout(l));
-      }).catch((e) => setError(errorMessage(e)));
+      void ipc
+        .getLayout()
+        .then((l) => {
+          if (!disposed && at === revision) setLayout(sanitizeLayout(l));
+        })
+        .catch((e) => {
+          if (!disposed) setError(errorMessage(e));
+        });
     };
-    const off = subscribe("layout:changed", ({ layout: l }) => {
-      revision++;
-      setLayout(sanitizeLayout(l));
-    }, load);
+    const off = subscribe(
+      "layout:changed",
+      ({ layout: l }) => {
+        revision++;
+        setLayout(sanitizeLayout(l));
+      },
+      () => {
+        if (revision === 0) load();
+      },
+    );
     const onFocus = () => {
       input.current?.focus();
       load();
@@ -128,6 +142,7 @@ export function WidgetPickerModal() {
     window.addEventListener("focus", onFocus);
     window.addEventListener("keydown", onKey);
     return () => {
+      disposed = true;
       revision++;
       off();
       window.removeEventListener("focus", onFocus);
@@ -201,12 +216,7 @@ export function WidgetPickerModal() {
         )}
         <div className="lb-thin-scroll grid flex-1 auto-rows-min grid-cols-2 gap-3 overflow-y-auto px-5 pb-5 md:grid-cols-3">
           {results.map((def) => (
-            <WidgetTile key={def.id} def={def} count={counts.get(def.id) ?? 0} onAdd={(span) => {
-              // Serialize read-modify-save across tiles so rapid picks cannot erase each other.
-              const next = writes.current.then(() => add(def, span));
-              writes.current = next.catch(() => undefined);
-              return next;
-            }} />
+            <WidgetTile key={def.id} def={def} count={counts.get(def.id) ?? 0} onAdd={(span) => writeQueue.current!(() => add(def, span))} />
           ))}
           {results.length === 0 && <div className="col-span-full py-10 text-center lb-muted">{t("picker.noMatch", { query })}</div>}
         </div>

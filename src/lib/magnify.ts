@@ -198,6 +198,8 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   let glassRadius = glassHover.radius;
   let running = false;
   let measuredPill: DOMRect | null = null;
+  let cachedBounds: DOMRect | null = null;
+  let boundsDirty = true;
 
   // Left / right dock: the strip runs along Y and icons lift along X. Everything below works in
   // "main" (along the strip) and "cross" (across it) coordinates.
@@ -209,9 +211,18 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   const shiftVar = () => (vertical ? "--mag-shift-y" : "--mag-shift-x");
   const liftVar = () => (vertical ? "--mag-lift-x" : "--mag-lift-y");
 
+  const readBounds = (): DOMRect => {
+    if (!boundsDirty && cachedBounds) return cachedBounds;
+    cachedBounds = pill.getBoundingClientRect();
+    boundsDirty = false;
+    return cachedBounds;
+  };
+
   const measure = () => {
     vertical = opts.edge() === "left" || opts.edge() === "right";
     measuredPill = pill.getBoundingClientRect();
+    cachedBounds = measuredPill;
+    boundsDirty = false;
     const prev = strips;
     const groups = Array.from(pill.querySelectorAll<HTMLElement>("[data-mag-group]"));
     strips = groups
@@ -262,7 +273,10 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
         t.scale = 1;
       }
     }
-    if (opts.label) opts.label.style.opacity = "0";
+    if (opts.label) {
+      opts.label.style.opacity = "0";
+      opts.label.style.visibility = "hidden";
+    }
     publishGlass({ ...glassHover, active: 0 });
     opts.onActiveChange?.(false);
   };
@@ -345,6 +359,7 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
         const x = hit.t.left + hit.t.width / 2 + hit.shift - pr.left;
         label.style.transform = `translateX(calc(${x.toFixed(1)}px - 50%))`;
       }
+      label.style.visibility = show ? "visible" : "hidden";
       label.style.opacity = show ? String(Math.min(1, (hit.t.scale - 1.2) * 8)) : "0";
     }
 
@@ -372,8 +387,9 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   };
 
   // Tracked on the document: the headroom extends beyond the pill.
+  // Uses ResizeObserver + transitionend cached bounds so 500–1000 Hz pointermove never forces layout reflow.
   const onMove = (e: PointerEvent) => {
-    const r = pill.getBoundingClientRect();
+    const r = readBounds();
     cursorX = e.clientX;
     cursorY = e.clientY;
     // Headroom only toward the screen centre, like the dock's hit region: the strip between the pill and the
@@ -398,17 +414,28 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   };
   // Scrolling the dock moves the strips: re-measure from rest.
   const onScroll = () => {
+    boundsDirty = true;
     if (running) measure();
   };
+  const markDirty = () => {
+    boundsDirty = true;
+  };
+  const ro = new ResizeObserver(markDirty);
+  ro.observe(pill);
 
   document.addEventListener("pointermove", onMove, { passive: true });
   document.documentElement.addEventListener("pointerleave", onLeave);
   window.addEventListener("blur", onLeave);
+  window.addEventListener("resize", markDirty);
+  pill.addEventListener("transitionend", markDirty);
   pill.addEventListener("scroll", onScroll, { capture: true, passive: true });
   return () => {
+    ro.disconnect();
     document.removeEventListener("pointermove", onMove);
     document.documentElement.removeEventListener("pointerleave", onLeave);
     window.removeEventListener("blur", onLeave);
+    window.removeEventListener("resize", markDirty);
+    pill.removeEventListener("transitionend", markDirty);
     pill.removeEventListener("scroll", onScroll, { capture: true });
     if (raf) cancelAnimationFrame(raf);
     if (running) stop();

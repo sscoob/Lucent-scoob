@@ -9,6 +9,7 @@ type Pair = (f32, f32);
 pub(super) struct Analyzer {
     samples: Vec<Pair>,
     cursor: usize,
+    silent_samples: usize,
     window: Vec<f32>,
     roots: Vec<Pair>,
     fft: Vec<Pair>,
@@ -34,6 +35,7 @@ impl Analyzer {
         Self {
             samples: vec![(0.0, 0.0); n],
             cursor: 0,
+            silent_samples: n,
             window: (0..n).map(|i| 0.5 - 0.5 * angle(i).cos()).collect(),
             roots: (0..n / 2).map(|i| (-angle(i)).sin_cos()).collect(),
             fft: vec![(0.0, 0.0); n],
@@ -44,18 +46,35 @@ impl Analyzer {
     pub(super) fn push(&mut self, frame: Pair) {
         self.samples[self.cursor] = frame;
         self.cursor = (self.cursor + 1) & (self.samples.len() - 1);
+        if frame.0 != 0.0 || frame.1 != 0.0 {
+            self.silent_samples = 0;
+        } else {
+            self.silent_samples = (self.silent_samples + 1).min(self.samples.len());
+        }
     }
 
     pub(super) fn silence(&mut self, count: usize) {
         let n = self.samples.len();
+        if count >= n {
+            if self.silent_samples < n {
+                self.samples.fill((0., 0.));
+                self.silent_samples = n;
+            }
+            self.cursor = (self.cursor + count) & (n - 1);
+            return;
+        }
         let first = count.min(n - self.cursor);
         self.samples[self.cursor..self.cursor + first].fill((0., 0.));
         self.samples[..(count - first).min(self.cursor)].fill((0., 0.));
         self.cursor = (self.cursor + count) & (n - 1);
+        self.silent_samples = (self.silent_samples + count).min(n);
     }
 
     pub(super) fn power(&mut self) -> Bands {
         let n = self.samples.len();
+        if self.silent_samples >= n {
+            return [0.0; BANDS];
+        }
         let shift = usize::BITS - n.trailing_zeros();
         for (i, w) in self.window.iter().enumerate() {
             let (l, r) = self.samples[(self.cursor + i) & (n - 1)];

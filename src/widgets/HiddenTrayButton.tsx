@@ -176,6 +176,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   const { t } = useI18n();
   const preview = usePreview() || Boolean(previewProp);
   const position = useHub((s) => s.position);
+  const hidden = useHub((s) => s.fullscreen);
   const anchor = useRef<HTMLButtonElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
@@ -215,13 +216,25 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
     return () => window.clearInterval(timer);
   }, [preview, open, load]);
 
-  // Live icons (UniKey's V / E): the new picture is drawn at once. An app that came or went re-lists.
+  // Live icons (UniKey's V / E): the new picture is drawn at once while visible; when hidden, mark dirty
+  // and refresh on reveal/open instead of churning React state off-screen.
   const iconsRef = useRef(icons);
   iconsRef.current = icons;
+  const dirtyWhileHidden = useRef(false);
+  useEffect(() => {
+    if (!preview && (!hidden || open) && dirtyWhileHidden.current) {
+      dirtyWhileHidden.current = false;
+      void load();
+    }
+  }, [preview, hidden, open, load]);
   useEffect(() => {
     if (preview) return;
     let timer = 0;
     const off = subscribe("tray:icon", ({ exe, iconPng, gone }) => {
+      if (getHub().fullscreen) {
+        dirtyWhileHidden.current = true;
+        return;
+      }
       const known = iconsRef.current.some((i) => i.exe.toLowerCase() === exe);
       if (known && !gone) {
         poll.invalidate();
@@ -249,8 +262,8 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   // Quitting an app shifts focus as its windows close, which would blur the dock and fold the card:
   // keep it open for a moment so the user can quit several apps in a row.
   const holdOpenUntil = useRef(0);
-  // USB drives live in this card too: listed under the icons while something is plugged in.
-  const usb = useUsbDrives(preview);
+  // USB drives live in this card too: listed under the icons while open (deferred until card opens).
+  const usb = useUsbDrives(preview, open);
   const closeCardUnlessQuitting = useCallback(() => Date.now() > holdOpenUntil.current && closeCard(), [closeCard]);
 
   const run = (icon: TrayIcon, action: TrayAction) => {

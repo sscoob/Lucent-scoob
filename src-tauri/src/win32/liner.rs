@@ -111,8 +111,38 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+/// Fast check using `CreateToolhelp32Snapshot` (zero `OpenProcess` calls) so `media_smtc` never
+/// enumerates all top-level windows every 3 s when Liner is not even running.
+pub fn is_running() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if super::from_wide(&entry.szExeFile).eq_ignore_ascii_case(EXE_NAME) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
 /// Every unowned top-level window that belongs to a `Liner.exe` process.
 pub fn windows() -> Vec<LinerWindow> {
+    if !is_running() {
+        return Vec::new();
+    }
     let mut state = EnumState { pids: HashMap::new(), found: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut EnumState as isize));

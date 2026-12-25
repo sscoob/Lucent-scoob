@@ -663,8 +663,6 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     }
     let mut bound = bind_default(&enumerator);
     publish(read_state(&enumerator, bound.as_ref()));
-    // Core Audio DLLs and per-device property stores are loaded once at startup; return the pages.
-    super::memory::request_trim(Duration::from_secs(2));
 
     let mut music: Option<Music> = None;
     let mut silent = false;
@@ -676,7 +674,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
                 let zero = bands == [0; spectrum::BANDS];
                 crate::graphics::dxgi_capture::MUSIC.store(!zero, std::sync::atomic::Ordering::Relaxed);
                 if !(zero && silent) && let Some(app) = APP.get() {
-                    super::window_manager::emit_to_docks(app, "media:spectrum", bands);
+                    super::window_manager::emit_to_visible_docks(app, "media:spectrum", bands);
                 }
                 silent = zero;
             }

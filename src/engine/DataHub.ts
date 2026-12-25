@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { bus } from "./EventBus";
+import { mergeCoverKept } from "../lib/hubSync";
 import { ipc, isExtraDock, subscribe } from "../lib/ipc";
 import { setTimeFormat, startTimeFormatted } from "../lib/format";
 import { normalizeLang, setActiveLang } from "../i18n";
@@ -97,7 +98,31 @@ function acceptProvider(result: ProviderResult): void {
   if (result.data && REVENUE_PROVIDERS.includes(result.id)) {
     bus.emit("revenue:update", { providerId: result.id, data: result.data as RevenueData, status: result.status });
   }
-  if (result.id === "calendar") emitCalendarTick();
+  if (result.id === "calendar") {
+    syncCalendarTimer();
+    emitCalendarTick();
+  }
+}
+
+let calendarTicksAllowed = false;
+let calendarTimer = 0;
+
+function syncCalendarTimer(): void {
+  const data = state.providers.calendar?.data as CalendarData | null | undefined;
+  const need = calendarTicksAllowed && !!data?.events?.length;
+  if (need && !calendarTimer) {
+    calendarTimer = window.setInterval(emitCalendarTick, 5000);
+  } else if (!need && calendarTimer) {
+    window.clearInterval(calendarTimer);
+    calendarTimer = 0;
+  }
+}
+
+let fetchProvidersOnce: (() => void) | null = null;
+
+/** Extra docks skip `ipc.getProviders()` until a provider widget actually mounts on that dock. */
+export function ensureProvidersLoaded(): void {
+  fetchProvidersOnce?.();
 }
 
 export function upcomingEvents(now = Date.now()): UpcomingEvent[] {
@@ -127,28 +152,67 @@ function emitCalendarTick(): void {
 /** Wire this window to the backend. `calendarTicks` drives automations (dock window only). */
 export function startHub(options: { calendarTicks?: boolean } = {}): () => void {
   const cleanups: Array<() => void> = [];
+  let disposed = false;
+  cleanups.push(() => {
+    disposed = true;
+  });
 
-  let closed = false;
-  cleanups.push(() => { closed = true; });
-
-
-  // Register first. A delayed snapshot must never overwrite a newer event (or a remounted window).
+  // Register listeners first so initial snapshots fetched in `ready` never overwrite newer pushed events.
+  let settingsArrived = false;
   const acceptSettings = (settings: Settings) => setHub({ settings, position: settings.position });
-  cleanups.push(subscribe("settings:changed", acceptSettings, () => {
-    const previous = state.settings;
-    void ipc.getSettings().then((settings) => {
-      if (!closed && state.settings === previous) acceptSettings(settings);
-    });
-  }));
-  cleanups.push(subscribe("provider:update", acceptProvider, () => {
-    const previous = state.providers;
-    void ipc.getProviders().then((list) => {
-      if (closed) return;
-      for (const result of list) {
-        if (state.providers[result.id] === previous[result.id]) acceptProvider(result);
-      }
-    }).catch(() => undefined);
-  }));
+  cleanups.push(
+    subscribe(
+      "settings:changed",
+      (settings) => {
+        settingsArrived = true;
+        acceptSettings(settings);
+      },
+      () => {
+        if (settingsArrived) return;
+        void ipc
+          .getSettings()
+          .then((settings) => {
+            if (!disposed && !settingsArrived) acceptSettings(settings);
+          })
+          .catch(() => undefined);
+      },
+    ),
+  );
+
+  const providersArrived = new Set<ProviderId>();
+  let providersRequested = false;
+  const loadProviders = () => {
+    if (disposed || providersRequested) return;
+    providersRequested = true;
+    void ipc
+      .getProviders()
+      .then((list) => {
+        if (disposed) return;
+        for (const result of list) {
+          if (!providersArrived.has(result.id)) acceptProvider(result);
+        }
+      })
+      .catch(() => {
+        providersRequested = false;
+      });
+  };
+  fetchProvidersOnce = loadProviders;
+  cleanups.push(() => {
+    if (fetchProvidersOnce === loadProviders) fetchProvidersOnce = null;
+  });
+  cleanups.push(
+    subscribe(
+      "provider:update",
+      (result) => {
+        providersArrived.add(result.id);
+        acceptProvider(result);
+      },
+      () => {
+        if (!isExtraDock) loadProviders();
+      },
+    ),
+  );
+
   cleanups.push(
     subscribe("telemetry:sample", (sample) => {
       // Hidden behind a fullscreen app: keep the bus fed but skip the 1 Hz widget re-render.
@@ -162,24 +226,37 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
       bus.emit("telemetry:sample", sample);
     }),
   );
+
+  let mediaArrived = false;
+  let mediaEpoch = 0;
   const acceptMedia = (media: MediaState) => {
     setHub({ media });
     bus.emit("media:state", media);
   };
   const refreshMedia = () => {
-    const previous = state.media;
-    void ipc.mediaState().then((media) => {
-      if (!closed && state.media === previous) acceptMedia(media);
-    });
+    const at = mediaEpoch;
+    void ipc
+      .mediaState()
+      .then((media) => {
+        if (!disposed && mediaEpoch === at) acceptMedia(media);
+      })
+      .catch(() => undefined);
   };
   cleanups.push(
-    subscribe("media:state", ({ coverKept, ...incoming }) => {
-      const old = state.media;
-      const reuse = coverKept && old.sourceApp === incoming.sourceApp && old.title === incoming.title && old.artist === incoming.artist;
-      acceptMedia(reuse ? { ...incoming, thumbnail: old.thumbnail } : incoming);
-      // A new webview or a missed track change can leave us without the omitted cover.
-      if (coverKept && !state.media.thumbnail) refreshMedia();
-    }, refreshMedia),
+    subscribe(
+      "media:state",
+      (incoming) => {
+        mediaArrived = true;
+        mediaEpoch++;
+        const media = mergeCoverKept(incoming, state.media);
+        acceptMedia(media);
+        // A new webview or a missed track change can leave us without the omitted cover.
+        if (incoming.coverKept && !media.thumbnail) refreshMedia();
+      },
+      () => {
+        if (!mediaArrived) refreshMedia();
+      },
+    ),
   );
   cleanups.push(
     subscribe("dock:position-changed", (position) => {
@@ -225,8 +302,12 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
   }
 
   if (options.calendarTicks && !isExtraDock) {
-    const timer = window.setInterval(emitCalendarTick, 5000);
-    cleanups.push(() => window.clearInterval(timer));
+    calendarTicksAllowed = true;
+    syncCalendarTimer();
+    cleanups.push(() => {
+      calendarTicksAllowed = false;
+      syncCalendarTimer();
+    });
   }
 
   return () => cleanups.forEach((c) => c());

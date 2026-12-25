@@ -15,7 +15,7 @@ const GB = 1024 ** 3;
 const SAMPLE: UsbDrive[] = [{ id: "sample", letter: "E:", label: "Kingston USB", freeBytes: 21.4 * GB, totalBytes: 28.8 * GB }];
 
 /** Plugged drives (re-listed on `usb:changed`) + eject; shared by the USB tile and the hidden-icons card. */
-export function useUsbDrives(preview = false) {
+export function useUsbDrives(preview = false, enabled = true) {
   const { t } = useI18n();
   const [drives, setDrives] = useState<UsbDrive[] | null>(preview ? SAMPLE : null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -25,10 +25,10 @@ export function useUsbDrives(preview = false) {
     void ipc.usbDrives().then(setDrives).catch((e) => setError(errorMessage(e)));
   }, []);
   useEffect(() => {
-    if (preview) return;
+    if (preview || !enabled) return;
     load();
     return subscribe("usb:changed", load);
-  }, [preview, load]);
+  }, [preview, enabled, load]);
 
   const eject = (drive: UsbDrive) => {
     setBusy(drive.id);

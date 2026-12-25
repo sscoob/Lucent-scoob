@@ -1,5 +1,7 @@
 // Self-check for the liquid-glass math (Node >= 23 strips the TypeScript types): node scripts/check-glass.mjs
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { MAG_PEAK, magnifyScale, maxIconScale, springStep } from "../src/lib/magnify.ts";
 import { SIZES, brightDiffusion, frostPreset } from "../src/engine/ThemeEngine.ts";
 
@@ -85,5 +87,26 @@ for (const level of [0, 0.2, 0.5, 1]) {
 }
 // The default glass over a white page gets a light frost (~5 px more blur): text behind softens, the glass stays clear.
 assert.ok(radius(brightDiffusion(frostPreset("liquid-glass", 0.2), 1)) > 6 && radius(brightDiffusion(frostPreset("liquid-glass", 0.2), 1)) < 9);
+
+// Clock flyout second-hand sweep (#169): explicit `from` keyframe keeps inline `transform` as reduced-motion fallback only.
+const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+const sweepBlock = css.match(/@keyframes\s+lb-sweep\s*\{([\s\S]*?)\n\}/);
+assert.ok(sweepBlock, "@keyframes lb-sweep block must exist in src/index.css");
+assert.match(sweepBlock[1], /from\s*\{\s*transform:\s*rotate\(0deg\);\s*\}/);
+assert.match(sweepBlock[1], /to\s*\{\s*transform:\s*rotate\(360deg\);\s*\}/);
+
+const formatSource = readFileSync(new URL("../src/lib/format.ts", import.meta.url), "utf8").replace(
+  /^import\s+\{[^}]*\}\s+from\s+"\.\.\/i18n";/m,
+  'const getLang = () => "en"; const getLocale = () => "en-US"; const t = (k: string) => k;',
+);
+const { clockSweepDelaySeconds } = await import(
+  `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(formatSource)).toString("base64")}`
+);
+const midMinuteDelay = clockSweepDelaySeconds(new Date(2026, 0, 1, 12, 0, 15, 500));
+assert.equal(midMinuteDelay, -15.5);
+assert.equal(-midMinuteDelay * 6, 93);
+assert.ok(Math.abs((-midMinuteDelay / 60) * 360 - 93) < 1e-12);
+assert.ok(Object.is(clockSweepDelaySeconds(new Date(2026, 0, 1, 12, 0, 0, 0)), 0));
+assert.equal(clockSweepDelaySeconds(new Date(2026, 0, 1, 12, 0, 59, 999)), -59.999);
 
 console.log("check-glass: ok");

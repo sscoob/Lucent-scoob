@@ -1,6 +1,6 @@
 // Shared visual primitives for widgets.
 
-import { Component, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Component, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Settings2 } from "lucide-react";
 import { useHitRegion } from "../lib/hitRegions";
@@ -89,7 +89,7 @@ export function WidgetBoundary(props: { span: Span; children: ReactNode }) {
   const settings = useHub((s) => s.settings);
   return (
     <Boundary span={props.span} resetKey={settings}>
-      {props.children}
+      <Suspense fallback={null}>{props.children}</Suspense>
     </Boundary>
   );
 }

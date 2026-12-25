@@ -45,6 +45,10 @@ pub struct AppState {
 /// Restore the native taskbar and exit the process.
 pub fn restore_and_quit(app: &AppHandle, reason: &str) {
     win32::exit_log(&format!("quit: {reason}"));
+    if let Some(state) = app.try_state::<AppState>() {
+        win32::screen_time::flush_now(&state.db);
+        state.db.checkpoint_truncate();
+    }
     win32::win_key::set_enabled(app, None);
     taskbar::restore_for_exit();
     win32::arm_exit_watchdog();
@@ -152,7 +156,7 @@ pub fn run() {
     // are plenty, and far cheaper than Tokio's default of one thread (and stack) per logical core.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(8)
+        .max_blocking_threads(4)
         .thread_name("lucent-async")
         .enable_all()
         .build()
@@ -175,7 +179,7 @@ pub fn run() {
         // Image-frame widget files (read-only, our own file names only).
         .register_asynchronous_uri_scheme_protocol("wgmedia", |_ctx, request, responder| {
             let path = request.uri().path().to_string();
-            std::thread::spawn(move || responder.respond(storage::media::response(&path)));
+            tauri::async_runtime::spawn_blocking(move || responder.respond(storage::media::response(&path)));
         })
         .register_asynchronous_uri_scheme_protocol("glass", |_ctx, request, responder| {
             let query = request.uri().query().unwrap_or("");
@@ -442,13 +446,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("build lucent");
 
-    app.run(|_app, event| {
+    app.run(|app, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             if matches!(event, RunEvent::Exit) {
                 win32::exit_log("run loop exit");
+                if let Some(state) = app.try_state::<AppState>() {
+                    win32::screen_time::flush_now(&state.db);
+                    state.db.checkpoint_truncate();
+                }
                 // Global hooks go before the process: each is removed on the thread that set it.
                 win32::genie::set_title_bar_hook(false);
-                win32::win_key::set_enabled(_app, None);
+                win32::win_key::set_enabled(app, None);
                 sentinel::stop();
             }
             taskbar::restore_for_exit();

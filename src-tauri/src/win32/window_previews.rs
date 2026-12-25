@@ -83,24 +83,51 @@ fn capture(hwnd: HWND) -> Option<String> {
 
         let canvas = apps_enum::DibCanvas::new(w, h)?;
         if !PrintWindow(hwnd, canvas.dc, PW_RENDERFULLCONTENT).as_bool() { return None; }
-        // Copy only the visible crop. A separate full-window BGRA clone cost 31.6 MiB at 4K.
+        // Box-downsample BGRA directly from DibCanvas into the thumbnail size (avoids an 8–33 MiB
+        // full-window intermediate RGBA Vec before resizing down to 400×240).
         let pixels = canvas.pixels();
         let (cl, ct, cw, ch) = crop;
-        let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
-        for y in ct..ct + ch {
-            let row = &pixels[((y * w + cl) * 4) as usize..((y * w + cl + cw) * 4) as usize];
-            for p in row.chunks_exact(4) {
-                // GDI leaves alpha undefined: the thumbnail is opaque.
-                rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        let (tw, th) = fit(cw as u32, ch as u32, MAX_W, MAX_H);
+        let (tw_u, th_u) = (tw.max(1) as usize, th.max(1) as usize);
+        let (cw_u, ch_u, w_u, cl_u, ct_u) = (cw as usize, ch as usize, w as usize, cl as usize, ct as usize);
+        let mut small_rgba = vec![0u8; tw_u * th_u * 4];
+        for dy in 0..th_u {
+            let sy0 = ct_u + (dy * ch_u) / th_u;
+            let sy1 = (ct_u + ((dy + 1) * ch_u).div_ceil(th_u)).clamp(sy0 + 1, ct_u + ch_u);
+            for dx in 0..tw_u {
+                let sx0 = cl_u + (dx * cw_u) / tw_u;
+                let sx1 = (cl_u + ((dx + 1) * cw_u).div_ceil(tw_u)).clamp(sx0 + 1, cl_u + cw_u);
+                // Sample up to a 2x2 grid inside each destination box for smooth, fast box filtering.
+                let step_y = ((sy1 - sy0) / 2).max(1);
+                let step_x = ((sx1 - sx0) / 2).max(1);
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let row = sy * w_u;
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let i = (row + sx) * 4;
+                        b += pixels[i] as u32;
+                        g += pixels[i + 1] as u32;
+                        r += pixels[i + 2] as u32;
+                        n += 1;
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                let out = (dy * tw_u + dx) * 4;
+                let denom = n.max(1);
+                small_rgba[out] = (r / denom) as u8;
+                small_rgba[out + 1] = (g / denom) as u8;
+                small_rgba[out + 2] = (b / denom) as u8;
+                small_rgba[out + 3] = 255;
             }
         }
         drop(canvas);
-        if is_blank(&rgba) {
+        if is_blank(&small_rgba) {
             return None;
         }
-        let full = image::RgbaImage::from_raw(cw as u32, ch as u32, rgba)?;
-        let (tw, th) = fit(cw as u32, ch as u32, MAX_W, MAX_H);
-        let small = image::imageops::resize(&full, tw, th, image::imageops::FilterType::Triangle);
+        let small = image::RgbaImage::from_raw(tw_u as u32, th_u as u32, small_rgba)?;
         let mut png = Vec::new();
         small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))
@@ -156,8 +183,8 @@ pub fn close(hwnd: i64) -> Result<(), String> {
 // Live previews: DWM thumbnails composited into the dock window over the PNG placeholders
 // ---------------------------------------------------------------------------------------------
 
-/// (source window, HTHUMBNAIL) currently registered on the dock window.
-static LIVE: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(i64, isize)>>> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
+/// (dest dock HWND, source window, HTHUMBNAIL) currently registered (supports multi-monitor docks).
+static LIVE: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(isize, i64, isize)>>> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
 
 /// Largest rect with the source's aspect ratio centred in `boxed` (never upscaled past 1:1).
 pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
@@ -170,7 +197,7 @@ pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
 }
 
 /// Show live thumbnails of `items` (listed app windows; rects in CSS px of a page `css_width` wide) inside
-/// the dock window `dest`; every other live thumbnail is removed. An empty list removes them all.
+/// the dock window `dest`; every other live thumbnail for `dest` is removed. An empty list removes all for `dest`.
 pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
     use windows::Win32::Graphics::Dwm::{
         DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
@@ -179,8 +206,8 @@ pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Res
     let mut live = LIVE.lock();
     let listed_now: Vec<i64> = if items.is_empty() { Vec::new() } else { apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect() };
     let wanted: Vec<(i64, [f64; 4])> = items.into_iter().filter(|(h, _)| listed_now.contains(h) && !unsafe { IsIconic(hwnd_of(*h)).as_bool() }).collect();
-    live.retain(|(h, thumb)| {
-        let keep = wanted.iter().any(|(w, _)| w == h);
+    live.retain(|(d, h, thumb)| {
+        let keep = *d == dest && wanted.iter().any(|(w, _)| w == h);
         if !keep {
             unsafe {
                 let _ = DwmUnregisterThumbnail(*thumb);
@@ -195,11 +222,11 @@ pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Res
     let dest_hwnd = HWND(dest as *mut core::ffi::c_void);
     for (hwnd, r) in wanted {
         let source = hwnd_of(hwnd);
-        let thumb = match live.iter().find(|(h, _)| *h == hwnd) {
-            Some((_, t)) => *t,
+        let thumb = match live.iter().find(|(d, h, _)| *d == dest && *h == hwnd) {
+            Some((_, _, t)) => *t,
             None => match unsafe { DwmRegisterThumbnail(dest_hwnd, source) } {
                 Ok(t) => {
-                    live.push((hwnd, t));
+                    live.push((dest, hwnd, t));
                     t
                 }
                 Err(_) => continue,

@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { pollSnapshot, samePayload } from "./snapshots";
-import { getHub, setHub, useHub } from "../engine/DataHub";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createSettingsPatcher, pollSnapshot, samePayload } from "./snapshots";
+import { ensureProvidersLoaded, getHub, setHub, useHub } from "../engine/DataHub";
 import { SAMPLE_MEDIA, SAMPLE_PROVIDER_DATA, sampleTelemetry } from "../widgets/samples";
-import { ipc } from "./ipc";
+import { ipc, TELEMETRY_CAPS } from "./ipc";
 import type { MediaState, ProviderId, ProviderResult, Settings, TelemetrySample } from "../types/lucent";
 
 /** True inside the widget picker: hooks fall back to sample data so previews are never empty. */
@@ -44,17 +44,45 @@ export function useNow(intervalMs = 1000, essential = false): number {
 export function usePolled<T>(load: () => Promise<T>, everyMs: number, enabled: boolean): [T | null, (v: T) => void] {
   const [value, setValue] = useState<T | null>(null);
   const hidden = useHub((s) => s.fullscreen);
-  const poll = useMemo(() => pollSnapshot(load, (v) => setValue((prev) => samePayload(prev, v) ? prev : v)), [load]);
+  const lastFetchedAt = useRef(0);
+  const poll = useMemo(
+    () =>
+      pollSnapshot(load, (v) => {
+        lastFetchedAt.current = Date.now();
+        setValue((prev) => (samePayload(prev, v) ? prev : v));
+      }),
+    [load],
+  );
   useEffect(() => {
-    if (!enabled || hidden) return;
-    void poll.load();
-    const timer = window.setInterval(poll.load, everyMs);
+    if (!enabled) {
+      lastFetchedAt.current = 0;
+      return;
+    }
+    if (hidden) return;
+    let timer = 0;
+    let interval = 0;
+    const startLoop = () => {
+      void poll.load();
+      interval = window.setInterval(poll.load, everyMs);
+    };
+    const elapsed = lastFetchedAt.current > 0 ? Date.now() - lastFetchedAt.current : everyMs;
+    const remaining = everyMs - elapsed;
+    if (remaining <= 0) startLoop();
+    else timer = window.setTimeout(startLoop, remaining);
     return () => {
       poll.invalidate();
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
     };
   }, [poll, everyMs, enabled, hidden]);
-  const update = useCallback((v: T) => { poll.invalidate(); setValue(v); }, [poll]);
+  const update = useCallback(
+    (v: T) => {
+      poll.invalidate();
+      lastFetchedAt.current = Date.now();
+      setValue(v);
+    },
+    [poll],
+  );
   return [value, update];
 }
 
@@ -62,11 +90,14 @@ export function useSettings(): Settings | null {
   return useHub((s) => s.settings);
 }
 
-export async function patchSettings(mutate: (s: Settings) => Settings): Promise<Settings | null> {
-  const current = getHub().settings ?? (await ipc.getSettings());
-  const next = mutate(structuredClone(current));
-  setHub({ settings: next });
-  return ipc.updateSettings(next);
+const runSettingsPatch = createSettingsPatcher<Settings>(
+  () => getHub().settings ?? ipc.getSettings(),
+  ipc.updateSettings,
+  (settings) => setHub({ settings }),
+);
+
+export function patchSettings(mutate: (s: Settings) => Settings): Promise<Settings | null> {
+  return runSettingsPatch(mutate);
 }
 
 export interface ProviderView<T> {
@@ -79,6 +110,9 @@ export interface ProviderView<T> {
 
 export function useProvider<T>(id: ProviderId): ProviderView<T> {
   const preview = usePreview();
+  useEffect(() => {
+    if (!preview) ensureProvidersLoaded();
+  }, [preview]);
   const result = useHub((s) => s.providers[id]);
   return useMemo(() => {
     if (result?.data) {
@@ -94,19 +128,42 @@ export function useProvider<T>(id: ProviderId): ProviderView<T> {
 
 const SAMPLE_TELEMETRY = sampleTelemetry();
 
-/** Mounted live telemetry readers in this window; the backend samples only while some window has one. */
-let telemetryReaders = 0;
+/** Mounted visible telemetry readers in this window (`readerId -> capability bitmask`). */
+let nextTelemetryReaderId = 1;
+const telemetryReaders = new Map<number, number>();
+let lastTelemetryMask = 0;
 
-export function useTelemetry(): TelemetrySample[] {
+function syncTelemetryDemand(): void {
+  let mask = 0;
+  for (const cap of telemetryReaders.values()) mask |= cap;
+  if (mask === lastTelemetryMask) return;
+  lastTelemetryMask = mask;
+  void ipc.setTelemetryDemand(mask !== 0, mask !== 0 ? mask : undefined).catch(() => {
+    if (lastTelemetryMask === mask) lastTelemetryMask = -1;
+  });
+}
+
+/** Register capability-scoped telemetry demand while mounted, `active`, and visible (`!fullscreen`). */
+export function useTelemetryDemand(caps: number = TELEMETRY_CAPS.ALL, active = true): void {
   const preview = usePreview();
-  const live = useHub((s) => s.telemetry);
+  const hidden = useHub((s) => s.fullscreen);
+  const wanted = !preview && active && !hidden && caps !== 0;
   useEffect(() => {
-    if (preview) return;
-    if (telemetryReaders++ === 0) void ipc.setTelemetryDemand(true).catch(() => undefined);
+    if (!wanted) return;
+    const id = nextTelemetryReaderId++;
+    telemetryReaders.set(id, caps);
+    syncTelemetryDemand();
     return () => {
-      if (--telemetryReaders === 0) void ipc.setTelemetryDemand(false).catch(() => undefined);
+      telemetryReaders.delete(id);
+      syncTelemetryDemand();
     };
-  }, [preview]);
+  }, [wanted, caps]);
+}
+
+export function useTelemetry(caps: number = TELEMETRY_CAPS.ALL): TelemetrySample[] {
+  const preview = usePreview();
+  useTelemetryDemand(caps, true);
+  const live = useHub((s) => s.telemetry);
   return preview && live.length < 2 ? SAMPLE_TELEMETRY : live;
 }
 

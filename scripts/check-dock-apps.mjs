@@ -34,7 +34,8 @@ assert.deepEqual(moveId(["a", "b"], 1, 9), ["a", "b"]);
 console.log("dock apps: ok");
 
 import { scrollDestination, seekTarget } from "../src/lib/dockApps.ts";
-import { samePayload, pollSnapshot } from "../src/lib/snapshots.ts";
+import { createSettingsPatcher, samePayload, pollSnapshot } from "../src/lib/snapshots.ts";
+import { enqueueWrite, mergeCoverKept, subscribeWithReady } from "../src/lib/hubSync.ts";
 assert.equal(scrollDestination(-25, 30, 40, true), -40);
 assert.equal(scrollDestination(-25, -30, 40, true), 0);
 assert.equal(scrollDestination(100, 1, 25, false), 25);
@@ -62,4 +63,66 @@ stale.invalidate();
 await rejected;
 await stale.load();
 assert.deepEqual(accepted, [2, "error"]);
-console.log("Scroll, seeking and stale poll checks passed");
+
+// createSettingsPatcher: serialization, resolved write-back, and rollback without poisoning
+{
+  let stored = { theme: "dark", size: 1, extra: "init" };
+  let applied = structuredClone(stored);
+  const history = [];
+  const patch = createSettingsPatcher(
+    () => applied,
+    async (next) => {
+      await new Promise((r) => setTimeout(r, 10));
+      if (next.size < 0) throw new Error("invalid size");
+      stored = { ...next, extra: `saved-${next.size}` };
+      return stored;
+    },
+    (s) => {
+      applied = s;
+      history.push(structuredClone(s));
+    },
+  );
+  const [r1, r2] = await Promise.all([
+    patch((s) => ({ ...s, theme: "light" })),
+    patch((s) => ({ ...s, size: s.size + 1 })),
+  ]);
+  assert.deepEqual(r1, { theme: "light", size: 1, extra: "saved-1" });
+  assert.deepEqual(r2, { theme: "light", size: 2, extra: "saved-2" });
+  assert.deepEqual(applied, r2);
+  await assert.rejects(patch((s) => ({ ...s, size: -1 })), /invalid size/);
+  assert.deepEqual(applied, r2);
+  const r3 = await patch((s) => ({ ...s, size: 5 }));
+  assert.deepEqual(r3, { theme: "light", size: 5, extra: "saved-5" });
+  assert.deepEqual(applied, r3);
+  assert.equal(history.at(-1).extra, "saved-5");
+}
+
+// hubSync helpers: disposal gating, write serialization, and coverKept identity checks
+{
+  let unlistenCalled = false;
+  let readyCalled = false;
+  let delivered = [];
+  let resolveReg;
+  const off = subscribeWithReady(
+    (cb) => new Promise((r) => { resolveReg = () => { cb("late"); r(() => { unlistenCalled = true; }); }; }),
+    (v) => delivered.push(v),
+    () => { readyCalled = true; },
+  );
+  off();
+  resolveReg();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(unlistenCalled, true);
+  assert.equal(readyCalled, false);
+  assert.deepEqual(delivered, []);
+
+  const q = enqueueWrite();
+  const order = [];
+  await assert.rejects(q(async () => { order.push(1); throw new Error("boom"); }), /boom/);
+  await q(async () => { order.push(2); });
+  assert.deepEqual(order, [1, 2]);
+
+  const cur = { sourceApp: "spotify", title: "A", artist: "B", thumbnail: "data:img" };
+  assert.equal(mergeCoverKept({ sourceApp: "spotify", title: "A", artist: "B", thumbnail: null, coverKept: true }, cur).thumbnail, "data:img");
+  assert.equal(mergeCoverKept({ sourceApp: "spotify", title: "Other", artist: "B", thumbnail: null, coverKept: true }, cur).thumbnail, null);
+}
+console.log("Scroll, seeking, stale poll, settings patcher and hubSync checks passed");

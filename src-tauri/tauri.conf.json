@@ -28,7 +28,7 @@
         "minimizable": false,
         "focus": false,
         "visible": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,AutofillServerCommunication --disable-background-networking --disable-default-apps --disable-extensions --disable-sync --disable-component-update --js-flags=\"--max-old-space-size=48\" --enable-features=NetworkServiceInProcess2"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,AutofillServerCommunication,msEdgeCollections,msEdgeSidebarV2,OptimizationHints,MediaRouter,InterestFeedContentSuggestions --disable-background-networking --disable-default-apps --disable-extensions --disable-sync --disable-component-update --disable-speech-api --disable-breakpad --disable-domain-reliability --js-flags=\"--max-old-space-size=48\" --enable-features=NetworkServiceInProcess2"
       }
     ],
     "security": {

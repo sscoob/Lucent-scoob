@@ -25,14 +25,20 @@ import {
   WifiOff,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { BluetoothView, WifiView } from "../components/SystemMenu";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Popover, ProgressBar, Sparkline, StableValue, WidgetCard, usageColor } from "../components/ui";
+import { useHub } from "../engine/DataHub";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { formatBytesPerSecond, formatGb, formatPercent } from "../lib/format";
-import { errorMessage, ipc } from "../lib/ipc";
-import { patchSettings, usePolled, usePreview, useSettings, useTelemetry } from "../lib/hooks";
+import { errorMessage, ipc, TELEMETRY_CAPS } from "../lib/ipc";
+import { patchSettings, usePolled, usePreview, useSettings, useTelemetry, useTelemetryDemand } from "../lib/hooks";
+import { useRadios } from "../lib/radios";
 import type { KeyboardLayoutEntry, SystemDetails, TelemetrySample, TopProcesses, WidgetProps } from "../types/lucent";
+
+const WifiView = lazy(() => import("../components/SystemMenuContent").then((m) => ({ default: m.WifiView })));
+const BluetoothView = lazy(() => import("../components/SystemMenuContent").then((m) => ({ default: m.BluetoothView })));
+
+export { useRadios, type RadioKey } from "../lib/radios";
 
 // ---------------------------------------------------------------- quick toggles
 
@@ -64,54 +70,6 @@ function TogglePill(props: { icon: LucideIcon; label: string; on: boolean | null
   );
 }
 
-export type RadioKey = "wifi" | "bluetooth" | "hotspot";
-
-/** Radio states from telemetry with optimistic toggling (Quick Toggles widget + Windows-button menu). */
-export function useRadios() {
-  const telemetry = useTelemetry();
-  const { t } = useI18n();
-  const preview = usePreview();
-  const [busy, setBusy] = useState<string | null>(null);
-  // Positions set by a click, held until a sample agrees: the backend re-reads radios only every 5th
-  // sample (10 s in eco mode), so a fixed 3 s hold bounced the switch back to the old state.
-  const [optimistic, setOptimistic] = useState<Partial<Record<RadioKey, { on: boolean; at: number }>>>({});
-  const last = telemetry[telemetry.length - 1];
-  const radios = last?.radios ?? { wifi: null, bluetooth: null, hotspot: null };
-
-  const state = (key: RadioKey) => optimistic[key]?.on ?? radios[key];
-  const release = (keys: RadioKey[]) =>
-    setOptimistic((o) => {
-      const copy = { ...o };
-      keys.forEach((k) => delete copy[k]);
-      return copy;
-    });
-
-  // Telemetry is the source of truth again once it agrees, or after 15 s (Windows ignored the change).
-  useEffect(() => {
-    const settled = (Object.keys(optimistic) as RadioKey[]).filter((k) => radios[k] === optimistic[k]?.on || Date.now() - (optimistic[k]?.at ?? 0) > 15_000);
-    if (settled.length > 0) release(settled);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `radios` is derived from `last`
-  }, [last, optimistic]);
-
-  const toggle = async (key: RadioKey) => {
-    if (preview) return;
-    const next = !state(key);
-    setBusy(key);
-    setOptimistic((o) => ({ ...o, [key]: { on: next, at: Date.now() } }));
-    try {
-      if (key === "hotspot") await ipc.setHotspot(next);
-      else await ipc.setRadio(key, next);
-    } catch (err) {
-      release([key]);
-      void ipc.pushToast({ id: `toggle-${key}`, kind: "system", title: t("toggle.failed", { label: t(`toggle.${key}`) }), subtitle: errorMessage(err) });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  return { state, toggle, busy, last };
-}
-
 export function QuickTogglesWidget({ span }: WidgetProps) {
   const { t } = useI18n();
   const settings = useSettings();
@@ -134,11 +92,12 @@ export function QuickTogglesWidget({ span }: WidgetProps) {
   const radio = (key: "wifi" | "bluetooth") => ({ on: state(key), busy: busy === key, onToggle: () => void toggle(key) });
 
   const showLabel = span === "3x1";
-  // Network pill: icon + tooltip follow the active connection; the click opens the Wi-Fi list.
+  // Network pill: icon + tooltip follow the active connection; Ethernet opens Windows Ethernet settings, Wi-Fi opens the Wi-Fi list.
   const networkType = last?.networkType ?? "wifi";
+  const isEthernet = networkType === "ethernet";
   const adapter = last?.networkAdapter ?? null;
   const network =
-    networkType === "ethernet"
+    isEthernet
       ? { icon: EthernetPort, label: adapter ?? "Ethernet", title: t("network.ethernet", { name: adapter ?? "Ethernet" }) }
       : networkType === "disconnected"
         ? { icon: WifiOff, label: t("toggle.wifi"), title: `${t("network.offline")} · ${state("wifi") ? t("toggle.on", { label: t("toggle.wifi") }) : t("toggle.off", { label: t("toggle.wifi") })}` }
@@ -150,11 +109,11 @@ export function QuickTogglesWidget({ span }: WidgetProps) {
         icon={network.icon}
         label={network.label}
         title={network.title}
-        on={state("wifi")}
-        busy={busy === "wifi"}
-        onClick={() => show("wifi")}
+        on={isEthernet ? true : state("wifi")}
+        busy={isEthernet ? false : busy === "wifi"}
+        onClick={() => (isEthernet ? !preview && openPage("ms-settings:network-ethernet") : show("wifi"))}
         showLabel={showLabel}
-        expanded={open && panel === "wifi"}
+        expanded={isEthernet ? undefined : open && panel === "wifi"}
       />
       <TogglePill icon={Bluetooth} label={t("toggle.bluetooth")} on={state("bluetooth")} busy={busy === "bluetooth"} onClick={() => show("bluetooth")} showLabel={showLabel} expanded={open && panel === "bluetooth"} />
       <TogglePill icon={RadioTower} label={t("toggle.hotspot")} on={state("hotspot")} busy={busy === "hotspot"} onClick={() => void toggle("hotspot")} showLabel={showLabel} />
@@ -168,11 +127,13 @@ export function QuickTogglesWidget({ span }: WidgetProps) {
       />
     </WidgetCard>
     <Popover anchor={cardRef} open={open} onClose={() => setOpen(false)} width={320} testId="radio-flyout">
-      {panel === "wifi" ? (
-        <WifiView radioOn={state("wifi")} openPage={openPage} radio={radio("wifi")} />
-      ) : (
-        <BluetoothView radioOn={state("bluetooth")} openPage={openPage} radio={radio("bluetooth")} />
-      )}
+      <Suspense fallback={null}>
+        {panel === "wifi" ? (
+          <WifiView radioOn={state("wifi")} openPage={openPage} radio={radio("wifi")} />
+        ) : (
+          <BluetoothView radioOn={state("bluetooth")} openPage={openPage} radio={radio("bluetooth")} />
+        )}
+      </Suspense>
     </Popover>
     </>
   );
@@ -415,6 +376,44 @@ function SystemMonitorPanel({ history, open }: { history: TelemetrySample[]; ope
   );
 }
 
+const METRIC_CAPS: Record<keyof typeof METRICS, number> = {
+  cpu: TELEMETRY_CAPS.CPU_RAM,
+  ram: TELEMETRY_CAPS.CPU_RAM,
+  gpu: TELEMETRY_CAPS.GPU_TEMP,
+  temp: TELEMETRY_CAPS.GPU_TEMP,
+  network: TELEMETRY_CAPS.NET,
+  battery: TELEMETRY_CAPS.BATTERY,
+  storage: TELEMETRY_CAPS.DISK,
+};
+
+function BatteryCompactWidget({ span }: WidgetProps) {
+  const { t } = useI18n();
+  const preview = usePreview();
+  useTelemetryDemand(TELEMETRY_CAPS.BATTERY, true);
+  // Subscribe only to battery primitives so unrelated 1 Hz telemetry samples never re-render this tile.
+  const snap = useHub((s) => {
+    const last = s.telemetry[s.telemetry.length - 1];
+    if (!last) return "";
+    return `${last.batteryPercent === null ? "ac" : last.batteryPercent}:${last.charging ? 1 : 0}`;
+  });
+  const percent = preview && !snap ? 86 : snap ? (snap.startsWith("ac:") ? null : Number(snap.split(":")[0])) : undefined;
+  const charging = preview && !snap ? false : snap.endsWith(":1");
+  const Icon = charging ? BatteryCharging : (percent ?? 100) > 70 ? BatteryFull : (percent ?? 100) > 30 ? BatteryMedium : BatteryLow;
+  const text = percent === undefined ? "–" : percent === null ? t("metric.plugged") : formatPercent(percent);
+  return (
+    <WidgetCard span={span} title={t("metric.battery")} fit="value">
+      <div className="flex min-w-0 items-center gap-2">
+        <Icon size={16} className="shrink-0" style={{ color: "var(--lb-green)" }} />
+        <div className="min-w-0 leading-tight">
+          <div className="truncate font-semibold tabular-nums">
+            <StableValue widest={formatPercent(100)}>{text}</StableValue>
+          </div>
+        </div>
+      </div>
+    </WidgetCard>
+  );
+}
+
 function HardwareMetricWidget(props: WidgetProps & { metric: keyof typeof METRICS }) {
   const { span, metric } = props;
   const spec = METRICS[metric];
@@ -426,7 +425,7 @@ function HardwareMetricWidget(props: WidgetProps & { metric: keyof typeof METRIC
   const hasFlyout = metric !== "battery";
   const toggle = hasFlyout && !preview ? () => setOpen((o) => !o) : undefined;
   const label = t(spec.label);
-  const history = useTelemetry();
+  const history = useTelemetry(open ? TELEMETRY_CAPS.ALL : METRIC_CAPS[metric]);
   const last = history[history.length - 1];
   const network = metric === "network" && last ? networkStatus(last, t) : null;
   const Icon = metric === "battery" && last ? batteryIcon(last) : network ? network.icon : spec.icon;
@@ -491,7 +490,8 @@ export const RamWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric
 export const GpuWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric="gpu" />;
 export const TempWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric="temp" />;
 export const NetworkWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric="network" />;
-export const BatteryWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric="battery" />;
+export const BatteryWidget = (p: WidgetProps) =>
+  p.span === "1x1" ? <BatteryCompactWidget {...p} /> : <HardwareMetricWidget {...p} metric="battery" />;
 export const StorageWidget = (p: WidgetProps) => <HardwareMetricWidget {...p} metric="storage" />;
 
 // ---------------------------------------------------------------- top apps (CPU / RAM)
@@ -576,14 +576,15 @@ export const TopRamWidget = (p: WidgetProps) => <TopAppsWidget {...p} kind="ram"
 /** Click: the installed keyboards, the foreground app's one checked; a pick switches to it. Never a one-click cycle: a
  *  stray click at the end of the bar switched the input language behind the user's back. */
 export function KeyboardLayoutWidget({ span }: WidgetProps) {
-  const history = useTelemetry();
+  useTelemetryDemand(TELEMETRY_CAPS.KEYBOARD, true);
   const preview = usePreview();
   const { t } = useI18n();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
   const [layouts, setLayouts] = useState<KeyboardLayoutEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const layout = history[history.length - 1]?.keyboardLayout ?? "–";
+  const liveLayout = useHub((s) => s.telemetry[s.telemetry.length - 1]?.keyboardLayout ?? "–");
+  const layout = preview && liveLayout === "–" ? "ENG" : liveLayout;
   useEffect(() => {
     if (!open) return;
     setError(null);

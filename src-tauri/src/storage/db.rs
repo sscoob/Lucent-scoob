@@ -119,6 +119,10 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA wal_autocheckpoint = 100;
+PRAGMA journal_size_limit = 262144;
+PRAGMA cache_size = -2000;
+PRAGMA temp_store = MEMORY;
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -208,7 +212,7 @@ impl Db {
     /// so settings silently never loaded nor saved. It is rebuilt from every row a table scan still reads.
     fn open_file(path: &std::path::Path) -> rusqlite::Result<Db> {
         let mut conn = Connection::open(path)?;
-        let healthy = conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
+        let healthy = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
         if !healthy {
             drop(conn);
             if let Err(err) = rebuild(path) {
@@ -217,26 +221,31 @@ impl Db {
             conn = Connection::open(path)?;
         }
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(Db { conn: Mutex::new(conn) })
+    }
+
+    /// Reclaim bloated WAL pages back into the main database file (called on prune and exit).
+    pub fn checkpoint_truncate(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     // ---------- key/value ----------
 
     pub fn kv_get(&self, key: &str) -> Option<String> {
         let conn = self.conn.lock();
-        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        let mut stmt = conn.prepare_cached("SELECT value FROM kv WHERE key = ?1").ok()?;
+        stmt.query_row(params![key], |r| r.get(0)).optional().ok().flatten()
     }
 
     pub fn kv_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![key, value, now_ts()],
         )?;
+        stmt.execute(params![key, value, now_ts()])?;
         Ok(())
     }
 
@@ -320,7 +329,7 @@ impl Db {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO screen_time(day, hour, app, domain, seconds) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(day, hour, app, domain) DO UPDATE SET seconds = seconds + excluded.seconds",
             )?;
@@ -371,6 +380,7 @@ impl Db {
         let cutoff = (chrono::Local::now() - chrono::Duration::days(keep_days)).format("%Y-%m-%d").to_string();
         let conn = self.conn.lock();
         conn.execute("DELETE FROM screen_time WHERE day < ?1", params![cutoff])?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 

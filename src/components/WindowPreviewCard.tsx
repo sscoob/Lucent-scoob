@@ -31,8 +31,13 @@ const ITEM_PAD = 6;
 const LIFT = MAG_HEADROOM + 6;
 const REFRESH_MS = 1500;
 
-/** Last previews per app, so reopening / sliding back shows thumbnails at once. */
+/** Last previews per app, so reopening / sliding back shows thumbnails at once (capped to keep heap small). */
 const cache = new Map<string, WindowPreview[]>();
+const PREVIEW_CACHE_LIMIT = 6;
+
+export function clearWindowPreviewCache(): void {
+  cache.clear();
+}
 
 export function WindowPreviewCard(props: {
   app: AppEntry;
@@ -44,6 +49,10 @@ export function WindowPreviewCard(props: {
   const { app, anchor, onPointerEnter, onPointerLeave, onDone } = props;
   const { t } = useI18n();
   const position = useHub((s) => s.position);
+  const hidden = useHub((s) => s.fullscreen);
+  useEffect(() => {
+    if (hidden) cache.clear();
+  }, [hidden]);
   const ref = useRef<HTMLDivElement | null>(null);
   const [items, setItems] = useState<WindowPreview[]>(() => cache.get(app.id) ?? app.windows.map((w) => ({ ...w, thumbnail: null })));
   const [left, setLeft] = useState<number | null>(null);
@@ -59,8 +68,9 @@ export function WindowPreviewCard(props: {
         .getAppWindowPreviews(app.id)
         .then((list) => {
           if (!alive) return;
+          cache.delete(app.id);
           cache.set(app.id, list);
-          if (cache.size > 24) cache.delete(cache.keys().next().value as string);
+          while (cache.size > PREVIEW_CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
           setItems(list);
           if (list.length === 0) onDone();
         })

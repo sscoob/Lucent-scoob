@@ -20,8 +20,9 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
 import { bus } from "../engine/EventBus";
+import { useHub } from "../engine/DataHub";
 import { useI18n, type TranslationKey } from "../i18n";
-import { clamp, formatClock, formatDateTime, formatFullDate, formatMediumDate, formatNumericDate, formatTime, formatTimeSeconds } from "../lib/format";
+import { clamp, clockSweepDelaySeconds, formatClock, formatDateTime, formatFullDate, formatMediumDate, formatNumericDate, formatTime, formatTimeSeconds } from "../lib/format";
 import { errorMessage, ipc } from "../lib/ipc";
 import { useLocalState, useNow, useSettings } from "../lib/hooks";
 import type { Todo, WidgetProps } from "../types/lucent";
@@ -485,10 +486,18 @@ export function ClockWidget({ span, instance, preview }: WidgetProps) {
 function ClockFlyout({ timer, setTimer }: { timer: QuickTimer; setTimer: (timer: QuickTimer) => void }) {
   const { t } = useI18n();
   const settings = useSettings();
+  const hidden = useHub((s) => s.fullscreen);
   const now = useNow(250); // mounted only while open
   const date = new Date(now);
-  // Seconds into the minute at mount: the CSS sweep starts there, then runs on the compositor.
-  const [sweepDelay] = useState(() => -((Date.now() % 60_000) / 1000));
+  // Seconds into the minute at mount (and whenever resuming from fullscreen): the CSS sweep starts there on the compositor.
+  const [sweep, setSweep] = useState(() => ({ delay: clockSweepDelaySeconds(new Date()), key: 0 }));
+  const wasHidden = useRef(hidden);
+  useEffect(() => {
+    if (wasHidden.current && !hidden) {
+      setSweep((prev) => ({ delay: clockSweepDelaySeconds(new Date()), key: prev.key + 1 }));
+    }
+    wasHidden.current = hidden;
+  }, [hidden]);
   const h = date.getHours();
   const m = date.getMinutes();
   const sec = date.getSeconds();
@@ -534,7 +543,7 @@ function ClockFlyout({ timer, setTimer }: { timer: QuickTimer; setTimer: (timer:
           ))}
           {hand(((h % 12) + m / 60) * 30, 18, 3)}
           {hand((m + sec / 60) * 6, 27, 2.2)}
-          <g className="lb-sweep" style={{ animationDelay: `${sweepDelay}s`, transform: `rotate(${sec * 6}deg)` }}>
+          <g key={sweep.key} className="lb-sweep" style={{ animationDelay: `${sweep.delay}s`, transform: `rotate(${sec * 6}deg)` }}>
             <line x1={42} y1={50} x2={42} y2={10} stroke="var(--lb-red)" strokeWidth={1.2} strokeLinecap="round" />
           </g>
           <circle cx={42} cy={42} r={2.4} fill="var(--lb-red)" />

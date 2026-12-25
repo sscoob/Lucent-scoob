@@ -35,6 +35,8 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import "../styles/wizard.css";
+import "../styles/settings.css";
 import { getVersion } from "@tauri-apps/api/app";
 import { availableMonitors, primaryMonitor } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";

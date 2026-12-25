@@ -25,8 +25,12 @@ export function installTooltips(): () => void {
   scan(document.body);
   const observer = new MutationObserver((records) => {
     for (const r of records) {
-      if (r.type === "attributes") moveTitle(r.target as Element);
-      else r.addedNodes.forEach((n) => n instanceof Element && scan(n));
+      if (r.type === "attributes") {
+        const el = r.target as Element;
+        if (el.hasAttribute("title")) moveTitle(el);
+      } else {
+        r.addedNodes.forEach((n) => n instanceof Element && scan(n));
+      }
     }
   });
   observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["title"] });

@@ -6,12 +6,15 @@
 
 pub mod dxgi_capture;
 
+use std::sync::Arc;
+
 use tauri::AppHandle;
 use tauri::http::{Response, StatusCode};
 use windows::Win32::Foundation::RECT;
 
-/// The most recent backdrop frame. `seq == 0` means "no frame". The pixel buffer is reused across
-/// frames and only grows when the captured region does.
+/// The most recent backdrop frame. `seq == 0` means "no frame". The pixel buffer is shared via
+/// `Arc<Vec<u8>>` so `capture_response` holds the frame mutex for ~20 ns instead of copying ~1 MB
+/// under lock; the producer reuses the allocation whenever no response holds an older reference.
 pub struct FrameBuffer {
     pub seq: u64,
     pub width: u32,
@@ -20,14 +23,17 @@ pub struct FrameBuffer {
     /// includes a margin around the pill so the blur has real colour to pull in.
     pub inner: [u32; 4],
     /// Tightly packed BGRA rows, `width * height * 4` bytes (RGBA for the Settings-window frame).
-    pub bgra: Vec<u8>,
-    /// Mean relative luminance, 0..1 (Settings-window frame only; 0 for the dock's).
+    pub bgra: Arc<Vec<u8>>,
+    /// Mean sRGB luminance of `inner`, 0..1 (replaces WebGL `gl.readPixels` stall; for Settings
+    /// panel frames this holds WCAG relative luminance as before).
     pub lum: f32,
+    /// Mean WCAG 2.x linear relative luminance of `inner`, 0..1 (dock frames).
+    pub rel_lum: f32,
 }
 
 impl FrameBuffer {
-    pub const fn empty() -> FrameBuffer {
-        FrameBuffer { seq: 0, width: 0, height: 0, inner: [0; 4], bgra: Vec::new(), lum: 0.0 }
+    pub fn empty() -> FrameBuffer {
+        FrameBuffer { seq: 0, width: 0, height: 0, inner: [0; 4], bgra: Arc::new(Vec::new()), lum: 0.0, rel_lum: 0.0 }
     }
 }
 
@@ -78,29 +84,31 @@ pub fn capture_response(panel: bool, dock: Option<&str>) -> Response<Vec<u8>> {
     let builder = || {
         Response::builder()
             .header("Access-Control-Allow-Origin", "*")
-            .header("Access-Control-Expose-Headers", "X-Width, X-Height, X-Inner, X-Seq, X-Lum")
+            .header("Access-Control-Expose-Headers", "X-Width, X-Height, X-Inner, X-Seq, X-Lum, X-Rel-Lum")
             .header("Cache-Control", "no-store")
     };
-    let respond = |frame: &FrameBuffer| {
-        let [x, y, w, h] = frame.inner;
-        builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/octet-stream")
-            .header("X-Width", frame.width.to_string())
-            .header("X-Height", frame.height.to_string())
-            .header("X-Inner", format!("{x},{y},{w},{h}"))
-            .header("X-Seq", frame.seq.to_string())
-            .header("X-Lum", format!("{:.4}", frame.lum))
-            .body(frame.bgra.clone())
+    let snapshot = |frame: &FrameBuffer| {
+        (frame.width, frame.height, frame.inner, frame.seq, frame.lum, frame.rel_lum, Arc::clone(&frame.bgra))
     };
     let frame = if panel {
-        dxgi_capture::with_panel(respond)
+        dxgi_capture::with_panel(snapshot)
     } else if let Some(label) = dock {
-        dxgi_capture::with_extra(label, respond)
+        dxgi_capture::with_extra(label, snapshot)
     } else {
-        dxgi_capture::with_latest(respond)
+        dxgi_capture::with_latest(snapshot)
     };
-    let response = frame
-        .unwrap_or_else(|| builder().status(StatusCode::NO_CONTENT).body(Vec::new()));
+    let response = match frame {
+        Some((width, height, [x, y, w, h], seq, lum, rel_lum, bgra)) => builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Width", width.to_string())
+            .header("X-Height", height.to_string())
+            .header("X-Inner", format!("{x},{y},{w},{h}"))
+            .header("X-Seq", seq.to_string())
+            .header("X-Lum", format!("{lum:.4}"))
+            .header("X-Rel-Lum", format!("{rel_lum:.4}"))
+            .body((*bgra).clone()),
+        None => builder().status(StatusCode::NO_CONTENT).body(Vec::new()),
+    };
     response.unwrap_or_else(|_| Response::new(Vec::new()))
 }

@@ -40,15 +40,18 @@ windows-collections = "0.3.2"
 tauri-plugin-notification = "2"
 
 
-# Standard size profile (https://tauri.app/concept/size/#cargo-configuration): no packer, no custom
-# linker flags. `strip` only drops symbol names: crash diagnostics are the panic messages in exit.log.
+# Optimize Lucent's hot DSP/pixel/FFT loops for speed (SIMD auto-vectorization) while keeping
+# third-party dependencies size-optimized so the executable stays lean.
 [profile.release]
 codegen-units = 1
 lto = "thin"
-opt-level = "z"
+opt-level = 3
 # Unwinding (not abort) so the panic hook and drop guards can restore the Windows taskbar.
 panic = "unwind"
 strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
 
 [features]
 # `cargo build --release` must embed the frontend (custom protocol) rather than expect the Vite dev

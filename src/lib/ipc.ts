@@ -49,6 +49,18 @@ export const isExtraDock = new URLSearchParams(window.location.search).has("extr
 
 export type HitRect = [number, number, number, number];
 
+/** Telemetry subsystem bitmask matching `src-tauri/src/win32/telemetry.rs`. */
+export const TELEMETRY_CAPS = {
+  BATTERY: 1 << 0,
+  CPU_RAM: 1 << 1,
+  GPU_TEMP: 1 << 2,
+  NET: 1 << 3,
+  RADIOS: 1 << 4,
+  DISK: 1 << 5,
+  KEYBOARD: 1 << 6,
+  ALL: 0x7f,
+} as const;
+
 export const ipc = {
   getSettings: () => invoke<Settings>("get_settings"),
   updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
@@ -84,7 +96,7 @@ export const ipc = {
   toastTakePending: () => invoke<ToastSpec[]>("toast_take_pending"),
   toastIdle: () => invoke<void>("toast_idle"),
   /** This window shows live telemetry (a hardware tile, Quick Toggles, the Windows menu) or no longer does. */
-  setTelemetryDemand: (wanted: boolean) => invoke<void>("set_telemetry_demand", { wanted }),
+  setTelemetryDemand: (wanted: boolean, caps?: number) => invoke<void>("set_telemetry_demand", { wanted, caps: caps ?? null }),
   getGlassStatus: () => invoke<string>("get_glass_status"),
   /** The signed-in user's display name, as the Windows Start menu shows it. */
   userDisplayName: () => invoke<string>("user_display_name"),
@@ -309,14 +321,20 @@ export function subscribe<K extends keyof AppEvents>(event: K, handler: (payload
   let unlisten: UnlistenFn | null = null;
   void on(event, (payload) => {
     if (!disposed) handler(payload);
-  }).then((fn) => {
-    if (disposed) return fn();
-    unlisten = fn;
-    ready?.();
-  });
+  })
+    .then((fn) => {
+      if (disposed) return fn();
+      unlisten = fn;
+      ready?.();
+    })
+    .catch(() => undefined);
   return () => {
     disposed = true;
-    if (unlisten) unlisten();
+    if (unlisten) {
+      const fn = unlisten;
+      unlisten = null;
+      fn();
+    }
   };
 }
 

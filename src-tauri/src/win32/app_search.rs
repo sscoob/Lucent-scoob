@@ -360,9 +360,37 @@ fn scan_apps_folder() -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
-fn build_index() -> Vec<Entry> {
+struct IndexData {
+    entries: Vec<Entry>,
+    /// Lowercase `shell:AppsFolder\<AUMID>` targets discovered in `scan_apps_folder()`, kept even
+    /// when a `.lnk`/`.url` sharing the same folded name wins deduplication in `entries`.
+    apps_folder_targets: HashSet<String>,
+}
+
+fn add_apps_folder_items(
+    items: impl IntoIterator<Item = (String, String)>,
+    out: &mut Vec<Entry>,
+    seen: &mut HashSet<String>,
+    apps_folder_targets: &mut HashSet<String>,
+) {
+    for (name, aumid) in items {
+        if aumid.trim().is_empty() {
+            continue;
+        }
+        let target = format!("{APPS_FOLDER_PREFIX}{aumid}");
+        apps_folder_targets.insert(target.to_ascii_lowercase());
+        let name_f = fold(&name);
+        if is_noise(&name_f) || !seen.insert(name_f) {
+            continue;
+        }
+        out.push(Entry::new(name, target, AppKind::Packaged, None));
+    }
+}
+
+fn build_index_data() -> IndexData {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut apps_folder_targets = HashSet::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
         roots.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
@@ -377,43 +405,45 @@ fn build_index() -> Vec<Entry> {
         // Desktop: top level only (no folder label).
         scan_dir(&desktop, &desktop, MAX_DEPTH, &mut out, &mut seen);
     }
-    for (name, aumid) in scan_apps_folder() {
-        let name_f = fold(&name);
-        if is_noise(&name_f) || !seen.insert(name_f) {
-            continue;
-        }
-        out.push(Entry::new(name, format!("{APPS_FOLDER_PREFIX}{aumid}"), AppKind::Packaged, None));
-    }
+    add_apps_folder_items(scan_apps_folder(), &mut out, &mut seen, &mut apps_folder_targets);
     scan_app_paths(HKEY_CURRENT_USER, &mut out, &mut seen);
     scan_app_paths(HKEY_LOCAL_MACHINE, &mut out, &mut seen);
-    out
+    IndexData { entries: out, apps_folder_targets }
 }
 
-static INDEX: Lazy<Mutex<Option<(Instant, Arc<Vec<Entry>>)>>> = Lazy::new(|| Mutex::new(None));
+#[cfg(test)]
+fn build_index() -> Vec<Entry> {
+    build_index_data().entries
+}
+
+static INDEX: Lazy<Mutex<Option<(Instant, Arc<IndexData>)>>> = Lazy::new(|| Mutex::new(None));
 
 static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WATCHER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn rebuild() -> Arc<Vec<Entry>> {
+fn rebuild() -> Arc<IndexData> {
     // Build outside the lock: a slow disk must not block concurrent searches on the old index.
-    let fresh = Arc::new(build_index());
+    let fresh = Arc::new(build_index_data());
     *INDEX.lock() = Some((Instant::now(), fresh.clone()));
     fresh
 }
 
-/// Stale-while-revalidate: an expired index is still answered at once while a background thread
-/// rescans, so newly installed apps show up without ever making a keystroke wait.
-fn index() -> Arc<Vec<Entry>> {
+/// Stale-while-revalidate: while `SHChangeNotifyRegister` is active, shell notifications keep the
+/// index fresh with zero periodic disk/COM/Registry rescans; otherwise fall back to `INDEX_TTL`.
+fn index() -> Arc<IndexData> {
     let cached = INDEX.lock().clone();
     match cached {
-        Some((at, entries)) => {
-            if at.elapsed() >= INDEX_TTL && !REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        Some((at, data)) => {
+            if !WATCHER_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+                && at.elapsed() >= INDEX_TTL
+                && !REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
                 let _ = std::thread::Builder::new().name("lucent-app-index".into()).spawn(|| {
                     rebuild();
                     REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
-                    super::memory::request_trim(Duration::from_secs(2));
                 });
             }
-            entries
+            data
         }
         None => rebuild(),
     }
@@ -437,15 +467,13 @@ fn keys(entries: &[Entry]) -> Vec<(&str, &str)> {
 
 /// Rescan and tell the listener when the set of apps differs from what was indexed before.
 fn reconcile() {
-    let before = INDEX.lock().as_ref().map(|(_, entries)| entries.clone());
+    let before = INDEX.lock().as_ref().map(|(_, data)| data.clone());
     let after = rebuild();
-    if before.is_none_or(|b| keys(&b) != keys(&after)) {
+    if before.is_none_or(|b| keys(&b.entries) != keys(&after.entries)) {
         if let Some(listener) = LISTENER.get() {
-            listener(&after.iter().map(|e| e.hit.clone()).collect::<Vec<_>>());
+            listener(&after.entries.iter().map(|e| e.hit.clone()).collect::<Vec<_>>());
         }
     }
-    // Walking thousands of shortcuts and registry keys leaves the working set inflated.
-    super::memory::request_trim(Duration::from_secs(2));
 }
 
 /// Seed the index from the last snapshot (the first search is instant), reconcile it against disk
@@ -455,8 +483,17 @@ fn reconcile() {
 pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync + 'static) {
     let _ = LISTENER.set(Box::new(on_change));
     if !snapshot.is_empty() {
-        let seeded = snapshot.into_iter().map(|h| Entry::new(h.name, h.path, h.kind, h.folder)).collect();
-        *INDEX.lock() = Some((Instant::now(), Arc::new(seeded)));
+        let mut apps_folder_targets = HashSet::new();
+        let entries = snapshot
+            .into_iter()
+            .map(|h| {
+                if h.path.starts_with(APPS_FOLDER_PREFIX) {
+                    apps_folder_targets.insert(h.path.to_ascii_lowercase());
+                }
+                Entry::new(h.name, h.path, h.kind, h.folder)
+            })
+            .collect();
+        *INDEX.lock() = Some((Instant::now(), Arc::new(IndexData { entries, apps_folder_targets })));
     }
     let _ = std::thread::Builder::new().name("lucent-app-watch".into()).spawn(|| {
         reconcile();
@@ -512,10 +549,17 @@ fn watch_loop() {
         let events = SHCNE_CREATE.0 | SHCNE_DELETE.0 | SHCNE_RENAMEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_MKDIR.0 | SHCNE_RMDIR.0 | SHCNE_RENAMEFOLDER.0;
         let sources = SHCNRF_SOURCE(SHCNRF_ShellLevel.0 | SHCNRF_InterruptLevel.0 | SHCNRF_NewDelivery.0);
         if SHChangeNotifyRegister(hwnd, sources, events as i32, WM_APPS_CHANGED, entries.len() as i32, entries.as_ptr()) == 0 {
-            // The 60 s stale-while-revalidate rescan still picks new apps up.
+            // The 60 s stale-while-revalidate rescan still picks new apps up. Free allocated PIDLs and HWND.
+            for entry in &entries {
+                if !entry.pidl.is_null() {
+                    windows::Win32::UI::Shell::ILFree(Some(entry.pidl));
+                }
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             eprintln!("[lucent] SHChangeNotifyRegister failed; app index falls back to its TTL");
             return;
         }
+        WATCHER_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -559,7 +603,7 @@ unsafe extern "system" fn watch_proc(
 }
 
 pub fn search(query: &str) -> Vec<AppHit> {
-    rank(&index(), query, MAX_RESULTS)
+    rank(&index().entries, query, MAX_RESULTS)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -686,10 +730,38 @@ pub fn open_path(path: &str) -> Result<(), String> {
     }
 }
 
+fn is_target_in_index(data: &IndexData, path: &str) -> bool {
+    let wanted = path.to_ascii_lowercase();
+    data.apps_folder_targets.contains(&wanted) || data.entries.iter().any(|e| e.hit.path.to_ascii_lowercase() == wanted)
+}
+
+fn is_safe_apps_folder_aumid(aumid: &str) -> bool {
+    !aumid.is_empty() && !aumid.contains("..") && !aumid.contains(':')
+}
+
+fn apps_folder_item_exists(aumid: &str) -> bool {
+    if !is_safe_apps_folder_aumid(aumid) {
+        return false;
+    }
+    let full = format!("{APPS_FOLDER_PREFIX}{aumid}");
+    super::apps_enum::with_com(move || {
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+        let wpath = wide(&full);
+        unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) }.is_ok()
+    })
+    .unwrap_or(false)
+}
+
 /// True when `path` is something the index produced (the launcher only launches those).
 pub fn is_indexed(path: &str) -> bool {
-    let wanted = path.to_ascii_lowercase();
-    index().iter().any(|e| e.hit.path.to_ascii_lowercase() == wanted)
+    let idx = index();
+    if is_target_in_index(&idx, path) {
+        return true;
+    }
+    if let Some(aumid) = path.strip_prefix(APPS_FOLDER_PREFIX) {
+        return apps_folder_item_exists(aumid);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -825,6 +897,49 @@ mod tests {
         assert!(packaged.iter().any(|(_, id)| id.contains('!')), "Store apps are listed");
         let index = build_index();
         assert!(index.iter().any(|e| e.hit.kind == AppKind::Packaged && e.hit.path.starts_with(APPS_FOLDER_PREFIX)));
+    }
+
+    #[test]
+    fn duplicate_shortcut_name_does_not_hide_apps_folder_target_from_is_indexed() {
+        let lnk_path = r"C:\SM\Microsoft Edge.lnk";
+        let edge_aumid = "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App";
+        let help_aumid = "Microsoft.GetHelp_8wekyb3d8bbwe!App";
+        let unique_aumid = "Vendor.UniqueApp_12345!App";
+
+        let mut entries = vec![Entry::new("Microsoft Edge".into(), lnk_path.into(), AppKind::Shortcut, None)];
+        let mut seen: HashSet<String> = [fold("Microsoft Edge")].into_iter().collect();
+        let mut apps_folder_targets = HashSet::new();
+
+        add_apps_folder_items(
+            [
+                ("Microsoft Edge".into(), edge_aumid.into()),
+                ("Get Help".into(), help_aumid.into()),
+                ("Unique App".into(), unique_aumid.into()),
+            ],
+            &mut entries,
+            &mut seen,
+            &mut apps_folder_targets,
+        );
+
+        // Search entries remain deduplicated and noise-filtered.
+        assert_eq!(entries.iter().filter(|e| fold(&e.hit.name) == "microsoft edge").count(), 1);
+        assert!(!entries.iter().any(|e| fold(&e.hit.name) == "get help"));
+        assert!(entries.iter().any(|e| e.hit.path == format!("{APPS_FOLDER_PREFIX}{unique_aumid}")));
+
+        let data = IndexData { entries, apps_folder_targets };
+        assert!(is_target_in_index(&data, lnk_path));
+        assert!(is_target_in_index(&data, &format!("{APPS_FOLDER_PREFIX}{edge_aumid}")));
+        assert!(is_target_in_index(&data, &format!("{APPS_FOLDER_PREFIX}{}", edge_aumid.to_ascii_uppercase())));
+        assert!(is_target_in_index(&data, &format!("{APPS_FOLDER_PREFIX}{help_aumid}")));
+        assert!(is_target_in_index(&data, &format!("{APPS_FOLDER_PREFIX}{unique_aumid}")));
+        assert!(!is_target_in_index(&data, &format!("{APPS_FOLDER_PREFIX}Fake.App_0000!App")));
+
+        assert!(!is_safe_apps_folder_aumid(""));
+        assert!(!is_safe_apps_folder_aumid(r"..\Windows\System32\cmd.exe"));
+        assert!(!is_safe_apps_folder_aumid(r"C:\Windows\System32\cmd.exe"));
+        assert!(is_safe_apps_folder_aumid(edge_aumid));
+        assert!(is_safe_apps_folder_aumid(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\Taskmgr.exe"));
+        assert!(!is_indexed(&format!("{APPS_FOLDER_PREFIX}Lucent.NonExistent.App_0000000000000!App")));
     }
 }
 

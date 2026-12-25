@@ -1,0 +1,128 @@
+/* Setup Wizard (`SetupWizard.tsx`) and window-motion preview cards (`SettingsModal.tsx`).
+   Split out of `src/index.css` so dock WebView2 windows never parse or match wizard selectors. */
+
+.lgw-slide {
+  animation: lgw-in-next 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.lgw-slide[data-dir="back"] {
+  animation-name: lgw-in-back;
+}
+/* RTL: the next step comes in from the left. */
+[dir="rtl"] .lgw-slide {
+  animation-name: lgw-in-back;
+}
+[dir="rtl"] .lgw-slide[data-dir="back"] {
+  animation-name: lgw-in-next;
+}
+@keyframes lgw-in-next {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+    filter: blur(4px);
+  }
+}
+@keyframes lgw-in-back {
+  from {
+    opacity: 0;
+    transform: translateX(-28px);
+    filter: blur(4px);
+  }
+}
+/* Ink-relative (currentColor), so the cards read on the dark slab and on every Lucent colour tile, light or dark. */
+.lgw-choice {
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, currentColor 8%, transparent), color-mix(in srgb, currentColor 3%, transparent));
+  color: var(--lb-text);
+  transition: border-color 160ms ease, translate 160ms ease;
+}
+.lgw-choice:hover {
+  border-color: color-mix(in srgb, currentColor 22%, transparent);
+}
+.lgw-choice[aria-checked="true"] {
+  border-color: color-mix(in srgb, currentColor 70%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, currentColor 16%, transparent), color-mix(in srgb, currentColor 5%, transparent));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.14);
+}
+.lgw-choice:active {
+  translate: 0 1px;
+}
+/* Mini stage: a window above a dock icon, replaying the picked motion once per click. */
+.lgw-stage {
+  position: relative;
+  height: 72px;
+  overflow: hidden;
+  border-radius: 10px; /* card 18 − padding 8 */
+  background: linear-gradient(180deg in oklch, rgb(40 46 62 / 0.9), rgb(18 21 30 / 0.9));
+}
+.lgw-dock {
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  width: 64px;
+  height: 12px;
+  translate: -50% 0;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+}
+.lgw-dock::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  translate: -50% 0;
+  border-radius: 2px;
+  background: var(--lb-accent);
+}
+.lgw-win {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  width: 68px;
+  height: 40px;
+  margin-left: -34px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.92) 0 9px, rgb(226 230 238 / 0.9) 9px);
+  box-shadow: 0 4px 10px rgb(0 0 0 / 0.35);
+  transform-origin: 50% 100%;
+}
+.lgw-stage[data-play] .lgw-win {
+  animation: 1.6s both;
+}
+.lgw-stage[data-play="genie"] .lgw-win { animation-name: lgw-genie; }
+.lgw-stage[data-play="pop"] .lgw-win { animation-name: lgw-pop; transform-origin: 50% 50%; }
+.lgw-stage[data-play="glide"] .lgw-win { animation-name: lgw-glide; }
+.lgw-stage[data-play="windows"] .lgw-win { animation-name: lgw-windows; transform-origin: 50% 50%; }
+.lgw-stage[data-play="none"] .lgw-win { animation-name: lgw-none; animation-timing-function: step-end; }
+@keyframes lgw-genie {
+  0%, 100% { transform: none; clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); opacity: 1; animation-timing-function: cubic-bezier(0.5, 0, 0.75, 0); }
+  16% { clip-path: polygon(0 0, 100% 0, 66% 100%, 34% 100%); }
+  36%, 64% { transform: translateY(14px) scale(0.12, 0.1); clip-path: polygon(38% 0, 62% 0, 54% 100%, 46% 100%); opacity: 0; animation-timing-function: cubic-bezier(0.25, 1, 0.5, 1); }
+  84% { clip-path: polygon(0 0, 100% 0, 66% 100%, 34% 100%); }
+}
+@keyframes lgw-pop {
+  0%, 100% { transform: none; opacity: 1; animation-timing-function: cubic-bezier(0.55, 0, 1, 0.45); }
+  30%, 64% { transform: scale(0.92); opacity: 0; animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1); }
+}
+/* Instant: a hard cut out and back in, no motion. */
+@keyframes lgw-none {
+  0%, 100% { opacity: 1; }
+  30%, 64% { opacity: 0; }
+}
+@keyframes lgw-glide {
+  0%, 100% { transform: none; opacity: 1; animation-timing-function: cubic-bezier(0.55, 0, 1, 0.45); }
+  32%, 64% { transform: translateY(14px); opacity: 0; animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1); }
+}
+/* Windows 11: shrinks to 30 % toward the dock icon and fades, on Windows' cubic-bezier(0, 0, 0, 1). */
+@keyframes lgw-windows {
+  0%, 100% { transform: none; opacity: 1; animation-timing-function: cubic-bezier(0, 0, 0, 1); }
+  24%, 64% { transform: translateY(26px) scale(0.3); opacity: 0; animation-timing-function: cubic-bezier(0, 0, 0, 1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lgw-slide,
+  .lgw-stage[data-play] .lgw-win {
+    animation: none;
+  }
+}

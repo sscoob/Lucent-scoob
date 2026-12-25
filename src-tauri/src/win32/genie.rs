@@ -366,6 +366,14 @@ pub fn minimize(hwnd: HWND, icon: RECT) {
 type Prepared = (isize, Instant, Arc<OnceLock<Option<Arc<super::genie_funnel::Snap>>>>);
 static PREPARED: Lazy<Mutex<Option<Prepared>>> = Lazy::new(|| Mutex::new(None));
 
+/// Release an unused press-time snapshot once it can no longer match a click (~11–20 MB).
+pub fn prune_prepared() {
+    let mut slot = PREPARED.lock();
+    if slot.as_ref().is_some_and(|(_, at, _)| at.elapsed() >= Duration::from_secs(5)) {
+        *slot = None;
+    }
+}
+
 /// Starts the genie snapshot of `hwnd` on a mouse press (dock icon or title-bar minimize button), so
 /// the release that minimizes finds it ready: the funnel's first frame no longer waits on
 /// `PrintWindow` (tens of ms on a Chromium window). Only for a shown window under the genie style.

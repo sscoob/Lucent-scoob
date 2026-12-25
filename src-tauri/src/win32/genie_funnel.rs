@@ -109,9 +109,27 @@ fn mix(a: u32, b: u32, f: u32) -> u32 {
 
 static SNAPS: Lazy<Mutex<Vec<(isize, Arc<Snap>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
+/// Drop snapshots whose window was closed or already restored (each 1080p–1440p mipmapped snapshot
+/// holds ~11–20 MB of private RAM). Called on remember and periodic memory trim.
+pub fn prune_stale() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
     let mut cache = SNAPS.lock();
-    cache.retain(|(h, _)| *h != hwnd.0 as isize);
+    cache.retain(|(raw, _)| {
+        let h = HWND(*raw as *mut core::ffi::c_void);
+        unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }
+    });
+}
+
+pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+    let mut cache = SNAPS.lock();
+    cache.retain(|(raw, _)| {
+        if *raw == hwnd.0 as isize {
+            return false;
+        }
+        let h = HWND(*raw as *mut core::ffi::c_void);
+        unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }
+    });
     cache.push((hwnd.0 as isize, snap));
     if cache.len() > CACHE {
         cache.remove(0);
