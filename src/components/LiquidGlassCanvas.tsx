@@ -127,6 +127,7 @@ uniform float u_rim;          // specular strength
 uniform float u_pure;         // 1 = flat body in u_body (Pure OLED Black, the matte app-icon themes)
 uniform vec3 u_body;          // the solid theme's surface colour (black when not solid)
 uniform float u_vibrancy;     // saturation boost
+uniform float u_ink; // -1 for solid surfaces, 0 for light text, 1 for dark text
 uniform float u_lum;          // eased mean luminance behind the pill, 0..1
 uniform float u_hoverActive;  // 0..1 envelope
 uniform float u_hoverX;       // spring-smoothed cursor, device px from the canvas' left edge
@@ -267,6 +268,9 @@ void main() {
       float sharpMix = u_clarity * mix(centreSharp, 1.0, pow(rimF, 0.8));
       sharpMix += (1.0 - sharpMix) * wet * sqrt(rimF) * 0.52;
 
+      // Keep sharp desktop lettering out of the label area, including frozen snapshots.
+      sharpMix *= smoothstep(-8.0 * u_dpr, -2.0 * u_dpr, d);
+
       // Only split R/B on the outermost 2px bevel (away from the droplet). Interior pixels fetch 1-2x instead of 6x.
       float bevel2 = smoothstep(-2.0 * u_dpr, 0.0, d);
       if (bevel2 > 0.0001 && prox < 0.9999) {
@@ -340,6 +344,17 @@ void main() {
       if (wet > 0.0001 && u_rim > 0.0001) {
         float catchLight = pow(max(0.0, dot(n, 0.94 * u_inward - 0.34 * abs(u_inward.yx))), 12.0);
         col = mix(col, mix(vec3(1.0), sweep, 0.25), wet * u_rim * (0.28 * fresnel + band * (0.22 + 0.5 * catchLight)));
+      }
+      // A single foreground spans the dock. Limit opposite-brightness patches
+      // under it after tint and music, leaving the reflective bevel untouched.
+      if (u_ink >= 0.0) {
+        vec3 base = clamp(col, 0.0, 1.0);
+        float peak = max(max(base.r, base.g), base.b);
+        float low = min(min(base.r, base.g), base.b);
+        vec3 safe = u_ink > 0.5
+          ? 1.0 - (1.0 - base) * (0.32 / max(0.32, 1.0 - low))
+          : base * (0.36 / max(0.36, peak));
+        col = mix(safe, col, smoothstep(-6.0 * u_dpr, -2.0 * u_dpr, d));
       }
       if (u_pure > 0.0001) {
         col = mix(col, u_body, u_pure);
@@ -711,7 +726,7 @@ class GlassRenderer {
   }
 
   /** Composite pass only (hover animation, optics, radius, luminance / ambient easing). */
-  composite(radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number): boolean {
+  composite(ink: number, radiusCss: number, frost: FrostPreset, lum: number, ambient: number[], ambientMix: number, tintFill: number, edge: DockPosition, time: number): boolean {
     const gl = this.gl;
     const input = this.blurred;
     const sharp = this.solidMode ? this.solidTex : this.chain[0]?.tex;
@@ -746,6 +761,7 @@ class GlassRenderer {
     gl.uniform1f(u("u_pure"), frost.pure ?? 0);
     gl.uniform3f(u("u_body"), ...this.body);
     gl.uniform1f(u("u_vibrancy"), frost.vibrancy);
+    gl.uniform1f(u("u_ink"), this.solidMode ? -1 : ink);
     gl.uniform1f(u("u_lum"), Math.max(0, lum));
     gl.uniform1f(u("u_hoverActive"), hover.active * this.bulge);
     gl.uniform1f(u("u_hoverX"), (hover.x + pad.left) * dpr);
@@ -825,14 +841,16 @@ function contrastRatio(a: number, b: number): number {
 const INK_L = 0.0056;
 
 /** Whether the foreground should be dark ink (1) or stay white (0) over a backdrop of luminance `bg`.
- *  The glass itself is never darkened: only the text and monochrome icons change. Ink wins once it
+ *  Ink wins once it
  *  out-contrasts white (crossover L ≈ 0.19); ±0.02 of hysteresis keeps a backdrop near it from flickering. */
-function inkTarget(bg: number, current: number): number {
+function inkTarget(bg: number, current: number, mean = 1): number {
+  // Blur averages encoded channels. A few white patches can inflate the raw linear mean.
+  bg = Math.min(bg, SRGB_LINEAR[Math.round(255 * Math.max(0, Math.min(1, mean)))]);
   const margin = current >= 0.5 ? 0.02 : -0.02;
   return contrastRatio(INK_L, bg + margin) > contrastRatio(1, bg + margin) ? 1 : 0;
 }
 console.assert(
-  inkTarget(1, 0) === 1 && inkTarget(0.05, 1) === 0 && inkTarget(0.2, 0) === 0 && inkTarget(0.2, 1) === 1 && contrastRatio(1, 0) === 21,
+  inkTarget(0.3, 1, 0.3) === 0 && inkTarget(1, 0) === 1 && inkTarget(0.05, 1) === 0 && inkTarget(0.2, 0) === 0 && inkTarget(0.2, 1) === 1 && contrastRatio(1, 0) === 21,
   "inkTarget",
 );
 
@@ -986,7 +1004,7 @@ export function LiquidGlassCanvas(props: {
         const target = renderer.luminance;
         const k = 1 - Math.exp(-dt / LUM_TAU);
         lum = lum < 0 ? target : lum + (target - lum) * k;
-        ink = inkTarget(renderer.relLuminance, ink);
+        ink = inkTarget(renderer.relLuminance, ink, target);
         // Ambient colour: glides between tracks; appears / fades out through the mix.
         const goal = ambientRef.current;
         const a = 1 - Math.exp(-dt / AMBIENT_TAU);
@@ -996,7 +1014,7 @@ export function LiquidGlassCanvas(props: {
         tintMix += (tintGoal - tintMix) * a;
         renderer.gap = gapRef.current;
         const moving = renderer.waves.step(now, dt, wavesRef.current);
-        ok = renderer.composite(radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000);
+        ok = renderer.composite(ink, radiusRef.current, frost, lum, amb, ambMix, tintMix, edgeRef.current, now / 1000);
         mirrorLuminance();
         // Keep easing (composite-only frames, 60 Hz capped; CSS handles ink transition).
         const easing =

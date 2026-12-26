@@ -88,6 +88,16 @@ for (const level of [0, 0.2, 0.5, 1]) {
 // The default glass over a white page gets a light frost (~5 px more blur): text behind softens, the glass stays clear.
 assert.ok(radius(brightDiffusion(frostPreset("liquid-glass", 0.2), 1)) > 6 && radius(brightDiffusion(frostPreset("liquid-glass", 0.2), 1)) < 9);
 
+// Bright patches in a dark capture must not switch all widgets to dark ink.
+const glass = readFileSync(new URL("../src/components/LiquidGlassCanvas.tsx", import.meta.url), "utf8");
+const inkMath = glass.slice(glass.indexOf("const SRGB_LINEAR"), glass.indexOf("console.assert(", glass.indexOf("function inkTarget")));
+const inkTarget = Function(stripTypeScriptTypes(inkMath) + "\nreturn inkTarget;")();
+for (const previous of [0, 1]) {
+  assert.equal(inkTarget(0.3, previous, 0.3), 0);
+  assert.equal(inkTarget(0.7, previous, 0.7), 1);
+  assert.equal(inkTarget(0.2, previous, 0.48), previous);
+}
+
 // Clock flyout second-hand sweep (#169): explicit `from` keyframe keeps inline `transform` as reduced-motion fallback only.
 const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
 const sweepBlock = css.match(/@keyframes\s+lb-sweep\s*\{([\s\S]*?)\n\}/);

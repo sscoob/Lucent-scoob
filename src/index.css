@@ -744,7 +744,8 @@ html[data-hidden="true"] *::after {
   --lb-faint: rgb(235 235 245 / 0.4);
   color: var(--lb-text);
   text-shadow: 0 1px 3px rgb(0 0 0 / 0.65);
-  transition: color 280ms ease;
+  /* Switch ink with the shader frame, without fading through grey. */
+  transition-property: transform, opacity;
 }
 .lb-pill[data-glass="live"][data-glass-ink="dark"] {
   --lb-text: #111113;
