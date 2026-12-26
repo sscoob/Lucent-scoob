@@ -11,7 +11,8 @@ use chrono::{Local, Timelike};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use tauri::{AppHandle, Manager};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Variant::VARIANT;
@@ -20,13 +21,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 
-use super::apps_enum::{process_image_path, window_pid, window_title};
+use super::apps_enum::{process_image_path, resolve_window_pid, window_title};
+use super::sentinel;
 use crate::AppState;
 use crate::storage::db::Db;
 
 const IDLE_CUTOFF_MS: u32 = 5 * 60 * 1000;
+/// Single tick gaps beyond 5 s indicate sleep/hibernate or system stall: never credit them.
+const MAX_TICK_GAP_MS: u64 = 5_000;
 /// Batched disk write cadence: 4x fewer SQLite WAL transactions than 15 s; `flush_now()` still
 /// drains immediately before UI reads (`get_screen_time`) and on app exit.
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
@@ -101,6 +105,48 @@ fn browser_url(automation: &IUIAutomation, hwnd: HWND) -> Option<String> {
     }
 }
 
+/// Convert monotonic elapsed milliseconds since the previous tick into whole seconds to credit.
+/// Carrying sub-second remainder prevents systematic under-counting when UIA walks, DB flushes, or
+/// OS timer coalescing stretch a 1 s sleep to 1.2–2.0 s. Gaps > 5 s (sleep/hibernate) or inactive
+/// ticks discard the remainder cleanly instead of crediting stale time.
+fn credit_elapsed_ms(carry_ms: &mut u64, dt_ms: u64, active: bool) -> i64 {
+    if !active || dt_ms == 0 || dt_ms > MAX_TICK_GAP_MS {
+        *carry_ms = 0;
+        return 0;
+    }
+    *carry_ms += dt_ms;
+    let secs = (*carry_ms / 1000) as i64;
+    *carry_ms %= 1000;
+    secs
+}
+
+fn is_fullscreen_window(hwnd: HWND) -> bool {
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return false;
+        }
+        let m = info.rcMonitor;
+        m.right > m.left
+            && m.bottom > m.top
+            && rect.left <= m.left
+            && rect.top <= m.top
+            && rect.right >= m.right
+            && rect.bottom >= m.bottom
+    }
+}
+
 fn app_label(exe: &str) -> String {
     Path::new(exe)
         .file_stem()
@@ -121,15 +167,22 @@ pub fn start(app: AppHandle) {
             let mut last_uia = Instant::now() - UIA_COOLDOWN;
             let mut last_flush = Instant::now();
             let mut last_prune = Instant::now() - Duration::from_secs(3600);
+            let mut last_tick = Instant::now();
+            let mut carry_ms: u64 = 0;
             let own_pid = std::process::id();
 
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                let now_mono = Instant::now();
+                let dt_ms = now_mono.saturating_duration_since(last_tick).as_millis() as u64;
+                last_tick = now_mono;
 
                 let fg = unsafe { GetForegroundWindow() };
-                if !fg.is_invalid() && idle_ms() < IDLE_CUTOFF_MS {
+                let screen_awake = !sentinel::session_locked() && sentinel::display_on();
+                let mut credited = false;
+                if screen_awake && !fg.is_invalid() {
                     let raw = fg.0 as isize;
-                    let pid = window_pid(fg);
+                    let pid = resolve_window_pid(fg);
                     let resolved = match &last_fg {
                         Some((h, p, label, lower)) if *h == raw && *p == pid => Some((label.clone(), lower.clone())),
                         _ => process_image_path(pid).map(|exe| {
@@ -140,40 +193,51 @@ pub fn start(app: AppHandle) {
                         }),
                     };
                     if let Some((label, lower)) = resolved {
-                        // Our own windows never count, whatever the executable is called (lucent.exe / Lucent.exe).
-                        if lower != "lockapp" && pid != own_pid {
-                            let mut domain = String::new();
-                            if BROWSERS.contains(&lower.as_str()) {
-                                if !automation_tried {
-                                    automation_tried = true;
-                                    automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
-                                }
-                                if let Some(automation) = &automation {
-                                    let title = window_title(fg);
-                                    let norm = normalize_browser_title(&title).to_string();
-                                    let key = (raw, norm);
-                                    if let Some(cached) = domain_cache.get(&key) {
-                                        if let Some(d) = cached {
-                                            domain = d.clone();
+                        // Lock screen, logon UI, and Lucent's own windows never count.
+                        if lower != "lockapp" && lower != "logonui" && lower != "lucent" && pid != own_pid {
+                            let user_active = idle_ms() < IDLE_CUTOFF_MS
+                                || (lower != "explorer"
+                                    && is_fullscreen_window(fg)
+                                    && super::media_smtc::latest().status == "Playing");
+                            let secs = credit_elapsed_ms(&mut carry_ms, dt_ms, user_active);
+                            credited = user_active;
+                            if secs > 0 {
+                                let mut domain = String::new();
+                                if BROWSERS.contains(&lower.as_str()) {
+                                    if !automation_tried {
+                                        automation_tried = true;
+                                        automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+                                    }
+                                    if let Some(automation) = &automation {
+                                        let title = window_title(fg);
+                                        let norm = normalize_browser_title(&title).to_string();
+                                        let key = (raw, norm);
+                                        if let Some(cached) = domain_cache.get(&key) {
+                                            if let Some(d) = cached {
+                                                domain = d.clone();
+                                            }
+                                        } else if last_uia.elapsed() >= UIA_COOLDOWN {
+                                            last_uia = Instant::now();
+                                            let found = browser_url(automation, fg).and_then(|u| domain_from_url(&u));
+                                            if let Some(d) = &found {
+                                                domain = d.clone();
+                                            }
+                                            if domain_cache.len() >= 256 {
+                                                domain_cache.clear();
+                                            }
+                                            domain_cache.insert(key, found);
                                         }
-                                    } else if last_uia.elapsed() >= UIA_COOLDOWN {
-                                        last_uia = Instant::now();
-                                        let found = browser_url(automation, fg).and_then(|u| domain_from_url(&u));
-                                        if let Some(d) = &found {
-                                            domain = d.clone();
-                                        }
-                                        if domain_cache.len() >= 256 {
-                                            domain_cache.clear();
-                                        }
-                                        domain_cache.insert(key, found);
                                     }
                                 }
+                                let now = Local::now();
+                                let day = now.format("%Y-%m-%d").to_string();
+                                *PENDING.lock().entry((day, now.hour(), label, domain)).or_insert(0) += secs;
                             }
-                            let now = Local::now();
-                            let day = now.format("%Y-%m-%d").to_string();
-                            *PENDING.lock().entry((day, now.hour(), label, domain)).or_insert(0) += 1;
                         }
                     }
+                }
+                if !credited {
+                    credit_elapsed_ms(&mut carry_ms, dt_ms, false);
                 }
 
                 if last_flush.elapsed() >= FLUSH_EVERY {
@@ -199,5 +263,28 @@ mod tests {
         assert_eq!(normalize_browser_title("(99+) Discord | #general"), "Discord | #general");
         assert_eq!(normalize_browser_title("(work) Docs"), "(work) Docs");
         assert_eq!(normalize_browser_title("GitHub"), "GitHub");
+    }
+
+    #[test]
+    fn credit_elapsed_ms_preserves_fractional_seconds_and_drops_sleep_gaps() {
+        let mut carry = 0;
+        // Three slow ticks totaling 4000 ms must credit all 4 seconds (previously only 3).
+        assert_eq!(credit_elapsed_ms(&mut carry, 1350, true), 1);
+        assert_eq!(carry, 350);
+        assert_eq!(credit_elapsed_ms(&mut carry, 1350, true), 1);
+        assert_eq!(carry, 700);
+        assert_eq!(credit_elapsed_ms(&mut carry, 1300, true), 2);
+        assert_eq!(carry, 0);
+
+        // Sleep/hibernate gap (> 5 s) is discarded and resets carry.
+        assert_eq!(credit_elapsed_ms(&mut carry, 400, true), 0);
+        assert_eq!(carry, 400);
+        assert_eq!(credit_elapsed_ms(&mut carry, 12_000, true), 0);
+        assert_eq!(carry, 0);
+
+        // Inactive tick (locked, idle, or monitor off) credits nothing and clears carry.
+        assert_eq!(credit_elapsed_ms(&mut carry, 800, true), 0);
+        assert_eq!(credit_elapsed_ms(&mut carry, 1000, false), 0);
+        assert_eq!(carry, 0);
     }
 }

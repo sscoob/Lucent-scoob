@@ -11,8 +11,13 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 
 use once_cell::sync::OnceCell;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{GUID, w};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,15 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, ShowWindow, SW_SHOWNOACTIVATE, DestroyWindow, PostThreadMessageW, WM_QUIT, WM_DEVICECHANGE,
     DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APP,
 };
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 
 use super::brightness;
 
 /// `dbt.h`: a device (here a volume, broadcast to every top-level window) arrived / was removed.
 const DBT_DEVICEARRIVAL: u32 = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
-use windows::core::w;
+/// `powrprof.h`: `{6FE69556-704A-47A0-8F24-C28D936FDA47}` — 0 = display off, 1 = on, 2 = dimmed.
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+/// `WinUser.h`: session lock / unlock notifications from `WTSRegisterSessionNotification`.
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
 
 use super::taskbar;
 
@@ -77,6 +85,20 @@ static HWND_SENTINEL: AtomicIsize = AtomicIsize::new(0);
 static SEARCH_WANTED: AtomicBool = AtomicBool::new(false);
 /// 0 off, 1 registered, 2 another program holds Alt+Space (PowerToys Run, a launcher).
 static SEARCH_STATE: AtomicU8 = AtomicU8::new(0);
+/// False while the console monitor is powered off (GUID_CONSOLE_DISPLAY_STATE == 0).
+static DISPLAY_ON: AtomicBool = AtomicBool::new(true);
+/// True while the Windows user session is locked (Win+L / lock screen).
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the console display is currently powered on (or dimmed).
+pub fn display_on() -> bool {
+    DISPLAY_ON.load(Ordering::SeqCst)
+}
+
+/// Whether the current Windows session is locked.
+pub fn session_locked() -> bool {
+    SESSION_LOCKED.load(Ordering::SeqCst)
+}
 
 /// Let the sentinel thread apply the wanted appbars (no-op until it runs; it syncs once at start).
 pub fn post_appbar_sync() {
@@ -179,11 +201,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 => {
             let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
-            if setting.PowerSetting == brightness::VIDEO_CURRENT_BRIGHTNESS && setting.DataLength >= 4 {
+            if setting.DataLength >= 4 {
                 let value = unsafe { std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32) };
-                dispatch(SentinelEvent::BrightnessChanged(value.min(100)));
+                if setting.PowerSetting == brightness::VIDEO_CURRENT_BRIGHTNESS {
+                    dispatch(SentinelEvent::BrightnessChanged(value.min(100)));
+                } else if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                    DISPLAY_ON.store(value != 0, Ordering::SeqCst);
+                }
             }
             LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wparam.0 {
+                WTS_SESSION_LOCK => SESSION_LOCKED.store(true, Ordering::SeqCst),
+                WTS_SESSION_UNLOCK => SESSION_LOCKED.store(false, Ordering::SeqCst),
+                _ => {}
+            }
+            LRESULT(0)
         }
         WM_CLOSE => {
             taskbar::restore();
@@ -305,6 +339,9 @@ pub fn start(callback: Callback) {
             super::appbar::sync();
             // Laptop panel brightness pushed by Windows (Fn keys): no polling. Desktops never send it.
             let brightness_note = RegisterPowerSettingNotification(HANDLE(hwnd.0), &brightness::VIDEO_CURRENT_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE).ok();
+            // Monitor on/off & session lock/unlock: keeps Screen Time from counting black-screen or lock-screen time.
+            let display_note = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE).ok();
+            let wts_registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -312,6 +349,12 @@ pub fn start(callback: Callback) {
                 DispatchMessageW(&msg);
             }
             // `stop` (app exit): the hook, the hotkey and the window are released on this thread.
+            if wts_registered {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
+            if let Some(note) = display_note {
+                let _ = UnregisterPowerSettingNotification(note);
+            }
             if let Some(note) = brightness_note {
                 let _ = UnregisterPowerSettingNotification(note);
             }

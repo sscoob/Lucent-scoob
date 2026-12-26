@@ -1,7 +1,7 @@
 // Screen Time: total foreground time today + hourly histogram; popover lists top apps / domains.
 
 import { Hourglass } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
 import { useI18n } from "../i18n";
 import { formatDuration } from "../lib/format";
@@ -23,11 +23,22 @@ const SAMPLE: ScreenTimeDay = {
 export function ScreenTimeWidget({ span }: WidgetProps) {
   const preview = usePreview();
   const { t, lang } = useI18n();
-  // Paused while the dock is slid away or behind a fullscreen app (it polled on regardless).
-  const [live] = usePolled(ipc.getScreenTime, 30_000, true);
+  // Paused while the dock is slid away or behind a fullscreen app; refreshed immediately on popover open.
+  const [live, setLive] = usePolled(ipc.getScreenTime, 15_000, true);
   const data = preview && (!live || live.totalSeconds === 0) ? SAMPLE : live;
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open || preview) return;
+    let cancelled = false;
+    void ipc.getScreenTime().then((fresh) => {
+      if (!cancelled) setLive(fresh);
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, preview, setLive]);
 
   const hourly = data?.hourly ?? new Array<number>(24).fill(0);
   const currentHour = new Date().getHours();
