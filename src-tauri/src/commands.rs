@@ -329,11 +329,12 @@ fn save_pins(state: &AppState, pins: Vec<apps_enum::Pin>) -> Result<(), String> 
 #[tauri::command]
 pub async fn pin_app(state: State<'_, AppState>, target: String, name: String, icon_key: String) -> Result<(), String> {
     let lookup = target.clone();
-    let exe = blocking(move || Ok(apps_enum::target_exe(&lookup))).await?;
+    let (exe, new_aumid) = blocking(move || Ok((apps_enum::target_exe(&lookup), apps_enum::pin_aumid_of(&lookup)))).await?;
     let mut pins = apps_enum::pins();
     let same = |p: &apps_enum::Pin| {
         p.target.eq_ignore_ascii_case(&target)
             || matches!((&p.exe, &exe), (Some(a), Some(b)) if apps_enum::same_app(a, b))
+            || matches!((apps_enum::pin_aumid_of(&p.target), &new_aumid), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
     };
     if !pins.iter().any(same) {
         pins.push(apps_enum::Pin { target, name, icon_key, exe });

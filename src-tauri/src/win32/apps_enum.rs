@@ -72,6 +72,8 @@ pub(crate) struct RawWindow {
     pub exe: String,
     /// AUMID of a packaged (Store / MSIX) process: its exe carries no usable icon, the AppsFolder entry does.
     pub aumid: Option<String>,
+    /// Window's own `PKEY_AppUserModel_ID` (set by Electron, Squirrel, Explorer, PWAs, browsers).
+    pub win_aumid: Option<String>,
     /// The window's own AUMID when it is a web app inside a browser process (`own_app_id`): its own dock entry.
     pub app_id: Option<String>,
 }
@@ -384,8 +386,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             }
         }
     }
-    let app_id = if may_host_web_app(&exe) { own_app_id(window_aumid(hwnd), aumid.as_deref()) } else { None };
-    ctx.out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, app_id });
+    let win_aumid = window_aumid(hwnd);
+    let app_id = if may_host_web_app(&exe) { own_app_id(win_aumid.clone(), aumid.as_deref()) } else { None };
+    ctx.out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, win_aumid, app_id });
     BOOL(1)
 }
 
@@ -592,30 +595,113 @@ mod order_tests {
     }
 }
 
-/// Install folder (lower-case) of an app that lives in one folder per version, like Discord and Slack:
-/// `<root>\Update.exe` (what their shortcuts start) or `<root>\app-1.0.9\Discord.exe` (what runs, moves every update).
+static SHORTCUT_AUMID_CACHE: Lazy<Mutex<std::collections::HashMap<String, Option<String>>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Read `PKEY_AppUserModel_ID` from a `.lnk` file via the Shell property store (how Windows' own
+/// taskbar matches File Explorer, PWAs, Store `.lnk` pins, and Electron/Squirrel shortcuts to windows).
+fn shortcut_aumid_uncached(path: &str) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName};
+    let wpath = wide(path);
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(PCWSTR(wpath.as_ptr()), None, GPS_DEFAULT).ok()?;
+        let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok()?;
+        let id = text.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(text.0 as *const core::ffi::c_void));
+        let trimmed = id.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+}
+
+/// Effective AUMID of a pin target: either from `shell:AppsFolder\<AUMID>` or cached from a `.lnk`'s
+/// `PKEY_AppUserModel_ID` property store.
+pub fn pin_aumid_of(target: &str) -> Option<String> {
+    if let Some(aumid) = target.strip_prefix(super::app_search::APPS_FOLDER_PREFIX) {
+        return (!aumid.is_empty()).then(|| aumid.to_string());
+    }
+    if !is_shortcut(target) {
+        return None;
+    }
+    let key = target.to_ascii_lowercase();
+    if let Some(cached) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
+        return cached.clone();
+    }
+    let owned = target.to_string();
+    let found = with_com(move || shortcut_aumid_uncached(&owned)).flatten();
+    SHORTCUT_AUMID_CACHE.lock().insert(key, found.clone());
+    found
+}
+
+fn clean_path(p: &str) -> &str {
+    p.strip_prefix(r"\\?\").unwrap_or(p)
+}
+
+fn parent_lower(exe: &str) -> Option<String> {
+    Some(Path::new(clean_path(exe)).parent()?.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+}
+
+/// Install folder (lower-case) of an app that lives in a versioned subfolder, like Discord / Slack / Velopack:
+/// `<root>\Update.exe` / `Squirrel.exe`, `<root>\app-1.0.9\Discord.exe`, `<root>\current\App.exe`, `<root>\v1.2\App.exe`.
 fn versioned_root(exe: &str) -> Option<String> {
-    let path = Path::new(exe);
+    let path = Path::new(clean_path(exe));
     let dir = path.parent()?;
-    let root = if path.file_name()?.eq_ignore_ascii_case("Update.exe") {
+    let fname = path.file_name()?;
+    let root = if fname.eq_ignore_ascii_case("Update.exe") || fname.eq_ignore_ascii_case("Squirrel.exe") {
         dir
     } else {
         let folder = dir.file_name()?.to_str()?.to_ascii_lowercase();
-        folder.strip_prefix("app-")?.starts_with(|c: char| c.is_ascii_digit()).then(|| dir.parent()).flatten()?
+        let is_version_dir = folder == "current"
+            || folder.strip_prefix("app-").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            || folder.strip_prefix('v').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if is_version_dir { dir.parent()? } else { return None }
     };
-    Some(root.to_string_lossy().to_ascii_lowercase())
+    Some(root.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
 }
 
-/// The same app installed in versioned folders, whatever the version (or its `Update.exe` starter).
+/// The same app installed in versioned folders, whatever the version — including root launcher stubs
+/// (`<root>\Discord.exe` launching `<root>\app-1.0.9275\Discord.exe`) and `Update.exe` / `Squirrel.exe`.
 pub fn same_install(a: &str, b: &str) -> bool {
-    let name = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let name = |p: &str| Path::new(clean_path(p)).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let (na, nb) = (name(a), name(b));
-    (na == nb || na == "update.exe" || nb == "update.exe") && versioned_root(a).is_some_and(|r| Some(r) == versioned_root(b))
+    let updater = |n: &str| n == "update.exe" || n == "squirrel.exe";
+    if !(na == nb || updater(&na) || updater(&nb)) || na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    let (ra, rb) = (versioned_root(a), versioned_root(b));
+    if ra.is_some() && ra == rb {
+        return true;
+    }
+    if let Some(root) = &ra {
+        if parent_lower(b).as_deref() == Some(root.as_str()) {
+            return true;
+        }
+    }
+    if let Some(root) = &rb {
+        if parent_lower(a).as_deref() == Some(root.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Chromium PWA shortcuts all point to `chrome_proxy.exe` / `msedge_proxy.exe` and differ only by
+/// their AUMID / `--app-id`: never treat two distinct proxy shortcuts as the same app by exe path.
+pub fn is_browser_proxy(exe: &str) -> bool {
+    Path::new(clean_path(exe))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("chrome_proxy.exe") || n.eq_ignore_ascii_case("msedge_proxy.exe"))
 }
 
 /// Same executable, or the same app at another version.
 pub fn same_app(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || same_install(a, b)
+    if is_browser_proxy(a) || is_browser_proxy(b) {
+        return false;
+    }
+    clean_path(a).eq_ignore_ascii_case(clean_path(b)) || same_install(a, b)
 }
 
 /// A pinned `app-1.0.8\Discord.exe` that an update removed -> the newest version's. Any other path comes back as is.
@@ -663,11 +749,15 @@ pub fn list_apps() -> Vec<AppEntry> {
             }
             installs.push(exe.to_string());
         }
-        let pin_aumid = pin.target.strip_prefix(super::app_search::APPS_FOLDER_PREFIX);
+        let pin_aumid = pin_aumid_of(&pin.target);
         let mut windows = Vec::new();
+        let mut matched_exe: Option<String> = None;
         for (i, w) in raw.iter().enumerate() {
-            if !used[i] && pin_claims(pin.exe.as_deref(), pin_aumid, w) {
+            if !used[i] && pin_claims(pin.exe.as_deref(), pin_aumid.as_deref(), w) {
                 used[i] = true;
+                if matched_exe.is_none() && !w.exe.is_empty() {
+                    matched_exe = Some(w.exe.clone());
+                }
                 windows.push(to_window(w));
             }
         }
@@ -675,7 +765,7 @@ pub fn list_apps() -> Vec<AppEntry> {
         out.push(AppEntry {
             id: pin.target.clone(),
             name: pin.name,
-            exe_path: pin.exe,
+            exe_path: pin.exe.or(matched_exe),
             icon_key: pin.icon_key,
             launch_path: Some(pin.target.clone()),
             pinned_path: Some(pin.target),
@@ -689,12 +779,15 @@ pub fn list_apps() -> Vec<AppEntry> {
         if used[i] {
             continue;
         }
-        let key = match (&w.app_id, w.exe.is_empty()) {
-            (Some(id), _) => format!("{}{id}", super::app_search::APPS_FOLDER_PREFIX).to_ascii_lowercase(),
-            (None, true) => format!("hwnd:{}", w.hwnd.0 as i64),
-            (None, false) => w.exe.to_ascii_lowercase(),
+        let key = match (&w.app_id, w.aumid.as_deref().filter(|s| !s.is_empty()), w.exe.is_empty()) {
+            (Some(id), _, _) => format!("{}{id}", super::app_search::APPS_FOLDER_PREFIX).to_ascii_lowercase(),
+            (None, Some(aumid), _) => format!("{}{aumid}", super::app_search::APPS_FOLDER_PREFIX).to_ascii_lowercase(),
+            (None, None, true) => format!("hwnd:{}", w.hwnd.0 as i64),
+            (None, None, false) => clean_path(&w.exe).to_ascii_lowercase(),
         };
-        match groups.iter_mut().find(|(k, _)| *k == key) {
+        match groups.iter_mut().find(|(k, idxs)| {
+            *k == key || (w.app_id.is_none() && !w.exe.is_empty() && idxs.first().is_some_and(|&fi| raw[fi].app_id.is_none() && same_app(&raw[fi].exe, &w.exe)))
+        }) {
             Some((_, idx)) => idx.push(i),
             None => groups.push((key, vec![i])),
         }
@@ -739,13 +832,21 @@ fn unpinned_icon_and_launch(aumid: Option<&str>, exe: &str, hwnd: i64) -> (Strin
     }
 }
 
-/// A pin collects the windows of its executable, or of its AUMID for a `shell:AppsFolder` pin (Store apps, web apps).
-/// A web app window belongs to its own pin only, never to its browser's.
+/// A pin collects the windows of its executable (including versioned / stub installs), its AUMID
+/// (from `shell:AppsFolder` OR a `.lnk`'s `PKEY_AppUserModel_ID`), or File Explorer (`Microsoft.Windows.Explorer`).
+/// A web app window (`w.app_id`) belongs to its own pin only, never to its browser's.
 fn pin_claims(pin_exe: Option<&str>, pin_aumid: Option<&str>, w: &RawWindow) -> bool {
     let aumid_is = |id: Option<&str>| matches!((pin_aumid, id), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
     match w.app_id.as_deref() {
         Some(id) => aumid_is(Some(id)),
-        None => pin_exe.is_some_and(|e| same_app(e, &w.exe)) || aumid_is(w.aumid.as_deref()),
+        None => {
+            let explorer_match = pin_aumid.is_some_and(|a| a.eq_ignore_ascii_case("Microsoft.Windows.Explorer"))
+                && Path::new(clean_path(&w.exe)).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+            explorer_match
+                || pin_exe.is_some_and(|e| same_app(e, &w.exe))
+                || aumid_is(w.aumid.as_deref())
+                || aumid_is(w.win_aumid.as_deref())
+        }
     }
 }
 
@@ -1623,13 +1724,17 @@ mod tests {
 mod aumid_tests {
     use super::{RawWindow, current_exe, own_app_id, pin_claims, same_app};
 
-    /// Two Discord icons: the pin held Update.exe or last version's folder, the window ran from the new one.
+    /// Two Discord icons: the pin held root stub Discord.exe, Update.exe, or last version's folder, while the window ran from app-1.0.x.
     #[test]
     fn an_updated_app_keeps_its_pin() {
-        let running = r"C:\Users\me\AppData\Local\Discord\app-1.0.9212\Discord.exe";
+        let running = r"C:\Users\me\AppData\Local\Discord\app-1.0.9275\Discord.exe";
         assert!(same_app(r"C:\Users\me\AppData\Local\Discord\app-1.0.9211\Discord.exe", running));
+        assert!(same_app(r"C:\Users\me\AppData\Local\Discord\Discord.exe", running));
+        assert!(same_app(running, r"C:\Users\me\AppData\Local\Discord\Discord.exe"));
         assert!(same_app(r"c:\users\me\appdata\local\discord\update.exe", running));
+        assert!(same_app(r"C:\Users\me\AppData\Local\App\App.exe", r"C:\Users\me\AppData\Local\App\current\App.exe"));
         assert!(!same_app(r"C:\Users\me\AppData\Local\DiscordPTB\app-1.0.9211\Discord.exe", running));
+        assert!(!same_app(r"C:\Users\me\AppData\Local\DiscordPTB\Discord.exe", running));
         assert!(!same_app(r"C:\Users\me\AppData\Local\Discord\app-1.0.9211\Helper.exe", running));
         assert!(!same_app(r"C:\Games\app-data\Discord.exe", running));
         assert!(!same_app(r"C:\A\tool.exe", r"C:\B\tool.exe"));
@@ -1661,20 +1766,42 @@ mod aumid_tests {
         assert_eq!(own_app_id(Some(calc_id.into()), Some(&calc_id.to_ascii_lowercase())), None);
 
         let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
-        let window = |exe: &str, aumid: Option<&str>, app_id: Option<&str>| RawWindow {
+        let window = |exe: &str, aumid: Option<&str>, win_aumid: Option<&str>, app_id: Option<&str>| RawWindow {
             hwnd: HWND::default(),
             title: String::new(),
             exe: exe.into(),
             aumid: aumid.map(Into::into),
+            win_aumid: win_aumid.map(Into::into),
             app_id: app_id.map(Into::into),
         };
-        let tiktok = window(edge, None, Some(tiktok_id));
-        assert!(!pin_claims(Some(edge), None, &tiktok), "the Edge pin must not take the web app");
+        let tiktok = window(edge, None, Some(tiktok_id), Some(tiktok_id));
+        assert!(!pin_claims(Some(edge), Some("MSEdge"), &tiktok), "the Edge pin must not take the web app");
         assert!(pin_claims(None, Some(&tiktok_id.to_ascii_lowercase()), &tiktok));
-        assert!(pin_claims(Some(&edge.to_ascii_uppercase()), None, &window(edge, None, None)));
-        assert!(!pin_claims(None, Some(tiktok_id), &window(edge, None, None)));
-        let calc = window(r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe", Some(calc_id), None);
+        assert!(pin_claims(Some(&edge.to_ascii_uppercase()), Some("MSEdge"), &window(edge, None, Some("MSEdge"), None)));
+        assert!(!pin_claims(None, Some(tiktok_id), &window(edge, None, Some("MSEdge"), None)));
+        let calc = window(r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe", Some(calc_id), None, None);
         assert!(pin_claims(None, Some(calc_id), &calc), "a Store pin takes its app's windows");
+
+        // File Explorer `.lnk` has exe=None and AUMID="Microsoft.Windows.Explorer".
+        let explorer_win = window(r"C:\WINDOWS\Explorer.EXE", None, None, None);
+        assert!(pin_claims(None, Some("Microsoft.Windows.Explorer"), &explorer_win), "File Explorer pin claims Explorer windows");
+
+        // Brave PWA `.lnk` has exe=chrome_proxy.exe and AUMID="Brave._crx_..."; must claim PWA window, never normal Brave.
+        let brave = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+        let proxy = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\chrome_proxy.exe";
+        let canvas_id = "Brave._crx_lapambeoieacfjcondnjmmebhe";
+        let canvas_win = window(brave, None, Some(canvas_id), Some(canvas_id));
+        let brave_win = window(brave, None, Some("Brave"), None);
+        assert!(pin_claims(Some(proxy), Some(canvas_id), &canvas_win), "PWA .lnk pin claims its PWA window");
+        assert!(!pin_claims(Some(proxy), Some(canvas_id), &brave_win), "PWA .lnk pin must not claim normal browser");
+        assert!(!pin_claims(Some(brave), Some("Brave"), &canvas_win), "browser pin must not claim PWA window");
+
+        // Discord root stub `.lnk` + Squirrel AUMID claims running app-1.0.9275\Discord.exe window.
+        let discord_win = window(r"C:\Users\me\AppData\Local\Discord\app-1.0.9275\Discord.exe", None, Some("com.squirrel.Discord.Discord"), None);
+        assert!(pin_claims(Some(r"C:\Users\me\AppData\Local\Discord\Discord.exe"), Some("com.squirrel.Discord.Discord"), &discord_win));
+
+        // Two distinct Chromium PWAs share chrome_proxy.exe and must never collide via same_app.
+        assert!(!same_app(proxy, proxy));
     }
 
     /// Hand check: open a browser and an installed web app first. `cargo test --lib live_window_aumids -- --ignored --nocapture`
