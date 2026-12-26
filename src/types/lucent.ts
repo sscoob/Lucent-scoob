@@ -757,6 +757,8 @@ export interface WifiNetwork {
   connected: boolean;
   /** Windows has a saved profile: one click connects. */
   saved: boolean;
+  /** "open" (open / OWE), "psk" (WPA/WPA2/WPA3 passphrase), or "enterprise" (802.1X). */
+  security?: "open" | "psk" | "enterprise";
 }
 
 export interface BtDevice {

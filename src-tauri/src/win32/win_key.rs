@@ -89,17 +89,30 @@ const VK_MASK: u16 = 0xE8;
 const WM_OPEN_SEARCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
 /// Re-register the hook so it is called first again (posted 150 ms after a foreground change).
 const WM_REHOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
-/// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
-/// sometimes a few hundred ms late.
-const REHOOK_DELAYS: [u64; 2] = [150, 600];
+/// Delays between a Lucent foreground switch and re-registration: WebView2 installs its hook as it takes focus.
+const REHOOK_DELAYS: [u64; 3] = [40, 180, 500];
 
 /// Command-line flag of the helper process: `--lucent-winkey <dock process thread id> <dock hwnd> <dock pid>`.
 pub const WINKEY_FLAG: &str = "--lucent-winkey";
 
+/// Helper: Lucent process ID (to filter foreground-change rehooks strictly to Lucent's windows).
+static DOCK_PID: AtomicU32 = AtomicU32::new(0);
+
 /// Helper: foreground changed. Windows calls the most recently installed low-level keyboard hook first, and a
 /// focused WebView2 (the dock with the Lucent menu open) installs its own, which took the Windows key before ours.
-/// Re-registering ours after each foreground change keeps it first.
-unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+/// Re-registering ours only when a Lucent window takes focus keeps it first without spawning threads on every
+/// foreground change across unrelated apps.
+unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let dock = DOCK.load(Ordering::SeqCst);
+    let dock_pid = DOCK_PID.load(Ordering::SeqCst);
+    let mut fg_pid = 0u32;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut fg_pid)) };
+    if hwnd.0 as isize != dock && (dock_pid == 0 || fg_pid != dock_pid) {
+        return;
+    }
     let tid = HOOK_THREAD.load(Ordering::SeqCst);
     let _ = std::thread::Builder::new().name("lucent-winkey-rehook".into()).spawn(move || {
         let mut slept = 0;
@@ -213,6 +226,7 @@ pub fn run_helper(args: &[String]) {
         HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
         TARGET_THREAD.store(target as u32, Ordering::SeqCst);
         DOCK.store(dock as isize, Ordering::SeqCst);
+        DOCK_PID.store(pid as u32, Ordering::SeqCst);
         // Out of context: posted to this thread's queue, Lucent's own windows included.
         let events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
         let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -385,14 +399,15 @@ pub fn take_foreground(hwnd: HWND) {
     }
 }
 
-/// Off the hook thread, after a lone Win press-and-release that Windows never saw: the dock takes the foreground
-/// and its menu toggles.
+/// Off the hook thread, after a lone Win press-and-release that Windows never saw: reveal an auto-hidden
+/// dock immediately so Start menu pops above its resting edge, give it the keyboard, and toggle the menu.
 fn open_search() {
+    let Some(app) = APP.get() else { return };
+    super::window_manager::reveal_for_summon(app, "dock");
     let dock = DOCK.load(Ordering::SeqCst);
     if dock != 0 {
         take_foreground(HWND(dock as *mut core::ffi::c_void));
     }
-    let Some(app) = APP.get() else { return };
     let press = PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
     crate::diagnostics::action("winkey", "Win key: Lucent menu toggled");
     let _ = app.emit("winkey:press", press);

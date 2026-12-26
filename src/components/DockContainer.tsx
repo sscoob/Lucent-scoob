@@ -167,7 +167,7 @@ export function DockContainer() {
   useEffect(
     () =>
       subscribe("search:summon", (label) => {
-        if (label === getCurrentWindow().label && !hasSearch.current) setSearchPalette(true);
+        if (label === getCurrentWindow().label && !hasSearch.current) setSearchPalette((open) => !open);
       }),
     [],
   );

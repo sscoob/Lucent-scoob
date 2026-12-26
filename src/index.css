@@ -1465,7 +1465,7 @@ html[data-eco="true"] .lb-frame-preset {
   min-width: 0;
   max-width: 100%;
 }
-.lb-pill[data-orient="vertical"] .lb-card :is(.lb-muted, .lb-faint) {
+.lb-pill[data-orient="vertical"] .lb-card :is(.lb-muted, .lb-faint):not(svg):not([data-keep-vertical]) {
   display: none;
 }
 .lb-pill[data-orient="vertical"] .lb-card :is(span, div) {

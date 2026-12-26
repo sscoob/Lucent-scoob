@@ -121,6 +121,8 @@ export const ipc = {
   setWinKeySearch: (enabled: boolean) => invoke<void>("set_win_key_search", { enabled }),
   /** The page handled lone Windows key press `press`: without it the backend gives the key back to Windows. */
   winKeyAck: (press: number) => invoke<void>("winkey_ack", { press }),
+  /** Return keyboard focus to the last non-Lucent window after dismissing Start or Search. */
+  restoreLastForeground: () => invoke<void>("restore_last_foreground"),
   launchApp: (path: string) => invoke<void>("launch_app", { path }),
   /** « Nouvelle fenêtre »: starts the app again (a browser with its new-window switch), never focuses the open one. */
   launchNewWindow: (path: string) => invoke<void>("launch_new_window", { path }),
@@ -212,12 +214,16 @@ export const ipc = {
 
   /** Rejects with "location" when Windows hides SSIDs from desktop apps (location privacy). */
   wifiNetworks: (rescan: boolean) => invoke<WifiNetwork[]>("wifi_networks", { rescan }),
-  /** Rejects with "password" for a secured network Windows has no profile for. */
-  wifiConnect: (ssid: string) => invoke<void>("wifi_connect", { ssid }),
+  /** Connect to a Wi-Fi network; pass `password` for an unsaved secured network (saved via WlanSetProfile). */
+  wifiConnect: (ssid: string, password?: string | null) => invoke<void>("wifi_connect", { ssid, password: password ?? null }),
   wifiDisconnect: () => invoke<void>("wifi_disconnect"),
+  wifiForget: (ssid: string) => invoke<void>("wifi_forget", { ssid }),
   bluetoothDevices: () => invoke<BtDevice[]>("bluetooth_devices"),
   bluetoothNearby: () => invoke<BtDevice[]>("bluetooth_nearby"),
   bluetoothPair: (id: string) => invoke<void>("bluetooth_pair", { id }),
+  bluetoothPairRespond: (accept: boolean, pin?: string | null) => invoke<void>("bluetooth_pair_respond", { accept, pin: pin ?? null }),
+  bluetoothConnect: (id: string, connect: boolean) => invoke<void>("bluetooth_connect", { id, connect }),
+  bluetoothUnpair: (id: string) => invoke<void>("bluetooth_unpair", { id }),
   virtualDesktops: () => invoke<Desktops>("virtual_desktops"),
   /** index = go there; step = -1 / +1; neither = new desktop. */
   switchDesktop: (target: { index?: number; step?: number }) => invoke<Desktops>("switch_desktop", { index: target.index ?? null, step: target.step ?? null }),
@@ -305,6 +311,8 @@ export interface AppEvents {
   "winkey:press": number;
   /** Alt+Space (`searchHotkey`): the dock with this label, on the cursor's screen, opens its search. */
   "search:summon": string;
+  /** Inline Bluetooth PIN / confirmation prompt from `bluetooth::pair`. */
+  "bt:pair-prompt": { kind: "confirmPin" | "providePin" | "displayPin"; name: string; pin?: string | null };
 }
 
 export function on<K extends keyof AppEvents>(event: K, handler: (payload: AppEvents[K]) => void): Promise<UnlistenFn> {

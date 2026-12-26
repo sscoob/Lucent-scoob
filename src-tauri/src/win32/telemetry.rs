@@ -471,6 +471,9 @@ pub const CAP_ALL: u32 = CAP_BATTERY | CAP_CPU_RAM | CAP_GPU_TEMP | CAP_NET | CA
 
 /// Dock slid away (fullscreen app or auto-hide): nobody sees the hardware tiles.
 static DOCK_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set after an explicit radio/hotspot/Wi-Fi toggle so the next tick refreshes radios immediately
+/// instead of waiting up to 15 s for the periodic cadence.
+static RADIOS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static THREAD: once_cell::sync::OnceCell<std::thread::Thread> = once_cell::sync::OnceCell::new();
 const VISIBLE_EVERY: Duration = Duration::from_secs(1);
 /// « Mode économie »: one sample every 2 s while the dock is shown.
@@ -542,6 +545,14 @@ pub fn notify_wake() {
     }
 }
 
+/// Force an immediate radio + network refresh on the next telemetry sample.
+pub fn mark_radios_dirty() {
+    RADIOS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    if active_caps() & (CAP_RADIOS | CAP_NET) != 0 {
+        wake_telemetry();
+    }
+}
+
 pub fn start(app: AppHandle) {
     std::thread::Builder::new()
         .name("lucent-telemetry".into())
@@ -572,13 +583,22 @@ pub fn start(app: AppHandle) {
                 last_caps = caps;
 
                 // Only open/maintain PDH wildcard counters when GPU, VRAM, cores, or CPU temp are demanded.
+                // Skip `pdh.sample()` on the exact tick `Pdh::open()` runs: rate counters need two
+                // spaced collections, so reading immediately after open returns a bogus 0% dip.
                 let (gpu_percent, vram_used, cores, temp) = if caps & CAP_GPU_TEMP != 0 {
-                    if pdh.is_none() || tick % 300 == 0 {
+                    let reopened = if pdh.is_none() || tick % 300 == 0 {
                         // Drop the previous query before opening a new one to avoid overlapping PerfLib handles.
                         drop(pdh.take());
                         pdh = Pdh::open();
+                        true
+                    } else {
+                        false
+                    };
+                    if reopened {
+                        (None, None, Vec::new(), None)
+                    } else {
+                        pdh.as_ref().map(Pdh::sample).unwrap_or_default()
                     }
-                    pdh.as_ref().map(Pdh::sample).unwrap_or_default()
                 } else {
                     if pdh.is_some() {
                         pdh = None;
@@ -588,11 +608,12 @@ pub fn start(app: AppHandle) {
                 if !cores.is_empty() {
                     *CORES.lock() = cores;
                 }
-                if caps & CAP_RADIOS != 0 && (tick % 15 == 0 || newly_enabled & CAP_RADIOS != 0) {
+                let radios_dirty = RADIOS_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
+                if caps & CAP_RADIOS != 0 && (radios_dirty || tick % 15 == 0 || newly_enabled & CAP_RADIOS != 0) {
                     let (wifi, bluetooth) = radio_states();
                     radios = RadioStatus { wifi, bluetooth, hotspot: hotspot_state() };
                 }
-                if caps & (CAP_NET | CAP_RADIOS) != 0 && (tick % 3 == 0 || newly_enabled & (CAP_NET | CAP_RADIOS) != 0) {
+                if caps & (CAP_NET | CAP_RADIOS) != 0 && (radios_dirty || tick % 3 == 0 || newly_enabled & (CAP_NET | CAP_RADIOS) != 0) {
                     connection = network_connection();
                 }
                 if caps & CAP_DISK != 0 && (tick % 30 == 0 || newly_enabled & CAP_DISK != 0) {

@@ -156,7 +156,7 @@ pub fn run() {
     // are plenty, and far cheaper than Tokio's default of one thread (and stack) per logical core.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(4)
+        .max_blocking_threads(24)
         .thread_name("lucent-async")
         .enable_all()
         .build()
@@ -192,6 +192,7 @@ pub fn run() {
             commands::update_settings,
             commands::get_dock_layout,
             commands::set_hit_regions,
+            commands::restore_last_foreground,
             commands::overlay_ready,
             commands::snap_dock_to_cursor,
             commands::set_dock_position,
@@ -295,8 +296,12 @@ pub fn run() {
             commands::wifi_networks,
             commands::wifi_connect,
             commands::wifi_disconnect,
+            commands::wifi_forget,
             commands::bluetooth_devices,
             commands::bluetooth_pair,
+            commands::bluetooth_pair_respond,
+            commands::bluetooth_connect,
+            commands::bluetooth_unpair,
             commands::bluetooth_nearby,
             commands::virtual_desktops,
             commands::switch_desktop,

@@ -43,8 +43,23 @@ static BUS: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 /// Last good reading per DDC id: (min, max, percent, when). Bounded by the number of monitors.
 static KNOWN: Lazy<Mutex<std::collections::HashMap<String, (u32, u32, u32, std::time::Instant)>>> =
     Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+/// Monitors confirmed to not answer DDC/CI so we skip the ~150 ms retry loop on every poll until
+/// the display topology changes or the TTL expires.
+static NON_DDC: Lazy<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 /// A monitor that stopped answering is still listed (last value) for this long.
 const KNOWN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Clear cached DDC/CI ranges and negative probes after `WM_DISPLAYCHANGE`.
+pub fn clear_cache() {
+    KNOWN.lock().clear();
+    NON_DDC.lock().clear();
+}
+
+fn format_monitor_name(description: String, fallback_idx: usize) -> String {
+    let generic = description.is_empty() || description.to_ascii_lowercase().contains("generic");
+    if generic { format!("#{}", fallback_idx + 1) } else { description }
+}
 /// DDC/CI inter-message delay (VESA recommends ≥ 40–50 ms).
 const DDC_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 const DDC_ATTEMPTS: usize = 3;
@@ -139,25 +154,31 @@ fn ddc_read(m: &PHYSICAL_MONITOR) -> Option<(u32, u32, u32)> {
 
 fn ddc_displays() -> Vec<Display> {
     KNOWN.lock().retain(|_, (_, _, _, at)| at.elapsed() < KNOWN_TTL);
+    NON_DDC.lock().retain(|_, at| at.elapsed() < KNOWN_TTL);
     let mut out = Vec::new();
     for (n, p) in physical_monitors().iter().enumerate() {
         for (i, m) in p.monitors.iter().enumerate() {
             let id = format!("ddc:{}:{i}", p.device);
+            if NON_DDC.lock().contains_key(&id) {
+                continue;
+            }
             let percent = match ddc_read(m) {
                 Some((min, cur, max)) => {
                     let percent = to_percent(min, cur, max);
                     KNOWN.lock().insert(id.clone(), (min, max, percent, std::time::Instant::now()));
                     percent
                 }
-                // A dropped reply: keep the monitor with its last known value.
+                // A dropped reply: keep the monitor with its last known value; if never known, negative-cache it.
                 None => match KNOWN.lock().get(&id) {
                     Some((_, _, percent, at)) if at.elapsed() < KNOWN_TTL => *percent,
-                    _ => continue,
+                    _ => {
+                        NON_DDC.lock().insert(id, std::time::Instant::now());
+                        continue;
+                    }
                 },
             };
             let description = { let raw = m.szPhysicalMonitorDescription; from_wide(&raw) };
-            let generic = description.is_empty() || description.to_ascii_lowercase().contains("generic");
-            out.push(Display { id, name: if generic { format!("#{}", n + 1) } else { description }, internal: false, percent });
+            out.push(Display { id, name: format_monitor_name(description, n), internal: false, percent });
         }
     }
     out
@@ -168,14 +189,19 @@ fn ddc_set(id: &str, percent: u32) -> Result<Display, String> {
     let (device, index) = rest.rsplit_once(':').ok_or("unknown display")?;
     let index: usize = index.parse().map_err(|_| "unknown display")?;
     let all = physical_monitors();
-    let p = all.iter().find(|p| p.device == device).ok_or("this monitor is no longer connected")?;
+    let (mon_idx, p) = all
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.device == device)
+        .ok_or("this monitor is no longer connected")?;
     let m = p.monitors.get(index).ok_or("this monitor is no longer connected")?;
     let cached = KNOWN.lock().get(id).map(|(min, max, _, _)| (*min, *max));
     let (min, max) = match cached {
         Some(range) => range,
         None => ddc_read(m).map(|(min, _, max)| (min, max)).ok_or("this monitor does not answer DDC/CI (enable it in its on-screen menu)")?,
     };
-    let value = from_percent(min, max, percent);
+    let clamped = percent.min(100);
+    let value = from_percent(min, max, clamped);
     let mut written = false;
     for attempt in 0..DDC_ATTEMPTS {
         if attempt > 0 {
@@ -189,12 +215,11 @@ fn ddc_set(id: &str, percent: u32) -> Result<Display, String> {
     if !written {
         return Err("the monitor refused the brightness change".into());
     }
-    // Let the monitor apply it before asking (a read straight after a write is often dropped).
-    std::thread::sleep(DDC_GAP);
-    let after = ddc_read(m).map(|(a, c, b)| to_percent(a, c, b)).unwrap_or(percent.min(100));
+    let after = to_percent(min, value, max);
     KNOWN.lock().insert(id.to_string(), (min, max, after, std::time::Instant::now()));
+    NON_DDC.lock().remove(id);
     let description = { let raw = m.szPhysicalMonitorDescription; from_wide(&raw) };
-    Ok(Display { id: id.to_string(), name: description, internal: false, percent: after })
+    Ok(Display { id: id.to_string(), name: format_monitor_name(description, mon_idx), internal: false, percent: after })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 // The shelf only keeps paths in Lucent's database: files are never moved, copied or deleted by it.
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, ClipboardCopy, ExternalLink, File, Folder, Inbox, Layers, Plus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
@@ -144,10 +145,21 @@ export function ShelfWidget({ span, preview }: WidgetProps) {
   // Files dragged from Explorer onto the tile join the shelf (positions are physical px).
   useEffect(() => {
     if (preview) return;
+    let scale = devicePixelRatio;
+    const refreshScale = () => {
+      void getCurrentWindow()
+        .innerSize()
+        .then((s) => {
+          if (window.innerWidth > 0) scale = s.width / window.innerWidth;
+        })
+        .catch(() => undefined);
+    };
+    refreshScale();
+    window.addEventListener("resize", refreshScale);
     const inside = (p: { x: number; y: number }) => {
       const r = ref.current?.getBoundingClientRect();
-      const x = p.x / devicePixelRatio;
-      const y = p.y / devicePixelRatio;
+      const x = p.x / scale;
+      const y = p.y / scale;
       return !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
     };
     const off = getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -164,7 +176,10 @@ export function ShelfWidget({ span, preview }: WidgetProps) {
         })
         .catch((e) => setNote({ text: errorMessage(e), error: true }));
     });
-    return () => void off.then((f) => f());
+    return () => {
+      window.removeEventListener("resize", refreshScale);
+      void off.then((f) => f());
+    };
   }, [preview]);
 
   const run = (call: Promise<ShelfItem[] | void>, done?: string) =>

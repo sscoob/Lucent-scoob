@@ -574,7 +574,7 @@ function GeneralTab({ s }: { s: Settings }) {
           {/* ponytail: native select (7 languages no longer fit a segmented pill); swap for a glass listbox if the OS dropdown clashes. */}
           <select
             className="lb-focus w-full rounded-full border-none px-3 py-1.5 text-[12px]"
-            style={{ colorScheme: "light" }}
+            style={{ background: "var(--lb-track)", color: "var(--lb-text)", colorScheme: "dark" }}
             aria-label={t("settings.language")}
             value={lang}
             onChange={(e) => update((x) => ({ ...x, language: e.target.value as Language }))}
@@ -1517,7 +1517,11 @@ function AutomationsTab({ s }: { s: Settings }) {
             min={50}
             max={99}
             value={a.aiLimitWarning.thresholdPercent}
-            onChange={(e) => setA({ aiLimitWarning: { ...a.aiLimitWarning, thresholdPercent: Number(e.target.value) } })}
+            onChange={(e) => {
+              const thresholdPercent = Number(e.target.value);
+              const criticalPercent = Math.max(a.aiLimitWarning.criticalPercent ?? 95, Math.min(100, thresholdPercent + 1));
+              setA({ aiLimitWarning: { ...a.aiLimitWarning, thresholdPercent, criticalPercent } });
+            }}
             className="lb-range"
             aria-label={t("settings.threshold")}
             style={{ color: "var(--lb-accent)", backgroundSize: (a.aiLimitWarning.thresholdPercent - 50) / 49 * 100 + "% 4px" }}
@@ -1726,7 +1730,7 @@ function BugReportTab() {
           </button>
         </div>
         {status && (
-          <p role="status" className="m-0 mt-1 text-[11.5px]" style={{ color: status.failed ? "#f87171" : undefined, overflowWrap: "anywhere" }}>
+          <p role="status" className="m-0 mt-1 text-[11.5px]" style={{ color: status.failed ? "var(--lb-red)" : undefined, overflowWrap: "anywhere" }}>
             {status.text}
           </p>
         )}
@@ -1809,6 +1813,7 @@ const APPEARANCE_DEFAULTS: Partial<Settings> = {
   theme: "beige",
   size: "medium",
   accent: "#0A84FF",
+  glassTint: "clear",
   glassFrostLevel: DEFAULT_FROST_LEVEL,
   clearMode: false,
   musicAmbiance: false,
@@ -1865,6 +1870,12 @@ export function SettingsModal() {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       if (e.key === "Escape") {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active !== searchRef.current && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) {
+          e.preventDefault();
+          active.blur();
+          return;
+        }
         if (!searchRef.current?.value) return void ipc.closeWindow("settings");
         setQuery("");
         searchRef.current.focus();

@@ -962,7 +962,7 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
     let exe = target.exe.to_ascii_lowercase();
     match action {
         Action::Open | Action::Settings => open_target(&target),
-        Action::Click if !tray_host::clickable(&exe) => open_target(&target),
+        Action::Click | Action::DoubleClick if !tray_host::clickable(&exe) => open_target(&target),
         Action::Click | Action::DoubleClick | Action::Menu => {
             let click = match action {
                 Action::Click => Click::Left,

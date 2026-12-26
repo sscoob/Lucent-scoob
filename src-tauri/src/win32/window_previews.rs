@@ -207,7 +207,7 @@ pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Res
     let listed_now: Vec<i64> = if items.is_empty() { Vec::new() } else { apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect() };
     let wanted: Vec<(i64, [f64; 4])> = items.into_iter().filter(|(h, _)| listed_now.contains(h) && !unsafe { IsIconic(hwnd_of(*h)).as_bool() }).collect();
     live.retain(|(d, h, thumb)| {
-        let keep = *d == dest && wanted.iter().any(|(w, _)| w == h);
+        let keep = *d != dest || wanted.iter().any(|(w, _)| w == h);
         if !keep {
             unsafe {
                 let _ = DwmUnregisterThumbnail(*thumb);

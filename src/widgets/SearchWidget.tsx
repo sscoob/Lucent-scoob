@@ -114,27 +114,55 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   const winKey = settings?.winKeySearch === true && settings.winKeyMenu !== true;
 
   useEffect(() => (preview || isPalette || isExtraDock || !winKey ? undefined : acquireWinKey()), [preview, isPalette, winKey]);
-  // Lone Windows key: take the keyboard (the backend already brought the dock to the front).
+  // Lone Windows key: toggle search open / closed cleanly.
   useEffect(
     () =>
       preview || isPalette || isExtraDock
         ? undefined
         : subscribe("winkey:press", () => {
             if (!winKey) return;
-            if (compact) setExpanded(true);
-            requestAnimationFrame(() => input.current?.focus());
+            if (compact) {
+              setExpanded((was) => {
+                if (was) {
+                  void ipc.restoreLastForeground().catch(() => undefined);
+                  return false;
+                }
+                requestAnimationFrame(() => input.current?.focus());
+                return true;
+              });
+            } else if (document.activeElement === input.current) {
+              input.current?.blur();
+              setOpen(false);
+              void ipc.restoreLastForeground().catch(() => undefined);
+            } else {
+              requestAnimationFrame(() => input.current?.focus());
+            }
           }),
     [preview, isPalette, compact, winKey],
   );
-  // Alt+Space (`searchHotkey`): the backend chose this dock (the cursor's screen) and already gave it the keyboard.
+  // Alt+Space (`searchHotkey`): toggle search on this dock cleanly.
   useEffect(
     () =>
       preview || isPalette
         ? undefined
         : subscribe("search:summon", (label) => {
             if (label !== getCurrentWindow().label) return;
-            if (compact) setExpanded(true);
-            requestAnimationFrame(() => input.current?.focus());
+            if (compact) {
+              setExpanded((was) => {
+                if (was) {
+                  void ipc.restoreLastForeground().catch(() => undefined);
+                  return false;
+                }
+                requestAnimationFrame(() => input.current?.focus());
+                return true;
+              });
+            } else if (document.activeElement === input.current) {
+              input.current?.blur();
+              setOpen(false);
+              void ipc.restoreLastForeground().catch(() => undefined);
+            } else {
+              requestAnimationFrame(() => input.current?.focus());
+            }
           }),
     [preview, isPalette, compact],
   );
@@ -213,7 +241,11 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
           setSelected(0);
           setOpen(true);
         })
-        .catch((e) => id === seq.current && setError(errorMessage(e)));
+        .catch((e) => {
+          if (id !== seq.current) return;
+          setError(errorMessage(e));
+          setOpen(true);
+        });
     }, 45);
     return () => { seq.current++; window.clearTimeout(timer); };
   }, [q, preview, indexRev]);
@@ -298,6 +330,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       e.preventDefault();
       e.stopPropagation();
       dismiss();
+      void ipc.restoreLastForeground().catch(() => undefined);
     }
   };
 
@@ -360,6 +393,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       <Popover
         anchor={palette?.anchor ?? card}
         open={!preview && (compact ? expanded : open && !!q)}
+        dismissOnAnchorClick={isPalette}
         onClose={() => {
           setOpen(false);
           setExpanded(false);

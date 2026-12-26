@@ -172,19 +172,26 @@ fn record(n: &Notify) {
         if n.message == NIM_SETVERSION {
             l.version = n.version;
         }
-        if let Some(hidden) = n.hidden {
+        let hidden_changed = if let Some(hidden) = n.hidden {
+            let changed = l.hidden != hidden;
             l.hidden = hidden;
-        }
+            changed
+        } else {
+            false
+        };
         if png.is_some() && png != l.png {
             l.png = png;
             l.changed = Instant::now();
-            Some((l.exe.clone(), l.png.clone()))
+            Some((l.exe.clone(), l.png.clone(), l.hidden))
+        } else if hidden_changed {
+            l.changed = Instant::now();
+            Some((l.exe.clone(), l.png.clone(), l.hidden))
         } else {
             None
         }
     };
-    if let Some((exe, png)) = event {
-        announce_change(&exe, png.as_deref(), false);
+    if let Some((exe, png, removed)) = event {
+        announce_change(&exe, png.as_deref(), removed);
     }
 }
 

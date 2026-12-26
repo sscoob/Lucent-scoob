@@ -115,6 +115,9 @@ export function WindowPreviewCard(props: {
   };
   const command = (w: WindowPreview, action: "minimize" | "maximize") => {
     if (action === "maximize") onDone();
+    if (action === "minimize") {
+      setItems((prev) => prev.map((item) => (item.hwnd === w.hwnd ? { ...item, isMinimized: true, isActive: false } : item)));
+    }
     void ipc
       .appWindowCommand(w.hwnd, action)
       .then(() => (action === "maximize" ? ipc.focusAppWindow(w.hwnd) : undefined))

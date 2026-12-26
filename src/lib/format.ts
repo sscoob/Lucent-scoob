@@ -94,9 +94,15 @@ export function formatTime(date: Date, timeZone?: string): string {
     : date.toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit", timeZone });
 }
 
-/** "16:04:09": 24 h with seconds in every locale (clock flyout). */
+/** Clock flyout time with seconds: respects the user's 12h / 24h setting (or locale default). */
 export function formatTimeSeconds(date: Date): string {
-  return date.toLocaleTimeString(getLocale(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  if (timeFormat !== "auto") {
+    const h24 = timeFormat === "24h";
+    return date.toLocaleTimeString(getLocale(), { hour: h24 ? "2-digit" : "numeric", minute: "2-digit", second: "2-digit", hourCycle: h24 ? "h23" : "h12" });
+  }
+  return getLang() === "fr"
+    ? date.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
+    : date.toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 
 /** Hour tick for the weather strip: "16h" (fr) / "4pm" (en) */

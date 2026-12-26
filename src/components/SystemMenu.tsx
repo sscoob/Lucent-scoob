@@ -10,6 +10,7 @@ import { Popover } from "./ui";
 import { useI18n } from "../i18n";
 import { patchSettings, useSettings } from "../lib/hooks";
 import { acquireWinKey, errorMessage, ipc, isExtraDock, subscribe } from "../lib/ipc";
+import { pushDragCapture } from "../lib/hitRegions";
 import { useHub } from "../engine/DataHub";
 import { clamp } from "../lib/format";
 import { APP_ICON_THEMES, appCapsuleUrl, appIconUrl, ICON_TILE_BACKGROUND, THEMES } from "../engine/ThemeEngine";
@@ -72,7 +73,18 @@ export function WindowsButton() {
   const glass = settings ? (THEMES[settings.theme]?.usesGlassShader ?? false) && !settings.clearMode : false;
   const winKey = settings?.winKeyMenu === true && !isExtraDock;
   useEffect(() => (winKey ? acquireWinKey() : undefined), [winKey]);
-  useEffect(() => (winKey ? subscribe("winkey:press", () => setOpen((o) => !o)) : undefined), [winKey]);
+  useEffect(
+    () =>
+      winKey
+        ? subscribe("winkey:press", () =>
+            setOpen((was) => {
+              if (was) void ipc.restoreLastForeground().catch(() => undefined);
+              return !was;
+            }),
+          )
+        : undefined,
+    [winKey],
+  );
 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [hover, setHover] = useState(false);
@@ -102,16 +114,22 @@ export function WindowsButton() {
     const x0 = e.clientX;
     const dir = document.dir === "rtl" ? -1 : 1;
     let last = ratio;
+    let ended = false;
+    let releaseCapture: (() => void) | null = null;
     const move = (ev: PointerEvent) => {
       last = Math.round(clamp(ratio + (dir * (ev.clientX - x0)) / tile, 1, 4) * 20) / 20;
       setDragRatio(last);
     };
     const up = () => {
+      if (ended) return;
+      ended = true;
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", up);
       handle.removeEventListener("pointercancel", up);
+      releaseCapture?.();
       void patchSettings((s) => ({ ...s, startButtonWidth: last })).finally(() => setDragRatio(null));
     };
+    releaseCapture = pushDragCapture(up);
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", up);
     handle.addEventListener("pointercancel", up);
@@ -189,7 +207,17 @@ export function WindowsButton() {
         }}
       />
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} preferUp={position === "bottom"} onClose={() => setMenu(null)} />}
-      <Popover anchor={ref} open={open} onClose={() => setOpen(false)} width={MENU_WIDTH} surface={SURFACE} testId="system-menu-popover">
+      <Popover
+        anchor={ref}
+        open={open}
+        onClose={() => {
+          setOpen(false);
+          void ipc.restoreLastForeground().catch(() => undefined);
+        }}
+        width={MENU_WIDTH}
+        surface={SURFACE}
+        testId="system-menu-popover"
+      >
         <Suspense fallback={null}>
           <SystemMenuPopoverContent glass={glass} onClose={() => setOpen(false)} />
         </Suspense>

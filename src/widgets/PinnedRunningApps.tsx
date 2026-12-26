@@ -72,10 +72,11 @@ const AppButton = memo(function AppButton(props: {
   /** Bumped each time files are dropped on this icon. */
   dropCount: number;
   drag: DragHandlers;
+  vertical: boolean;
   /** `translate` while an icon is dragged (this one follows the pointer, neighbours make room). */
   dragStyle?: React.CSSProperties;
 }) {
-  const { app, onError, onHoverStart, onHoverEnd, onDismissPreview, onChanged, dropTarget, dropCount, drag, dragStyle } = props;
+  const { app, onError, onHoverStart, onHoverEnd, onDismissPreview, onChanged, dropTarget, dropCount, drag, vertical, dragStyle } = props;
   const { t } = useI18n();
   const icon = useIcon(app.iconKey, 3);
   const [menu, setMenu] = useState(false);
@@ -173,29 +174,11 @@ const AppButton = memo(function AppButton(props: {
   const elevatable = !!target && canElevate(target, app.exePath);
   const openProfile = (dir: string | null) => target && ipc.launchBrowserProfile(target, dir).catch((e) => onError(errorMessage(e)));
   // Build context menu items lazily only while right-click menu is open.
+  // Async items (profiles / recent files) append at the bottom so static top items never jump under the cursor.
   const buildCtxItems = (): MenuItem[] => [
     { id: "open", label: running ? t("apps.newWindow") : t("apps.open"), icon: AppWindowIcon, disabled: !target, onSelect: () => launch(running) },
     { id: "admin", label: t("apps.runAsAdmin"), icon: ShieldCheck, disabled: !elevatable, onSelect: () => target && ipc.launchAppAdmin(target).catch((e) => onError(errorMessage(e))) },
-    ...(profiles.length
-      ? [{
-          id: "profiles",
-          label: t("apps.profiles"),
-          icon: UserRound,
-          submenu: [
-            ...profiles.map((p) => ({ id: `profile-${p.dir}`, label: p.name, onSelect: () => void openProfile(p.dir) })),
-            { id: "profile-new", label: t("apps.newProfile"), separatorBefore: true, onSelect: () => void openProfile(null) },
-          ],
-        }]
-      : []),
     { id: "location", label: t("apps.openLocation"), icon: FolderOpen, disabled: !app.exePath, onSelect: () => app.exePath && ipc.openPath(app.exePath).catch((e) => onError(errorMessage(e))) },
-    ...(recent.length
-      ? [{
-          id: "recent",
-          label: t("apps.recentFiles"),
-          icon: Clock,
-          submenu: recent.map((r) => ({ id: `recent-${r.path}`, label: r.name, onSelect: () => void ipc.openRecent(r.path).catch((e) => onError(errorMessage(e))) })),
-        }]
-      : []),
     ...(running
       ? [{
           id: "close",
@@ -237,6 +220,27 @@ const AppButton = memo(function AppButton(props: {
           .then((path) => (path ? ipc.pinPaths([path]).then(onChanged) : undefined))
           .catch((e) => onError(errorMessage(e))),
     },
+    ...(profiles.length
+      ? [{
+          id: "profiles",
+          label: t("apps.profiles"),
+          icon: UserRound,
+          separatorBefore: true,
+          submenu: [
+            ...profiles.map((p) => ({ id: `profile-${p.dir}`, label: p.name, onSelect: () => void openProfile(p.dir) })),
+            { id: "profile-new", label: t("apps.newProfile"), separatorBefore: true, onSelect: () => void openProfile(null) },
+          ],
+        }]
+      : []),
+    ...(recent.length
+      ? [{
+          id: "recent",
+          label: t("apps.recentFiles"),
+          icon: Clock,
+          separatorBefore: !profiles.length,
+          submenu: recent.map((r) => ({ id: `recent-${r.path}`, label: r.name, onSelect: () => void ipc.openRecent(r.path).catch((e) => onError(errorMessage(e))) })),
+        }]
+      : []),
   ];
 
   return (
@@ -246,8 +250,8 @@ const AppButton = memo(function AppButton(props: {
         data-mag=""
         data-mag-label={app.name}
         data-app-id={app.id}
-        className="lb-icon-btn lb-focus relative flex h-full shrink-0 flex-col items-center justify-center rounded-[12px]"
-        style={{ width: "calc(var(--lb-icon) + 12px)", ...dragStyle }}
+        className={`lb-icon-btn lb-focus relative flex shrink-0 flex-col items-center justify-center rounded-[12px] ${vertical ? "" : "h-full"}`}
+        style={{ width: "calc(var(--lb-icon) + 12px)", height: vertical ? "calc(var(--lb-icon) + 12px)" : undefined, ...dragStyle }}
         title={app.windows.length === 1 ? app.windows[0].title : app.name}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
@@ -318,25 +322,27 @@ const AppButton = memo(function AppButton(props: {
       </button>
       {(menu || app.windows.length > 1) && (
         <Popover anchor={ref} open={menu} onClose={() => setMenu(false)} width={260}>
-          <div className="mb-1 truncate px-1 font-semibold">{app.name}</div>
-          {app.windows.map((w) => (
-            <button
-              key={w.hwnd}
-              className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
-              onClick={() => {
-                setMenu(false);
-                activate(w.hwnd);
-              }}
-            >
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: w.isActive ? "var(--lb-accent)" : "var(--lb-muted)" }} />
-              <span className={`truncate ${w.isMinimized ? "lb-muted" : ""}`}>{w.title}</span>
-            </button>
-          ))}
-          {target && (
-            <button className="lb-card mt-1 w-full rounded-lg border-none px-2 py-1.5 text-start lb-muted" onClick={() => { setMenu(false); launch(true); }}>
-              {t("apps.newWindow")}
-            </button>
-          )}
+          <div className="flex flex-col gap-1">
+            <div className="truncate px-1 font-semibold">{app.name}</div>
+            {app.windows.map((w) => (
+              <button
+                key={w.hwnd}
+                className="lb-card flex w-full items-center gap-2 rounded-lg border-none px-2 py-1.5 text-start"
+                onClick={() => {
+                  setMenu(false);
+                  activate(w.hwnd);
+                }}
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: w.isActive ? "var(--lb-accent)" : "var(--lb-muted)" }} />
+                <span className={`truncate ${w.isMinimized ? "lb-muted" : ""}`}>{w.title}</span>
+              </button>
+            ))}
+            {target && (
+              <button className="lb-card w-full rounded-lg border-none px-2 py-1.5 text-start lb-muted" onClick={() => { setMenu(false); launch(true); }}>
+                {t("apps.newWindow")}
+              </button>
+            )}
+          </div>
         </Popover>
       )}
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={buildCtxItems()} preferUp={getHub().position === "bottom"} onClose={() => setCtx(null)} />}
@@ -384,10 +390,15 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
     window.clearTimeout(closeTimer.current);
   }, []);
   // The preview holds auto-hide: if its pointerleave never came (the window went click-through first), a blur,
-  // real or the backend watchdog's, still closes it.
+  // real or the backend watchdog's, or scrolling the dock strip still closes it.
   useEffect(() => {
     window.addEventListener("blur", dismissPreview);
-    return () => window.removeEventListener("blur", dismissPreview);
+    const strip = stripRef.current?.closest(".lb-strip");
+    strip?.addEventListener("scroll", dismissPreview, { passive: true });
+    return () => {
+      window.removeEventListener("blur", dismissPreview);
+      strip?.removeEventListener("scroll", dismissPreview);
+    };
   }, [dismissPreview]);
   const [reloadKey, setReloadKey] = useState(0);
   const reload = useCallback(() => setReloadKey((k) => k + 1), []);
@@ -540,12 +551,23 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   appsRef.current = apps;
   useEffect(() => {
     if (preview) return;
+    let scale = devicePixelRatio;
+    const refreshScale = () => {
+      void getCurrentWindow()
+        .innerSize()
+        .then((s) => {
+          if (window.innerWidth > 0) scale = s.width / window.innerWidth;
+        })
+        .catch(() => undefined);
+    };
+    refreshScale();
+    window.addEventListener("resize", refreshScale);
     const hit = (p: { x: number; y: number }) =>
-      document.elementFromPoint(p.x / devicePixelRatio, p.y / devicePixelRatio)?.closest<HTMLElement>("[data-app-id]")?.dataset.appId ?? null;
+      document.elementFromPoint(p.x / scale, p.y / scale)?.closest<HTMLElement>("[data-app-id]")?.dataset.appId ?? null;
     const onStrip = (p: { x: number; y: number }) => {
       const r = stripRef.current?.getBoundingClientRect();
-      const x = p.x / devicePixelRatio;
-      const y = p.y / devicePixelRatio;
+      const x = p.x / scale;
+      const y = p.y / scale;
       // A little slack: the bar's padding around the icons counts too.
       return !!r && x >= r.left - 24 && x <= r.right + 24 && y >= r.top - 24 && y <= r.bottom + 24;
     };
@@ -566,7 +588,10 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       setDrops((d) => ({ ...d, [app.id]: (d[app.id] ?? 0) + 1 }));
       ipc.openFilesWith(target, payload.paths).catch((e) => setError(errorMessage(e)));
     });
-    return () => void off.then((f) => f());
+    return () => {
+      window.removeEventListener("resize", refreshScale);
+      void off.then((f) => f());
+    };
   }, [preview, reload]);
   // A file held over a running app's icon brings its window forward, like the Windows taskbar (#26): the file
   // can then be dropped into the app itself.
@@ -618,10 +643,10 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   }, [preview, reloadKey, slidAway]);
 
   return (
-    <div className={`flex shrink-0 items-center ${vertical ? "w-full flex-col" : "h-full"}`} title={error ?? undefined}>
+    <div className={`flex shrink-0 items-center ${vertical ? "w-full flex-col" : "h-full"}`} title={error ?? ""}>
       <div ref={stripRef} data-mag-group="apps" className={`flex items-center gap-[2px] ${vertical ? "w-full flex-col" : "h-full"}`}>
         {shown.map((app, i) => (
-          <AppButton key={app.id} app={app} onError={setError} onHoverStart={hoverStart} onHoverEnd={scheduleClose} onDismissPreview={dismissPreview} onChanged={reload} dropTarget={dropId === app.id} dropCount={drops[app.id] ?? 0} drag={handlers} dragStyle={dragStyle(i, app.id)} />
+          <AppButton key={app.id} app={app} vertical={vertical} onError={setError} onHoverStart={hoverStart} onHoverEnd={scheduleClose} onDismissPreview={dismissPreview} onChanged={reload} dropTarget={dropId === app.id} dropCount={drops[app.id] ?? 0} drag={handlers} dragStyle={dragStyle(i, app.id)} />
         ))}
         {apps.length === 0 && <div className="whitespace-nowrap px-2 lb-muted">{t("apps.none")}</div>}
       </div>

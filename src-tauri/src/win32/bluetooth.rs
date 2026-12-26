@@ -1,26 +1,55 @@
 //! « Bluetooth … » list (Start menu quick settings, Quick Toggles flyout): paired Bluetooth Classic and LE devices with
-//! their connection state and kind (from their device nodes, instant), then the unpaired ones Windows sees nearby
-//! (association-endpoint watcher, a few seconds). A nearby device can be paired from Lucent (`pair`, no-PIN pairing; one that
-//! needs a PIN fails and the UI opens Windows' page). Windows has no public API to connect / disconnect a paired
-//! device for another app: a click opens Windows' Bluetooth page. Battery levels are not exposed by a documented endpoint property, so none is shown.
+//! their connection state and kind, inline connect / disconnect (audio via `KSPROPSETID_BtAudio` `IKsControl`
+//! ONESHOT_RECONNECT / ONESHOT_DISCONNECT + Classic service-state fallback), inline custom pairing with PIN /
+//! confirm-PIN prompts (`DeviceInformationCustomPairing`), and inline unpair (`UnpairAsync` / `BluetoothRemoveDevice`).
 
+use std::sync::mpsc;
+use std::time::Duration;
+
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde::Serialize;
-use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
+use tauri::{AppHandle, Emitter};
+use windows::Devices::Enumeration::{
+    DeviceInformation, DeviceInformationKind, DevicePairingKinds, DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+    DeviceUnpairingResultStatus,
+};
+use windows::Foundation::{IReference, TypedEventHandler};
+use windows::Win32::Devices::Bluetooth::{
+    BLUETOOTH_ADDRESS, BLUETOOTH_ADDRESS_0, BLUETOOTH_DEVICE_INFO, BLUETOOTH_SERVICE_DISABLE, BLUETOOTH_SERVICE_ENABLE,
+    BluetoothEnumerateInstalledServices, BluetoothRemoveDevice, BluetoothSetServiceState,
+};
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, IDeviceTopology, IMMDeviceEnumerator, IPart, MMDeviceEnumerator, eAll,
+};
+use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
+use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR};
 use windows_collections::{IIterable, IMapView};
-use windows::Foundation::IReference;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::{HSTRING, IInspectable, Interface};
 
 /// Unpaired Bluetooth Classic and LE association endpoints (nearby devices).
 const NEARBY_AQS: &str = "(System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" OR System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\") AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#False";
-/// Paired devices' own device nodes (Classic \`BTHENUM\Dev_…\`, LE \`BTHLE\Dev_…\`; their service children are excluded).
-/// The association-endpoint query for the same list waited 30 s on a test PC with the radio on.
+/// Paired devices' own device nodes (Classic `BTHENUM\Dev_…`, LE `BTHLE\Dev_…`; their service children are excluded).
 const PAIRED_AQS: &str = r#"System.Devices.DeviceInstanceId:~<"BTHENUM\DEV_" OR System.Devices.DeviceInstanceId:~<"BTHLE\DEV_""#;
-/// DEVPKEY_Bluetooth device-node properties: connected now, and the Classic class of device.
+/// DEVPKEY_Bluetooth device-node properties: connected now, Classic class of device, container ID.
 const NODE_CONNECTED: &str = "{83DA6326-97A6-4088-9453-A1923F573B29} 15";
 const NODE_COD: &str = "{2BD67D8B-8BEB-48D5-87E0-6CDA3428040A} 10";
+const NODE_CONTAINER: &str = "System.Devices.ContainerId";
 const COD_MAJOR: &str = "System.Devices.Aep.Bluetooth.Cod.Major";
 const LE_CATEGORY: &str = "System.Devices.Aep.Bluetooth.Le.Appearance.Category";
+
+/// `KSPROPSETID_BtAudio` from Windows SDK `ksmedia.h` (verified against 10.0.26100.0).
+const KSPROPSETID_BTAUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
+const KSPROPERTY_ONESHOT_RECONNECT: u32 = 0;
+const KSPROPERTY_ONESHOT_DISCONNECT: u32 = 1;
+
+/// `PKEY_Device_ContainerId` (`{8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}`, pid 2).
+const PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
+    pid: 2,
+};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +62,17 @@ pub struct BtDevice {
     /// false = seen nearby, not paired yet.
     pub paired: bool,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PairPromptPayload {
+    kind: &'static str,
+    name: String,
+    pin: Option<String>,
+}
+
+/// Active interactive PIN/confirmation pairing responder (at most one pairing prompt at a time).
+static PAIR_REPLY: Lazy<Mutex<Option<mpsc::Sender<(bool, Option<String>)>>>> = Lazy::new(|| Mutex::new(None));
 
 /// Bluetooth Classic major device class (Cod bits 8..12) + LE appearance category -> icon kind; the
 /// name separates keyboards / mice / gamepads, which share the peripheral class.
@@ -68,13 +108,18 @@ fn keys(keys: &[&str]) -> IIterable<HSTRING> {
     IIterable::<HSTRING>::from(keys.iter().map(|k| HSTRING::from(*k)).collect::<Vec<_>>())
 }
 
-/// Connected first, then by name; the same device is often listed twice (Classic + LE): one row per name, the
-/// connected one, else the one whose kind is known.
-fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
+/// Deduplicate dual-mode Classic + LE devices by name (keeping connected first, else known kind),
+/// then present connected devices first, alphabetical within each group.
+pub fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
     out.sort_by(|a, b| {
-        b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then((a.kind == "other").cmp(&(b.kind == "other")))
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(b.connected.cmp(&a.connected))
+            .then((a.kind == "other").cmp(&(b.kind == "other")))
     });
     out.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
 }
 
@@ -87,10 +132,59 @@ fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String
     out
 }
 
+/// Extract a 48-bit Bluetooth MAC from a Classic device ID (`BTHENUM\DEV_<12HEX>…`) or AEP ID.
+pub fn parse_bt_mac(id: &str) -> Option<u64> {
+    let upper = id.to_ascii_uppercase();
+    if let Some(pos) = upper.find("DEV_") {
+        let hex: String = upper[pos + 4..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() == 12 {
+            return u64::from_str_radix(&hex, 16).ok();
+        }
+    }
+    // Also match `xx:xx:xx:xx:xx:xx` at the end of AEP IDs (`Bluetooth#Bluetooth...-<mac>`).
+    if let Some(tail) = upper.rsplit('-').next() {
+        let hex: String = tail.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() == 12 {
+            return u64::from_str_radix(&hex, 16).ok();
+        }
+    }
+    None
+}
+
+fn format_guid_braced(g: GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+    )
+}
+
+fn container_id_of(id: &str) -> Option<GUID> {
+    let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+        &HSTRING::from(PAIRED_AQS),
+        &keys(&[NODE_CONTAINER]),
+        DeviceInformationKind::Device,
+    )
+    .ok()?
+    .join()
+    .ok()?;
+    for info in found {
+        if info.Id().ok().is_some_and(|cur| cur.to_string().eq_ignore_ascii_case(id)) {
+            let map = info.Properties().ok()?;
+            return prop::<GUID>(&map, NODE_CONTAINER);
+        }
+    }
+    None
+}
+
 /// Paired devices, from their device nodes (milliseconds, radio on or off).
 pub fn devices() -> Result<Vec<BtDevice>, String> {
     with_com(|| {
-        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(PAIRED_AQS), &keys(&[NODE_CONNECTED, NODE_COD]), DeviceInformationKind::Device)?.join()?;
+        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &HSTRING::from(PAIRED_AQS),
+            &keys(&[NODE_CONNECTED, NODE_COD]),
+            DeviceInformationKind::Device,
+        )?
+        .join()?;
         let mut out = Vec::new();
         for info in found {
             let name = info.Name()?.to_string();
@@ -99,7 +193,6 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
             }
             let map = info.Properties()?;
             let connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
-            // Class of device: major class in bits 8..12 (LE nodes carry none: the name decides).
             let major = prop::<u32>(&map, NODE_COD).map(|cod| ((cod >> 8) & 0x1f) as u16);
             out.push(BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true });
         }
@@ -107,18 +200,178 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
     })
 }
 
-/// How long a nearby scan listens at most. A `FindAll` over the same query waits for the whole Bluetooth inquiry
-/// and never returned on a test PC (60 s+): a watcher collects what shows up in this window instead.
-const NEARBY_SCAN: std::time::Duration = std::time::Duration::from_secs(6);
+/// Connect or disconnect a paired Bluetooth audio device via Windows Core Audio `KSPROPSETID_BtAudio`
+/// (`KSPROPERTY_ONESHOT_RECONNECT` / `KSPROPERTY_ONESHOT_DISCONNECT`), matching by `PKEY_Device_ContainerId`.
+fn toggle_bt_audio(container: GUID, connect: bool) -> Result<bool, String> {
+    let target = format_guid_braced(container).to_ascii_lowercase();
+    let prop_id = if connect { KSPROPERTY_ONESHOT_RECONNECT } else { KSPROPERTY_ONESHOT_DISCONNECT };
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message().to_string())?;
+        let collection = enumerator
+            .EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0))
+            .map_err(|e| e.message().to_string())?;
+        let count = collection.GetCount().unwrap_or(0);
+        let mut matched = false;
+        let mut succeeded = false;
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else { continue };
+            let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { continue };
+            let Ok(pv) = store.GetValue(&PKEY_DEVICE_CONTAINER_ID) else { continue };
+            let Ok(pw) = PropVariantToStringAlloc(&pv) else { continue };
+            let cid = pw.to_string().unwrap_or_default().to_ascii_lowercase();
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            if cid != target {
+                continue;
+            }
+            matched = true;
+            let Ok(topo) = dev.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else { continue };
+            let Ok(conn) = topo.GetConnector(0) else { continue };
+            let Ok(remote) = conn.GetConnectedTo() else { continue };
+            let Ok(part) = remote.cast::<IPart>() else { continue };
+            let Ok(remote_topo) = part.GetTopologyObject() else { continue };
+            let Ok(remote_id) = remote_topo.GetDeviceId() else { continue };
+            let remote_dev = enumerator.GetDevice(PCWSTR(remote_id.0));
+            CoTaskMemFree(Some(remote_id.0 as *const core::ffi::c_void));
+            let Ok(remote_dev) = remote_dev else { continue };
+            let Ok(ks) = remote_dev.Activate::<IKsControl>(CLSCTX_ALL, None) else { continue };
+            let ks_prop = KSIDENTIFIER {
+                Anonymous: KSIDENTIFIER_0 {
+                    Anonymous: KSIDENTIFIER_0_0 {
+                        Set: KSPROPSETID_BTAUDIO,
+                        Id: prop_id,
+                        Flags: KSPROPERTY_TYPE_GET,
+                    },
+                },
+            };
+            let mut returned = 0u32;
+            if ks
+                .KsProperty(
+                    &ks_prop,
+                    std::mem::size_of::<KSIDENTIFIER>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                )
+                .is_ok()
+            {
+                succeeded = true;
+            }
+        }
+        Ok(matched && succeeded)
+    }
+}
+
+/// Classic Bluetooth fallback: toggle installed Classic service states (`BluetoothSetServiceState`).
+fn toggle_bt_classic_services(mac: u64, connect: bool) -> Result<(), String> {
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        Address: BLUETOOTH_ADDRESS { Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: mac } },
+        ..Default::default()
+    };
+    let mut count = 0u32;
+    let _ = unsafe { BluetoothEnumerateInstalledServices(None, &info, &mut count, None) };
+    if count == 0 {
+        return Err("no connectable Bluetooth services found".into());
+    }
+    let mut guids = vec![GUID::default(); count as usize];
+    let code = unsafe { BluetoothEnumerateInstalledServices(None, &info, &mut count, Some(guids.as_mut_ptr())) };
+    if code != 0 {
+        return Err(format!("could not enumerate Bluetooth services ({code})"));
+    }
+    guids.truncate(count as usize);
+    let flag = if connect { BLUETOOTH_SERVICE_ENABLE } else { BLUETOOTH_SERVICE_DISABLE };
+    let mut any_ok = false;
+    for guid in &guids {
+        if unsafe { BluetoothSetServiceState(None, &mut info, guid, flag) } == 0 {
+            any_ok = true;
+        }
+    }
+    if any_ok {
+        Ok(())
+    } else {
+        Err("Windows refused the Bluetooth state change (make sure the device is powered on)".into())
+    }
+}
+
+/// Connect or disconnect a paired Bluetooth device directly inside Lucent.
+pub fn connect(id: &str, want_connect: bool) -> Result<(), String> {
+    with_com(|| {
+        if let Some(container) = container_id_of(id) {
+            if let Ok(true) = toggle_bt_audio(container, want_connect) {
+                return Ok(());
+            }
+        }
+        if let Some(mac) = parse_bt_mac(id) {
+            toggle_bt_classic_services(mac, want_connect)
+                .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
+            return Ok(());
+        }
+        Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "Couldn't toggle this Bluetooth device directly (make sure it is awake and in range)",
+        ))
+    })
+}
+
+/// Remove / unpair a paired Bluetooth device directly inside Lucent (works for both Classic and LE).
+pub fn unpair(id: &str) -> Result<(), String> {
+    with_com(|| {
+        if let Some(container) = container_id_of(id) {
+            let cid = format_guid_braced(container);
+            let aqs = format!(
+                "System.Devices.ContainerId:=\"{cid}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"
+            );
+            if let Ok(found) = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+                &HSTRING::from(aqs),
+                &keys(&[]),
+                DeviceInformationKind::AssociationEndpoint,
+            )?
+            .join()
+            {
+                let mut unpaired = false;
+                for info in found {
+                    if let Ok(pairing) = info.Pairing() {
+                        if let Ok(res) = pairing.UnpairAsync().and_then(|op| op.join()) {
+                            if matches!(
+                                res.Status(),
+                                Ok(DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired)
+                            ) {
+                                unpaired = true;
+                            }
+                        }
+                    }
+                }
+                if unpaired {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(mac) = parse_bt_mac(id) {
+            let addr = BLUETOOTH_ADDRESS { Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: mac } };
+            let code = unsafe { BluetoothRemoveDevice(&addr) };
+            if code == 0 {
+                return Ok(());
+            }
+        }
+        Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "Could not remove this Bluetooth device"))
+    })
+}
+
+/// How long a nearby scan listens at most.
+const NEARBY_SCAN: Duration = Duration::from_secs(6);
 
 /// Unpaired devices seen nearby within `NEARBY_SCAN` (sooner if Windows ends its enumeration first).
 pub fn nearby() -> Result<Vec<BtDevice>, String> {
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex as StdMutex};
     use windows::Devices::Enumeration::DeviceWatcher;
-    use windows::Foundation::TypedEventHandler;
     with_com(|| {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(NEARBY_AQS), &keys(&[COD_MAJOR, LE_CATEGORY]), DeviceInformationKind::AssociationEndpoint)?;
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+            &HSTRING::from(NEARBY_AQS),
+            &keys(&[COD_MAJOR, LE_CATEGORY]),
+            DeviceInformationKind::AssociationEndpoint,
+        )?;
         let sink = seen.clone();
         watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
             let Some(info) = info.as_ref() else { return Ok(()) };
@@ -143,21 +396,87 @@ pub fn nearby() -> Result<Vec<BtDevice>, String> {
     })
 }
 
-/// Pairs a nearby device (no-PIN pairing). `Err("pin")` when it needs a PIN or a confirmation Lucent cannot show:
-/// the UI then opens Windows' Bluetooth page.
-pub fn pair(id: &str) -> Result<(), String> {
-    use windows::Devices::Enumeration::DevicePairingResultStatus as S;
-    let status = with_com(|| DeviceInformation::CreateFromIdAsync(&HSTRING::from(id))?.join()?.Pairing()?.PairAsync()?.join()?.Status())?;
+/// Submit the user's inline response to an active Bluetooth PIN / confirmation prompt.
+pub fn pair_respond(accept: bool, pin: Option<String>) {
+    if let Some(tx) = PAIR_REPLY.lock().take() {
+        let _ = tx.send((accept, pin));
+    }
+}
+
+/// Pairs a nearby device with full inline custom pairing (ConfirmOnly, ConfirmPinMatch, ProvidePin, DisplayPin).
+/// Never forces the user out to Windows Settings.
+pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
+    use DevicePairingResultStatus as S;
+    // Cancel any leftover prompt responder from an earlier attempt.
+    PAIR_REPLY.lock().take();
+
+    let status = with_com(|| {
+        let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id))?.join()?;
+        let name = info.Name().map(|n| n.to_string()).unwrap_or_default();
+        let custom = info.Pairing()?.Custom()?;
+        let app_clone = app.clone();
+        let token = custom.PairingRequested(&TypedEventHandler::<_, DevicePairingRequestedEventArgs>::new(move |_, args| {
+            let Some(args) = args.as_ref() else { return Ok(()) };
+            let kind = args.PairingKind()?;
+            if kind == DevicePairingKinds::ConfirmOnly {
+                let _ = args.Accept();
+            } else if kind == DevicePairingKinds::DisplayPin {
+                let pin = args.Pin().ok().map(|p| p.to_string());
+                let _ = app_clone.emit("bt:pair-prompt", PairPromptPayload { kind: "displayPin", name: name.clone(), pin });
+                let _ = args.Accept();
+            } else if kind == DevicePairingKinds::ConfirmPinMatch || kind == DevicePairingKinds::ProvidePin {
+                let deferral = args.GetDeferral()?;
+                let pin = if kind == DevicePairingKinds::ConfirmPinMatch { args.Pin().ok().map(|p| p.to_string()) } else { None };
+                let (tx, rx) = mpsc::channel();
+                *PAIR_REPLY.lock() = Some(tx);
+                let _ = app_clone.emit(
+                    "bt:pair-prompt",
+                    PairPromptPayload {
+                        kind: if kind == DevicePairingKinds::ConfirmPinMatch { "confirmPin" } else { "providePin" },
+                        name: name.clone(),
+                        pin,
+                    },
+                );
+                let args_owned = args.clone();
+                let is_provide = kind == DevicePairingKinds::ProvidePin;
+                let _ = std::thread::Builder::new().name("lucent-bt-pair-wait".into()).spawn(move || {
+                    if let Ok((true, entered)) = rx.recv_timeout(Duration::from_secs(45)) {
+                        if is_provide {
+                            if let Some(p) = entered.filter(|s| !s.is_empty()) {
+                                let _ = args_owned.AcceptWithPin(&HSTRING::from(p));
+                            }
+                        } else {
+                            let _ = args_owned.Accept();
+                        }
+                    }
+                    let _ = deferral.Complete();
+                });
+            }
+            Ok(())
+        }))?;
+        let kinds = DevicePairingKinds::ConfirmOnly
+            | DevicePairingKinds::DisplayPin
+            | DevicePairingKinds::ProvidePin
+            | DevicePairingKinds::ConfirmPinMatch;
+        let op = custom.PairAsync(kinds)?;
+        let res = op.join();
+        let _ = custom.RemovePairingRequested(token);
+        PAIR_REPLY.lock().take();
+        Ok(res?.Status()?)
+    })?;
+
     match status {
         S::Paired | S::AlreadyPaired => Ok(()),
-        S::AuthenticationFailure | S::AuthenticationNotAllowed | S::RejectedByHandler | S::PairingCanceled | S::NoSupportedProfiles => Err("pin".into()),
-        other => Err(format!("pairing failed ({})", other.0)),
+        S::RejectedByHandler | S::PairingCanceled => Err("Pairing cancelled".into()),
+        S::AuthenticationFailure => Err("Incorrect PIN or authentication rejected".into()),
+        S::AuthenticationTimeout => Err("Pairing timed out — make sure the device is in pairing mode".into()),
+        other => Err(format!("Pairing failed ({})", other.0)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::kind_of;
+    use super::*;
 
     #[test]
     fn device_classes_map_to_icons() {
@@ -172,18 +491,41 @@ mod tests {
         assert_eq!(kind_of(None, None, "Thermostat"), "other");
     }
 
+    #[test]
+    fn tidy_deduplicates_non_adjacent_dual_mode_devices() {
+        let out = tidy(vec![
+            BtDevice { id: "c1".into(), name: "WH-1000XM4".into(), kind: "audio", connected: true, paired: true },
+            BtDevice { id: "m1".into(), name: "MX Master 3".into(), kind: "mouse", connected: true, paired: true },
+            BtDevice { id: "l1".into(), name: "wh-1000xm4".into(), kind: "other", connected: false, paired: true },
+            BtDevice { id: "k1".into(), name: "AirPods".into(), kind: "audio", connected: false, paired: true },
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].name, "MX Master 3");
+        assert_eq!(out[1].name, "WH-1000XM4");
+        assert!(out[1].connected);
+        assert_eq!(out[1].kind, "audio");
+        assert_eq!(out[2].name, "AirPods");
+    }
+
+    #[test]
+    fn parses_classic_and_aep_mac_addresses() {
+        assert_eq!(parse_bt_mac(r"BTHENUM\DEV_AABBCCDDEEFF\8&1234&0&BLUETOOTHDEVICE_AABBCCDDEEFF"), Some(0xAABBCCDDEEFF));
+        assert_eq!(parse_bt_mac("Bluetooth#Bluetooth11:22:33:44:55:66-aa:bb:cc:dd:ee:ff"), Some(0xAABBCCDDEEFF));
+        assert_eq!(parse_bt_mac("USB\\VID_046D"), None);
+    }
+
     /// Live: the nearby scan ends on its own (it used to hang) and lists only unpaired devices.
     #[test]
     #[ignore]
     fn nearby_scan_returns_in_time() {
         let t = std::time::Instant::now();
         let found = super::nearby().expect("scan");
-        assert!(t.elapsed() < super::NEARBY_SCAN + std::time::Duration::from_secs(3));
+        assert!(t.elapsed() < super::NEARBY_SCAN + Duration::from_secs(3));
         assert!(found.iter().all(|d| !d.paired));
         println!("{} nearby in {:?}: {:?}", found.len(), t.elapsed(), found.iter().map(|d| &d.name).collect::<Vec<_>>());
         let t = std::time::Instant::now();
         let paired = super::devices().expect("paired");
         println!("{} paired in {:?}", paired.len(), t.elapsed());
-        assert!(paired.iter().all(|d| d.paired) && t.elapsed() < std::time::Duration::from_secs(2));
+        assert!(paired.iter().all(|d| d.paired) && t.elapsed() < Duration::from_secs(2));
     }
 }

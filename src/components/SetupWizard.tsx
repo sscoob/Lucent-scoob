@@ -201,39 +201,67 @@ function DockSlide({ s }: { s: Settings }) {
             onClick={() => save((x) => ({ ...x, size: id }))}
           >
             {/* The capsule drawn at half its real height, so the four sizes compare at a glance. */}
-            <span aria-hidden="true" className="block w-[86%] rounded-full" style={{ height: SIZES[id].height / 2, background: "rgb(255 255 255 / 0.16)", boxShadow: "inset 0 0 0 1px rgb(255 255 255 / 0.22)" }} />
+            <span aria-hidden="true" className="block w-[86%] rounded-full" style={{ height: SIZES[id].height / 2, background: "color-mix(in srgb, var(--lb-text) 16%, transparent)", boxShadow: "inset 0 0 0 1px color-mix(in srgb, var(--lb-text) 22%, transparent)" }} />
             <span className="block w-full truncate text-center text-[13px] font-semibold">{t(`size.${id}`)}</span>
             <span className="block text-[11px] tabular-nums lb-muted">{SIZES[id].height}px</span>
           </button>
         ))}
       </div>
-      <div className="lgw-choice mt-5 flex items-center gap-4 rounded-[20px] px-4 py-3.5">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => save((x) => ({ ...x, hideOnFullscreen: !x.hideOnFullscreen }))}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            save((x) => ({ ...x, hideOnFullscreen: !x.hideOnFullscreen }));
+          }
+        }}
+        className="lgw-choice lb-focus mt-5 flex cursor-pointer items-center gap-4 rounded-[20px] px-4 py-3.5"
+      >
         <div className="min-w-0 flex-1">
           <div className="text-[13.5px] font-semibold">{t("setup.fullscreen.label")}</div>
           <div className="mt-0.5 text-[11.5px] lb-muted">{t("setup.fullscreen.hint")}</div>
         </div>
-        <LiquidGlassToggle
-          size={34}
-          label={t("setup.fullscreen.label")}
-          checked={s.hideOnFullscreen}
-          iconOff={<Gamepad2 strokeWidth={2.6} />}
-          iconOn={<Gamepad2 strokeWidth={2.6} />}
-          onChange={(v) => save((x) => ({ ...x, hideOnFullscreen: v }))}
-        />
+        <span onClick={(e) => e.stopPropagation()}>
+          <LiquidGlassToggle
+            size={34}
+            label={t("setup.fullscreen.label")}
+            checked={s.hideOnFullscreen}
+            iconOff={<Gamepad2 strokeWidth={2.6} />}
+            iconOn={<Gamepad2 strokeWidth={2.6} />}
+            onChange={(v) => save((x) => ({ ...x, hideOnFullscreen: v }))}
+          />
+        </span>
       </div>
-      <div className="lgw-choice mt-3 flex items-center gap-4 rounded-[20px] px-4 py-3.5">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => save((x) => ({ ...x, winKeyMenu: !x.winKeyMenu, winKeySearch: !x.winKeyMenu ? false : x.winKeySearch }))}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            save((x) => ({ ...x, winKeyMenu: !x.winKeyMenu, winKeySearch: !x.winKeyMenu ? false : x.winKeySearch }));
+          }
+        }}
+        className="lgw-choice lb-focus mt-3 flex cursor-pointer items-center gap-4 rounded-[20px] px-4 py-3.5"
+      >
         <div className="min-w-0 flex-1">
           <div className="text-[13.5px] font-semibold">{t("settings.winKeyMenu")}</div>
           <div className="mt-0.5 text-[11.5px] lb-muted">{t("settings.winKeyMenuHint")}</div>
         </div>
-        <LiquidGlassToggle
-          size={34}
-          label={t("settings.winKeyMenu")}
-          checked={s.winKeyMenu === true}
-          iconOff={<Menu strokeWidth={2.6} />}
-          iconOn={<Menu strokeWidth={2.6} />}
-          onChange={(v) => save((x) => ({ ...x, winKeyMenu: v, winKeySearch: v ? false : x.winKeySearch }))}
-        />
+        <span onClick={(e) => e.stopPropagation()}>
+          <LiquidGlassToggle
+            size={34}
+            label={t("settings.winKeyMenu")}
+            checked={s.winKeyMenu === true}
+            iconOff={<Menu strokeWidth={2.6} />}
+            iconOn={<Menu strokeWidth={2.6} />}
+            onChange={(v) => save((x) => ({ ...x, winKeyMenu: v, winKeySearch: v ? false : x.winKeySearch }))}
+          />
+        </span>
       </div>
     </>
   );

@@ -26,11 +26,13 @@ function menuWidth(items: MenuItem[], min: number): number {
   return Math.min(window.innerWidth - 16, 340, Math.max(min, Math.round(longest * 6.4) + 62));
 }
 
-function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSProperties; listRef?: React.RefObject<HTMLDivElement | null> }) {
-  const { items, onClose, style, listRef } = props;
+function MenuList(props: { items: MenuItem[]; onClose: () => void; onBack?: () => void; style: CSSProperties; listRef?: React.RefObject<HTMLDivElement | null> }) {
+  const { items, onClose, onBack, style, listRef } = props;
   const [openSub, setOpenSub] = useState<string | null>(null);
   const [subStyle, setSubStyle] = useState<CSSProperties>({});
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const internalRef = useRef<HTMLDivElement | null>(null);
+  const activeListRef = listRef ?? internalRef;
 
   const openSubmenu = (item: MenuItem) => {
     const row = rowRefs.current.get(item.id);
@@ -47,13 +49,52 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
     setOpenSub(item.id);
   };
 
+  useEffect(() => {
+    const first = items.find((i) => !i.disabled);
+    if (first) rowRefs.current.get(first.id)?.focus({ preventScroll: true });
+    // Only focus when this list mounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const enabledButtons = () => items.filter((i) => !i.disabled).map((i) => rowRefs.current.get(i.id)).filter((b): b is HTMLButtonElement => !!b);
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const btns = enabledButtons();
+    if (!btns.length) return;
+    const idx = btns.indexOf(document.activeElement as HTMLButtonElement);
+    const forwardKey = isRtl() ? "ArrowLeft" : "ArrowRight";
+    const backKey = isRtl() ? "ArrowRight" : "ArrowLeft";
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = idx < 0 ? 0 : (idx + (e.key === "ArrowDown" ? 1 : -1) + btns.length) % btns.length;
+      btns[next].focus({ preventScroll: true });
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      e.stopPropagation();
+      btns[e.key === "Home" ? 0 : btns.length - 1].focus({ preventScroll: true });
+    } else if (e.key === forwardKey) {
+      const activeItem = items.find((i) => rowRefs.current.get(i.id) === document.activeElement);
+      if (activeItem?.submenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        openSubmenu(activeItem);
+      }
+    } else if (e.key === backKey && onBack) {
+      e.preventDefault();
+      e.stopPropagation();
+      onBack();
+    }
+  };
+
   return (
     <>
       <div
-        ref={listRef}
+        ref={activeListRef}
         role="menu"
         className="lb-menu lb-pop lb-thin-scroll fixed z-[100] max-h-[calc(100dvh-16px)] overflow-y-auto py-1.5"
         onWheel={(e) => e.stopPropagation()}
+        onKeyDown={onKeyDown}
         style={{ ...style, color: "var(--lb-text)" }}
         onContextMenu={(e) => e.preventDefault()}
       >
@@ -90,7 +131,7 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
               <span className="flex w-4 shrink-0 justify-center">
                 {item.checked ? <Check size={13} /> : item.icon ? <item.icon size={14} className="opacity-80" /> : null}
               </span>
-              <span className="flex-1 truncate" title={item.label}>{item.label}</span>
+              <span className="flex-1 truncate">{item.label}</span>
               {item.submenu && <ChevronRight size={13} className="rtl-flip opacity-60" />}
             </button>
           </div>
@@ -100,6 +141,11 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; style: CSSPro
         <MenuList
           items={items.find((i) => i.id === openSub)?.submenu ?? []}
           onClose={onClose}
+          onBack={() => {
+            const id = openSub;
+            setOpenSub(null);
+            if (id) rowRefs.current.get(id)?.focus({ preventScroll: true });
+          }}
           style={subStyle}
         />
       )}

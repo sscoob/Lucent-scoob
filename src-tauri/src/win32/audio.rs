@@ -493,7 +493,13 @@ fn apply_session_command(bound: Option<&Bound>, command: Command) {
             let _ = reply.send(read_sessions(bound));
         }
         Command::SetAppVolume(pid, v, reply) => {
-            let result = for_app_group(bound, pid, |s| unsafe { s.SetMasterVolume(v as f32 / 100.0, &LUCENT_CONTEXT) });
+            let result = for_app_group(bound, pid, |s| unsafe {
+                s.SetMasterVolume(v as f32 / 100.0, &LUCENT_CONTEXT)?;
+                if v > 0 && s.GetMute().map(|m| m.as_bool()).unwrap_or(false) {
+                    s.SetMute(false, &LUCENT_CONTEXT)?;
+                }
+                Ok(())
+            });
             let _ = reply.send(result.and_then(|_| read_sessions(bound)));
         }
         Command::SetAppMute(pid, m, reply) => {

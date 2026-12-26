@@ -622,7 +622,12 @@ pub fn seek(position_ms: i64) -> Result<(), String> {
         .TryChangePlaybackPositionAsync(start + position_ms.max(0) * 10_000)
         .and_then(|op| op.join())
         .map_err(|e| e.to_string())?;
-    if accepted { Ok(()) } else { Err("the media app does not support seeking".into()) }
+    if accepted {
+        wake();
+        Ok(())
+    } else {
+        Err("the media app does not support seeking".into())
+    }
 }
 
 fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: MediaCommand) -> Result<(), String> {
@@ -663,7 +668,24 @@ fn execute(manager: &GlobalSystemMediaTransportControlsSessionManager, command: 
         .unwrap_or(false);
 
     if !is_liner {
-        return if accepted { Ok(()) } else { Err("the media app rejected the command".into()) };
+        if accepted {
+            return Ok(());
+        }
+        // Some players (Chromium / Electron) report Play & Pause separately while rejecting TogglePlayPause.
+        if matches!(command, MediaCommand::TogglePlayPause) {
+            let playing = session
+                .GetPlaybackInfo()
+                .and_then(|i| i.PlaybackStatus())
+                .map(|s| s == PlaybackStatus::Playing)
+                .unwrap_or(false);
+            let fallback = if playing { session.TryPauseAsync() } else { session.TryPlayAsync() }
+                .and_then(|op| op.join())
+                .unwrap_or(false);
+            if fallback {
+                return Ok(());
+            }
+        }
+        return Err("the media app rejected the command".into());
     }
 
     let mut after = before.clone();
@@ -704,22 +726,34 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
+    let mut follow_up_wake: Option<Instant> = None;
     loop {
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
         }
         let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
-        let timeout = if hidden { Duration::from_secs(5) } else { Duration::from_secs(1) };
+        let base_timeout = if hidden { Duration::from_secs(5) } else { Duration::from_secs(1) };
+        let timeout = match follow_up_wake {
+            Some(at) => at.saturating_duration_since(Instant::now()).min(base_timeout),
+            None => base_timeout,
+        };
         match rx.recv_timeout(timeout) {
             Ok(WorkerMsg::Command(request)) => {
                 let result = match &manager {
                     Some(m) => execute(m, request.command),
                     None => Err("media service unavailable".into()),
                 };
+                if result.is_ok() {
+                    follow_up_wake = Some(Instant::now() + Duration::from_millis(160));
+                }
                 let _ = request.reply.send(result);
             }
             Ok(WorkerMsg::Wake) => {}
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if follow_up_wake.is_some_and(|at| Instant::now() >= at) {
+                    follow_up_wake = None;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();

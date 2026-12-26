@@ -16,6 +16,39 @@ import type { BrightnessDisplay, WidgetProps } from "../types/lucent";
 const SAMPLE: BrightnessDisplay[] = [{ id: "internal", name: "", internal: true, percent: 70 }];
 const WHEEL_STEP = 5;
 
+function BrightnessSlider(props: { value: number; label: string; onChange: (v: number) => void; onStep: (delta: number) => void }) {
+  const { value, label, onChange, onStep } = props;
+  const ref = useRef<HTMLInputElement | null>(null);
+  const stepRef = useRef(onStep);
+  stepRef.current = onStep;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0 || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      stepRef.current(e.deltaY < 0 ? WHEEL_STEP : -WHEEL_STEP);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+  return (
+    <input
+      ref={ref}
+      type="range"
+      min={0}
+      max={100}
+      value={value}
+      data-testid="brightness-slider"
+      aria-label={label}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="lb-range w-full"
+      style={{ backgroundSize: value + "% 4px" }}
+    />
+  );
+}
+
 /** One write in flight per display; the newest requested value is sent next. */
 function useCoalescedWriter(onResult: (d: BrightnessDisplay) => void, onError: (e: string) => void) {
   const state = useRef(new Map<string, { busy: boolean; next: number | null }>());
@@ -175,19 +208,11 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
                 <span className="truncate font-medium" title={d.name || label(d, i)}>{label(d, i)}</span>
                 <span className="lb-percent">{formatPercent(d.percent)}</span>
               </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
+              <BrightnessSlider
                 value={d.percent}
-                data-testid="brightness-slider"
-                aria-label={label(d, i)}
-                onChange={(e) => setOne(d.id, Number(e.target.value))}
-                onWheel={(e) => {
-                  if (e.deltaY) setOne(d.id, (latest.current?.find((x) => x.id === d.id)?.percent ?? d.percent) - Math.sign(e.deltaY) * WHEEL_STEP);
-                }}
-                className="lb-range w-full"
-                style={{ backgroundSize: d.percent + "% 4px" }}
+                label={label(d, i)}
+                onChange={(v) => setOne(d.id, v)}
+                onStep={(delta) => setOne(d.id, (latest.current?.find((x) => x.id === d.id)?.percent ?? d.percent) + delta)}
               />
             </div>
           ))}

@@ -463,13 +463,15 @@ pub fn snap_to_cursor(app: &AppHandle) -> Option<DockEdge> {
     let monitor = app.monitor_from_point(cursor.x, cursor.y).ok().flatten()?;
     let rect = MonitorRect { x: monitor.position().x, y: monitor.position().y, width: monitor.size().width, height: monitor.size().height };
     let edge = edge_for_cursor(cursor.y, rect);
-    {
+    let saved_settings = {
         let state = app.state::<AppState>();
         let mut settings = state.settings.write();
         settings.position = edge.as_str().to_string();
         settings.monitor = monitor.name().cloned();
         let _ = settings.save(&state.db);
-    }
+        settings.clone()
+    };
+    let _ = app.emit("settings:changed", &saved_settings);
     relayout_and_broadcast(app);
     Some(edge)
 }
@@ -834,10 +836,12 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
     // A flyout / menu just opened: give it the whole window now, not on the next hit-test tick (up to 100 ms of
     // a clipped card).
     let mut unshape = 0;
+    let mut wake_auto = false;
     {
         let mut map = HIT_REGIONS.lock();
         match map.get_mut(&label) {
             Some(entry) => {
+                let was_held = entry.hold || entry.capture_all;
                 entry.rects = rects;
                 entry.capture_all = capture_all;
                 entry.css_width = css_width;
@@ -846,6 +850,9 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
                     entry.hwnd = hwnd;
                 }
                 if hold || capture_all {
+                    if !was_held {
+                        wake_auto = true;
+                    }
                     entry.held_at = Some(Instant::now());
                     if entry.shape.is_some_and(|s| s.is_some()) {
                         entry.shape = Some(None);
@@ -855,6 +862,7 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
             }
             None => {
                 let held_at = (hold || capture_all).then(Instant::now);
+                wake_auto = hold || capture_all;
                 map.insert(label, HitEntry { hwnd, rects, capture_all, css_width, hold, interactive: None, held_at, shape: None });
             }
         }
@@ -862,6 +870,9 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
     HIT_DIRTY.store(true, Ordering::Release);
     if unshape != 0 {
         set_window_shape(HWND(unshape as *mut core::ffi::c_void), None);
+    }
+    if wake_auto {
+        notify_foreground_changed();
     }
 }
 
@@ -1787,7 +1798,8 @@ fn any_mouse_button_down() -> bool {
 /// rects, no mouse button is down and none of our windows is in front (a focused text field holds legitimately).
 fn hold_is_idle(label: &str, hwnd: HWND) -> bool {
     let (rects, held) = hit_state_of(label);
-    if !held || rects.is_empty() {
+    let capture = HIT_REGIONS.lock().get(label).is_some_and(|e| e.capture_all);
+    if !held || (rects.is_empty() && !capture) {
         return false;
     }
     let mut cursor = POINT::default();
@@ -1798,7 +1810,6 @@ fn hold_is_idle(label: &str, hwnd: HWND) -> bool {
     let margin = (AUTO_HIDE_MARGIN * scale).round() as i32;
     // A whole-window capture (drag, menu) is never legitimate with the pointer away and no button down, focus or
     // not: a click in the dead zone it makes (~half a 1080p screen, #35) focuses the dock, which used to disarm this.
-    let capture = HIT_REGIONS.lock().get(label).is_some_and(|e| e.capture_all);
     !near_any(cursor, &rects, margin)
         && !any_mouse_button_down()
         && (capture || !foreground_info(unsafe { GetForegroundWindow() }).is_some_and(|f| f.own_process))
@@ -1876,10 +1887,57 @@ fn sample_extra(window: &WebviewWindow, edge: DockEdge) -> Option<(AutoHideSampl
     Some((sample, near))
 }
 
+/// Force-reveal signals set by Win-key / Alt+Space summon so auto-hide transitions straight to `Shown`
+/// on the very next watcher wake (instead of waiting up to 100 ms while a popover opens off-screen).
+static FORCE_REVEAL_MAIN: AtomicBool = AtomicBool::new(false);
+static FORCE_REVEAL_EXTRA: Lazy<Mutex<std::collections::HashSet<String>>> = Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Immediately reveal an auto-hidden dock before summoning Start menu or Search so the dock slides in
+/// simultaneously, CSS animations are unpaused, and `SetForegroundWindow` targets a visible window.
+pub fn reveal_for_summon(app: &AppHandle, label: &str) {
+    if label == "dock" {
+        if MAIN_FULLSCREEN.load(Ordering::SeqCst) {
+            return;
+        }
+        FORCE_REVEAL_MAIN.store(true, Ordering::SeqCst);
+        if let Some(dock) = app.get_webview_window("dock") {
+            show_no_activate(&dock);
+        }
+        graphics::set_paused(false);
+        if MAIN_AUTO_HIDDEN.load(Ordering::SeqCst) {
+            emit_hidden(app, false, false);
+        }
+    } else {
+        FORCE_REVEAL_EXTRA.lock().insert(label.to_string());
+        if let Some(win) = app.get_webview_window(label) {
+            show_no_activate(&win);
+        }
+        graphics::dxgi_capture::extra_tucked(label, false);
+        let _ = app.emit("dock:autohide-extra", (label.to_string(), false));
+    }
+    notify_foreground_changed();
+}
+
+/// Return keyboard focus to the last non-Lucent window (e.g. after closing Start or Search via Esc / Win).
+pub fn restore_last_foreground() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible, SetForegroundWindow};
+    let raw = super::sentinel::last_external_foreground();
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 /// Alt+Space (`searchHotkey`): the dock on the cursor's monitor takes the keyboard and opens search there, its Search
 /// widget or the floating search above the bar (`search:summon` names the dock). Nothing over a fullscreen app.
 /// Off the sentinel thread: reading a window handle waits on the main thread.
 pub fn summon_search(app: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let mut cursor = POINT::default();
     let _ = unsafe { GetCursorPos(&mut cursor) };
     let docks: Vec<(String, HWND)> = app
@@ -1893,9 +1951,14 @@ pub fn summon_search(app: &AppHandle) {
         .find(|(_, hwnd)| monitor_rect_of(*hwnd).is_some_and(|m| contains(&m, cursor)))
         .or_else(|| docks.iter().find(|(label, _)| label == "dock"));
     let Some((label, hwnd)) = target else { return };
-    if label == "dock" && MAIN_FULLSCREEN.load(Ordering::SeqCst) {
+    if label == "dock" {
+        if MAIN_FULLSCREEN.load(Ordering::SeqCst) {
+            return;
+        }
+    } else if !unsafe { IsWindowVisible(*hwnd) }.as_bool() {
         return;
     }
+    reveal_for_summon(app, label);
     super::win_key::take_foreground(*hwnd);
     let _ = app.emit("search:summon", label.clone());
 }
@@ -1903,7 +1966,7 @@ pub fn summon_search(app: &AppHandle) {
 /// Put the dock on another monitor (same edge) and remember it, like a drag-snap does. A move already asked
 /// for (the window has not landed yet) is not asked again on every tick.
 fn move_dock_to(app: &AppHandle, monitor_name: String) {
-    {
+    let saved = {
         let state = app.state::<AppState>();
         let mut settings = state.settings.write();
         if settings.monitor.as_deref() == Some(monitor_name.as_str()) {
@@ -1911,7 +1974,9 @@ fn move_dock_to(app: &AppHandle, monitor_name: String) {
         }
         settings.monitor = Some(monitor_name);
         let _ = settings.save(&state.db);
-    }
+        settings.clone()
+    };
+    let _ = app.emit("settings:changed", &saved);
     relayout_and_broadcast(app);
 }
 
@@ -2137,7 +2202,7 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                                 move_dock_to(&app, name);
                             }
                             // A genie keeps a shown dock up but never reveals a hidden one (it woke every screen's dock).
-                            s.hold |= genie && !auto.is_hidden();
+                            s.hold |= (genie && !auto.is_hidden()) || FORCE_REVEAL_MAIN.swap(false, Ordering::SeqCst);
                             s
                         });
                         match sample.and_then(|s| auto.step(auto_on, s, Instant::now())) {
@@ -2166,7 +2231,8 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             let machine = extra_auto.entry(label.clone()).or_default();
                             let sample = if auto_on { sample_extra(window, edge) } else { Some((AutoHideSample::default(), true)) };
                             let Some((mut s, near)) = sample else { continue };
-                            s.hold |= genie && !machine.is_hidden();
+                            let force_extra = FORCE_REVEAL_EXTRA.lock().remove(&label);
+                            s.hold |= (genie && !machine.is_hidden()) || force_extra;
                             if near || matches!(machine.phase, AutoHidePhase::Leaving(_)) {
                                 auto_poll = AUTO_HIDE_POLL;
                             }

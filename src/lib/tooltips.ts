@@ -48,10 +48,26 @@ export function installTooltips(): () => void {
     current = null;
     tip.hidden = true;
   };
+  const shouldSkip = (el: HTMLElement): boolean => {
+    // Dock icons already show their name in the magnifier's label.
+    if (el.closest("[data-mag]")) return true;
+    // Active popover trigger: never float a tooltip over an open menu/flyout.
+    if (el.getAttribute("aria-expanded") === "true") return true;
+    // Don't show dock-bar tooltips behind an open popover.
+    if (el.closest(".lb-pill") && document.querySelector(".lb-pop:not([inert])")) return true;
+    // Inside popovers & context menus, skip redundant tooltips on elements that already display
+    // their full non-truncated text (keep tooltips for icon-only buttons and truncated labels).
+    if (el.closest('.lb-pop, [role="menu"]')) {
+      const text = el.textContent?.trim() ?? "";
+      if (text && el.scrollWidth <= el.clientWidth + 1 && (el.dataset.tip === text || el.matches(".lb-row"))) return true;
+    }
+    return false;
+  };
   const show = (el: HTMLElement) => {
-    // Gone, or the dock slid away meanwhile.
-    if (!el.isConnected || document.documentElement.dataset.hidden === "true") return;
+    // Gone, hidden, or suppressed while an overlay opened meanwhile.
+    if (!el.isConnected || document.documentElement.dataset.hidden === "true" || shouldSkip(el)) return;
     tip.textContent = el.dataset.tip ?? "";
+    if (!tip.textContent) return;
     tip.hidden = false;
     const r = el.getBoundingClientRect();
     const t = tip.getBoundingClientRect();
@@ -64,8 +80,7 @@ export function installTooltips(): () => void {
     const el = (e.target as Element | null)?.closest?.<HTMLElement>("[data-tip]") ?? null;
     if (el === current) return;
     hide();
-    // Dock icons already show their name in the magnifier's label.
-    if (!el || el.closest("[data-mag]")) return;
+    if (!el || shouldSkip(el)) return;
     current = el;
     timer = window.setTimeout(() => show(el), DELAY_MS);
   };

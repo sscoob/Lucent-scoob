@@ -15,6 +15,7 @@ import { useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { clamp, formatClock } from "../lib/format";
 import { broadcast, errorMessage, ipc, subscribe } from "../lib/ipc";
+import { pushDragCapture } from "../lib/hitRegions";
 import { POSITION_KEY, isMiniPlayerDetached, useDetached } from "../lib/miniPlayer";
 import { useAmbientColors } from "../lib/useAmbient";
 import { useMedia, usePreview } from "../lib/hooks";
@@ -230,6 +231,8 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
   }, [held]);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
+  const releaseCapture = useRef<(() => void) | null>(null);
+  useEffect(() => () => releaseCapture.current?.(), []);
 
   const currentPos = (now = Date.now()) => {
     const holding = held && held.reportedAt === media.positionAt && now - held.at < 2500;
@@ -293,6 +296,11 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         if (preview || e.button !== 0) return;
         e.stopPropagation();
         e.currentTarget.setPointerCapture(e.pointerId);
+        releaseCapture.current?.();
+        releaseCapture.current = pushDragCapture(() => {
+          releaseCapture.current = null;
+          setDrag(null);
+        });
         setDrag(at(e));
       }}
       onPointerMove={(e) => {
@@ -300,9 +308,18 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         else setHover(at(e));
       }}
       onPointerLeave={() => setHover(null)}
-      onLostPointerCapture={() => { setDrag(null); setHover(null); }}
+      onLostPointerCapture={() => {
+        releaseCapture.current?.();
+        releaseCapture.current = null;
+        setDrag(null);
+        setHover(null);
+      }}
       onPointerUp={(e) => {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) seek(at(e));
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          seek(at(e));
+          releaseCapture.current?.();
+          releaseCapture.current = null;
+        }
       }}
       onKeyDown={(e) => {
         if (e.key === "Home" || e.key === "End") {
@@ -433,6 +450,9 @@ export function MediaController({ span }: WidgetProps) {
   const artOpensLiner = !preview && idle;
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (idle) setOpen(false);
+  }, [idle]);
   const toggle = preview ? undefined : () => setOpen((o) => !o);
   const [detached, setDetached] = useDetached();
   const detach = () => {
@@ -567,7 +587,9 @@ export function MediaController({ span }: WidgetProps) {
     </div>
   );
 
-  const seekBar = span !== "1x1" && media.canSeek && media.durationMs > 0 && <SeekBar key={media.sourceApp + media.title} media={media} onError={setError} />;
+  const canSeekBar = media.canSeek && media.durationMs > 0;
+  const seekBar = span !== "1x1" && canSeekBar && <SeekBar key={media.sourceApp + media.title} media={media} onError={setError} />;
+  const flyoutSeekBar = canSeekBar && <SeekBar key={`flyout-${media.sourceApp}-${media.title}`} media={media} onError={setError} />;
   // The seek bar runs along the card's bottom edge: lift the centred title / artist off it (#15, compact sizes).
   const aboveSeek = seekBar ? " pb-[5px]" : "";
   const title = error ?? `${media.title} · ${secondLine} · ${state}\n${t("media.wheelHint")}`;
@@ -578,7 +600,7 @@ export function MediaController({ span }: WidgetProps) {
         {media.thumbnail ? <img src={media.thumbnail} alt="" className="h-full w-full object-cover" draggable={false} /> : <Music size={48} className="lb-muted" />}
       </div>
       <div className="truncate font-semibold" title={media.title}>{media.title}</div>
-      {seekBar && <div className="lb-player-seek relative h-5">{seekBar}</div>}
+      {flyoutSeekBar && <div className="lb-player-seek relative h-5">{flyoutSeekBar}</div>}
       <div className="mb-3 truncate lb-muted" style={{ fontSize: "var(--lb-small)" }}>{secondLine}</div>
       <div dir="ltr" className="flex items-center justify-center gap-4">
         <button className="lb-icon-btn lb-focus h-9 w-9" disabled={!media.canPrevious} onClick={() => run("previous")} aria-label={t("common.previous")}>

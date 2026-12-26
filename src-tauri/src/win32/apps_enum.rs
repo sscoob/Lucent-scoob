@@ -249,6 +249,23 @@ fn resolve_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
     state.1
 }
 
+/// Real owning PID of a top-level window, resolving `ApplicationFrameHost.exe` to its hosted UWP
+/// app process so task actions never target the shared frame host.
+pub fn resolve_window_pid(hwnd: HWND) -> u32 {
+    let pid = window_pid(hwnd);
+    if pid == 0 {
+        return 0;
+    }
+    let is_host = process_image_path(pid)
+        .and_then(|p| Path::new(&p).file_name()?.to_str().map(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe")))
+        .unwrap_or(false);
+    if is_host {
+        resolve_uwp_pid(hwnd, pid).unwrap_or(pid)
+    } else {
+        pid
+    }
+}
+
 /// Application User Model ID of a packaged process (None for classic desktop apps). Windows 8+.
 #[cfg(test)]
 fn process_aumid(pid: u32) -> Option<String> {

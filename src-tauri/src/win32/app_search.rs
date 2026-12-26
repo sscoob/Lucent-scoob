@@ -506,9 +506,10 @@ fn watch_loop() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        FOLDERID_CommonPrograms, FOLDERID_Programs, SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM,
-        SHCNE_RMDIR, SHCNE_UPDATEDIR, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_SOURCE, SHCNRF_ShellLevel, SHChangeNotifyEntry,
-        SHChangeNotifyRegister, SHGetKnownFolderIDList,
+        FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop, SHCNE_CREATE, SHCNE_DELETE,
+        SHCNE_MKDIR, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNE_RMDIR, SHCNE_UPDATEDIR, SHCNRF_InterruptLevel,
+        SHCNRF_NewDelivery, SHCNRF_SOURCE, SHCNRF_ShellLevel, SHChangeNotifyEntry, SHChangeNotifyRegister,
+        SHGetKnownFolderIDList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
@@ -541,11 +542,17 @@ fn watch_loop() {
             }
         };
         // The PIDLs stay allocated for the life of the process: the registration refers to them.
-        let entries: Vec<SHChangeNotifyEntry> = [&FOLDERID_AppsFolder, &FOLDERID_Programs, &FOLDERID_CommonPrograms]
+        let mut entries: Vec<SHChangeNotifyEntry> = [&FOLDERID_AppsFolder, &FOLDERID_Programs, &FOLDERID_CommonPrograms]
             .into_iter()
             .filter_map(|id| SHGetKnownFolderIDList(id, KF_FLAG_DEFAULT.0 as u32, None).ok())
             .map(|pidl| SHChangeNotifyEntry { pidl, fRecursive: true.into() })
             .collect();
+        entries.extend(
+            [&FOLDERID_Desktop, &FOLDERID_PublicDesktop]
+                .into_iter()
+                .filter_map(|id| SHGetKnownFolderIDList(id, KF_FLAG_DEFAULT.0 as u32, None).ok())
+                .map(|pidl| SHChangeNotifyEntry { pidl, fRecursive: false.into() }),
+        );
         let events = SHCNE_CREATE.0 | SHCNE_DELETE.0 | SHCNE_RENAMEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_MKDIR.0 | SHCNE_RMDIR.0 | SHCNE_RENAMEFOLDER.0;
         let sources = SHCNRF_SOURCE(SHCNRF_ShellLevel.0 | SHCNRF_InterruptLevel.0 | SHCNRF_NewDelivery.0);
         if SHChangeNotifyRegister(hwnd, sources, events as i32, WM_APPS_CHANGED, entries.len() as i32, entries.as_ptr()) == 0 {

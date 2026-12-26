@@ -114,7 +114,18 @@ export function ClipboardWidget({ span, preview }: WidgetProps) {
   const paste = (id: number) => {
     setOpen(false);
     setError(null);
-    ipc.clipboardPaste(id).catch((e) => setError(errorMessage(e)));
+    ipc
+      .clipboardPaste(id)
+      .then((outcome) => {
+        if (outcome === "copied") {
+          void ipc.pushToast({ id: "clipboard-copied", kind: "system", title: t("palette.copied"), subtitle: t("widget.clipboard.name") });
+        }
+      })
+      .catch((e) => {
+        const msg = errorMessage(e);
+        setError(msg);
+        void ipc.pushToast({ id: "clipboard-err", kind: "system", title: t("widget.clipboard.name"), subtitle: msg });
+      });
   };
 
   const row = (item: ClipItem) => (

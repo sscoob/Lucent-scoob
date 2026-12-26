@@ -8,7 +8,7 @@ use serde::Serialize;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsHungAppWindow, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND};
+use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::recent::RecentItem;
@@ -43,10 +43,11 @@ pub struct HungApp {
     pub icon_key: String,
 }
 
-/// Executables never ended from Lucent (the shell itself: ending it would take the desktop with it).
+/// Executables never ended from Lucent (the shell itself and the shared UWP frame host: ending
+/// them would take the desktop or every UWP app with them).
 fn protected(exe: Option<&str>) -> bool {
     exe.and_then(|e| std::path::Path::new(e).file_name()?.to_str().map(str::to_ascii_lowercase))
-        .is_some_and(|n| matches!(n.as_str(), "explorer.exe" | "dwm.exe" | "winlogon.exe" | "csrss.exe" | "lucent.exe"))
+        .is_some_and(|n| matches!(n.as_str(), "explorer.exe" | "dwm.exe" | "winlogon.exe" | "csrss.exe" | "lucent.exe" | "applicationframehost.exe"))
 }
 
 /// Dock apps with a window Windows reports as not responding (IsHungAppWindow: no message pumped for 5 s).
@@ -61,9 +62,12 @@ pub fn hung_apps() -> Vec<HungApp> {
             if !unsafe { IsHungAppWindow(h).as_bool() } {
                 continue;
             }
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            if pid != 0 && pid != std::process::id() && !out.iter().any(|a| a.pid == pid) {
+            let pid = apps_enum::resolve_window_pid(h);
+            if pid != 0
+                && pid != std::process::id()
+                && !protected(apps_enum::process_image_path(pid).as_deref())
+                && !out.iter().any(|a| a.pid == pid)
+            {
                 out.push(HungApp { pid, name: app.name.clone(), title: w.title.clone(), icon_key: app.icon_key.clone() });
             }
         }
@@ -88,8 +92,7 @@ pub fn end_app(hwnds: &[i64]) -> Result<(), String> {
         if !window_previews::listed(hwnd) {
             return Err("window is not an open app window".into());
         }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd_of(hwnd), Some(&mut pid)) };
+        let pid = apps_enum::resolve_window_pid(hwnd_of(hwnd));
         if pid == 0 || pid == std::process::id() || protected(apps_enum::process_image_path(pid).as_deref()) {
             return Err("this app cannot be ended from Lucent".into());
         }

@@ -42,8 +42,8 @@ export { useRadios, type RadioKey } from "../lib/radios";
 
 // ---------------------------------------------------------------- quick toggles
 
-function TogglePill(props: { icon: LucideIcon; label: string; on: boolean | null; busy: boolean; onClick: () => void; showLabel: boolean; title?: string; expanded?: boolean }) {
-  const { icon: Icon, label, on, busy, onClick, showLabel } = props;
+function TogglePill(props: { icon: LucideIcon; label: string; on: boolean | null; busy: boolean; onClick: () => void; showLabel: boolean; title?: string; expanded?: boolean; allowUnavailableClick?: boolean }) {
+  const { icon: Icon, label, on, busy, onClick, showLabel, allowUnavailableClick } = props;
   const { t } = useI18n();
   const unavailable = on === null;
   const title = props.title ?? (unavailable ? t("toggle.unavailable", { label }) : on ? t("toggle.on", { label }) : t("toggle.off", { label }));
@@ -53,7 +53,7 @@ function TogglePill(props: { icon: LucideIcon; label: string; on: boolean | null
       title={title}
       aria-label={title}
       aria-expanded={props.expanded}
-      disabled={unavailable || busy}
+      disabled={(unavailable && !allowUnavailableClick) || busy}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
@@ -111,11 +111,12 @@ export function QuickTogglesWidget({ span }: WidgetProps) {
         title={network.title}
         on={isEthernet ? true : state("wifi")}
         busy={isEthernet ? false : busy === "wifi"}
-        onClick={() => (isEthernet ? !preview && openPage("ms-settings:network-ethernet") : show("wifi"))}
+        allowUnavailableClick
+        onClick={() => (isEthernet && state("wifi") === null ? !preview && openPage("ms-settings:network-ethernet") : show("wifi"))}
         showLabel={showLabel}
-        expanded={isEthernet ? undefined : open && panel === "wifi"}
+        expanded={isEthernet && state("wifi") === null ? undefined : open && panel === "wifi"}
       />
-      <TogglePill icon={Bluetooth} label={t("toggle.bluetooth")} on={state("bluetooth")} busy={busy === "bluetooth"} onClick={() => show("bluetooth")} showLabel={showLabel} expanded={open && panel === "bluetooth"} />
+      <TogglePill icon={Bluetooth} label={t("toggle.bluetooth")} on={state("bluetooth")} busy={busy === "bluetooth"} allowUnavailableClick onClick={() => show("bluetooth")} showLabel={showLabel} expanded={open && panel === "bluetooth"} />
       <TogglePill icon={RadioTower} label={t("toggle.hotspot")} on={state("hotspot")} busy={busy === "hotspot"} onClick={() => void toggle("hotspot")} showLabel={showLabel} />
       <TogglePill
         icon={Moon}
@@ -459,7 +460,7 @@ function HardwareMetricWidget(props: WidgetProps & { metric: keyof typeof METRIC
 
   return (
     <>
-    <WidgetCard span={span} cardRef={cardRef} onClick={toggle} className={toggle ? "cursor-pointer" : ""} title={network ? `${label} · ${network.text}` : label} fit="value">
+    <WidgetCard span={span} cardRef={cardRef} onClick={toggle} className={toggle ? "cursor-pointer" : ""} title={network ? `${label} · ${network.text}` : label} fit={metric === "storage" ? undefined : "value"}>
       <div className={`flex min-w-0 items-center gap-2 ${span === "1x1" ? "" : "w-full"}`}>
         <Icon size={16} className="shrink-0" style={{ color: last?.networkType === "disconnected" && network ? "var(--lb-red)" : spec.color }} />
         <div className="min-w-0 leading-tight">
@@ -556,7 +557,7 @@ function TopAppsWidget({ span, kind }: WidgetProps & { kind: "cpu" | "ram" }) {
             </div>
           )}
           {shown[2] && (
-            <div className="flex min-w-0 max-w-[40%] flex-col border-0 border-l border-solid ps-2 leading-tight lb-muted" style={{ borderColor: "rgb(255 255 255 / 0.12)", fontSize: "var(--lb-small)" }}>
+            <div className="flex min-w-0 max-w-[40%] flex-col border-0 border-s border-solid ps-2 leading-tight lb-muted" style={{ borderColor: "var(--lb-track)", fontSize: "var(--lb-small)" }}>
               <span className="truncate">{shown[2].name}</span>
               <span className="tabular-nums">{shown[2].value}</span>
             </div>

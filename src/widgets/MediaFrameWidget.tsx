@@ -11,6 +11,7 @@ import { Popover } from "../components/ui";
 import { useHub } from "../engine/DataHub";
 import { useI18n, type TranslationKey } from "../i18n";
 import { errorMessage, ipc } from "../lib/ipc";
+import { pushDragCapture } from "../lib/hitRegions";
 import type { WidgetProps } from "../types/lucent";
 import { isRtl } from "../lib/rtl";
 
@@ -164,6 +165,7 @@ export function MediaFrameWidget({ instance, preview }: WidgetProps) {
     const [length, thickness] = vertical ? [height, width] : [width, height];
     const start = vertical ? e.clientY : e.clientX;
     let next = length / thickness;
+    let finished = false;
     const move = (ev: PointerEvent) => {
       // The handle sits on the end edge: in RTL that is the left one, so dragging left grows the tile.
       const delta = (vertical ? ev.clientY : ev.clientX) - start;
@@ -171,12 +173,16 @@ export function MediaFrameWidget({ instance, preview }: WidgetProps) {
       setLiveRatio(next);
     };
     const up = () => {
+      if (finished) return;
+      finished = true;
+      release();
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", up);
       handle.removeEventListener("pointercancel", up);
       save({ ...config, ratio: Math.round(next * 100) / 100 });
       setLiveRatio(null);
     };
+    const release = pushDragCapture(up);
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", up);
     handle.addEventListener("pointercancel", up);

@@ -59,7 +59,7 @@ function TrayGlyph({ icon, size }: { icon: TrayIcon; size: number }) {
   return icon.iconPng ? (
     <img src={icon.iconPng} alt="" draggable={false} style={{ width: size, height: size }} />
   ) : (
-    <AppWindow size={size - 2} color="rgba(255, 255, 255, 0.72)" />
+    <AppWindow size={size - 2} className="lb-muted" />
   );
 }
 
@@ -391,7 +391,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
               ))}
             </div>
           ) : (
-            <div className="py-1 text-center" style={{ fontSize: "var(--lb-small)", color: "rgba(255, 255, 255, 0.6)" }}>
+            <div className="py-1 text-center lb-muted" style={{ fontSize: "var(--lb-small)" }}>
               {loaded ? t("tray.none") : t("tray.loading")}
             </div>
           )}
@@ -405,7 +405,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
         </div>
         {usb.drives && usb.drives.length > 0 && (
           <div data-testid="tray-usb" className="mt-3">
-            <div className="mb-1.5 text-[11px] font-semibold" style={{ color: "rgba(255, 255, 255, 0.6)" }}>{t("widget.usb.name")}</div>
+            <div className="mb-1.5 text-[11px] font-semibold lb-muted">{t("widget.usb.name")}</div>
             {usb.error && <div className="mb-1.5 text-[11.5px]" style={{ color: "var(--lb-red)" }}>{usb.error}</div>}
             <UsbDriveRows drives={usb.drives} busy={usb.busy} onEject={usb.eject} />
           </div>

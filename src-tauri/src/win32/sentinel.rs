@@ -168,6 +168,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(1)
         }
         WM_DISPLAYCHANGE => {
+            super::brightness::clear_cache();
             super::window_manager::notify_display_change();
             LRESULT(0)
         }

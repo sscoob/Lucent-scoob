@@ -196,7 +196,7 @@ function AppVolumeRow({ app, onChanged, onError }: { app: AppAudio; onChanged: (
   };
 
   const name = app.isSystem ? t("volume.systemSounds") : app.name;
-  const shownLevel = app.muted ? 0 : level;
+  const shownLevel = app.muted && pending === null ? 0 : level;
   return (
     <div data-testid="app-volume-row" className="flex items-center gap-2 px-1 py-1">
       <span className="flex h-7 w-7 shrink-0 items-center justify-center" style={{ opacity: app.active ? 1 : 0.65 }}>
@@ -280,6 +280,7 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
 
   const stepMaster = (step: number) => {
     if (preview || !state.available || !step) return;
+    if (state.muted && step < 0) return;
     queued.current += step;
     setPending((p) => Math.min(100, Math.max(0, (p ?? state.volume) + step)));
     flush();

@@ -30,6 +30,22 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// Dedicated OS thread for multi-second or modal blocking calls (file dialogs, 6-12 s wireless
+/// scans/connects, interactive Bluetooth pairing) so they never consume Tokio blocking pool slots.
+async fn dedicated_blocking<T: Send + 'static>(
+    name: &'static str,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "background operation ended unexpectedly".to_string())?
+}
+
 // ---------------------------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------------------------
@@ -44,6 +60,9 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
     settings.cap_custom_css();
     let previous = state.settings.read().clone();
+    if previous.launch_at_login != settings.launch_at_login {
+        crate::win32::set_launch_at_login(settings.launch_at_login)?;
+    }
     settings.save(&state.db)?;
     *state.settings.write() = settings.clone();
     audio::refresh_music();
@@ -64,9 +83,6 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     }
     if previous.search_hotkey != settings.search_hotkey {
         crate::win32::sentinel::set_search_hotkey(settings.search_hotkey);
-    }
-    if previous.launch_at_login != settings.launch_at_login {
-        crate::win32::set_launch_at_login(settings.launch_at_login)?;
     }
     if previous.theme != settings.theme {
         crate::app_icon::apply(&app);
@@ -111,6 +127,12 @@ pub fn get_dock_layout(app: AppHandle) -> Result<DockLayout, String> {
 #[tauri::command]
 pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: bool, hold: bool, css_width: f64) {
     window_manager::set_hit_regions(window, rects, capture_all, hold, css_width);
+}
+
+/// Give focus back to the app that was active before the Start menu / search palette opened.
+#[tauri::command]
+pub fn restore_last_foreground() {
+    window_manager::restore_last_foreground();
 }
 
 /// "off" | "on" | "taken": whether Alt+Space is Lucent's (`searchHotkey`), or another program holds it.
@@ -340,7 +362,7 @@ pub async fn pin_paths(state: State<'_, AppState>, paths: Vec<String>) -> Result
 /// Windows' open dialog for .exe / .lnk files; `None` when cancelled.
 #[tauri::command]
 pub async fn pick_program() -> Result<Option<String>, String> {
-    blocking(crate::win32::file_drag::pick_program).await
+    dedicated_blocking("lucent-pick-program", crate::win32::file_drag::pick_program).await
 }
 
 /// Starts a Windows file drag of one Shelf item (only a path that is on the shelf).
@@ -648,12 +670,22 @@ pub fn get_screen_time(state: State<'_, AppState>, day: Option<String>) -> Resul
 
 #[tauri::command]
 pub async fn set_radio(kind: String, on: bool) -> Result<(), String> {
-    blocking(move || telemetry::set_radio(&kind, on)).await
+    blocking(move || {
+        telemetry::set_radio(&kind, on)?;
+        telemetry::mark_radios_dirty();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn set_hotspot(on: bool) -> Result<(), String> {
-    blocking(move || telemetry::set_hotspot(on)).await
+    blocking(move || {
+        telemetry::set_hotspot(on)?;
+        telemetry::mark_radios_dirty();
+        Ok(())
+    })
+    .await
 }
 
 /// Windows-button power section ("lock" | "sleep" | "restart" | "shutdown"). The menu confirms
@@ -1077,16 +1109,22 @@ mod tests {
 
 /// Starts the listener on first use (a Clipboard widget mounted).
 #[tauri::command]
-pub fn clipboard_list(app: AppHandle) -> Result<Vec<clipboard::ClipView>, String> {
-    clipboard::ensure_started(&app)?;
-    Ok(clipboard::list())
+pub async fn clipboard_list(app: AppHandle) -> Result<Vec<clipboard::ClipView>, String> {
+    blocking(move || {
+        clipboard::ensure_started(&app)?;
+        Ok(clipboard::list())
+    })
+    .await
 }
 
 /// "pasted" | "copied" (no window to paste into).
 #[tauri::command]
 pub async fn clipboard_paste(app: AppHandle, id: u64) -> Result<String, String> {
-    clipboard::ensure_started(&app)?;
-    blocking(move || clipboard::paste(id).map(str::to_string)).await
+    blocking(move || {
+        clipboard::ensure_started(&app)?;
+        clipboard::paste(id).map(str::to_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1205,15 +1243,38 @@ pub async fn wifi_networks(rescan: bool) -> Result<Vec<crate::win32::wifi::WifiN
     blocking(move || crate::win32::wifi::list(rescan)).await
 }
 
-/// Err("password") for a secured network without a saved Windows profile (the UI opens Windows' page).
+/// Connects directly inline: saved/open/OWE networks connect immediately, and secured unsaved
+/// networks accept `password` to create a temporary/saved profile without opening Windows Settings.
 #[tauri::command]
-pub async fn wifi_connect(ssid: String) -> Result<(), String> {
-    blocking(move || crate::win32::wifi::connect(&ssid)).await
+pub async fn wifi_connect(ssid: String, password: Option<String>) -> Result<(), String> {
+    dedicated_blocking("lucent-wifi-connect", move || {
+        let res = crate::win32::wifi::connect(&ssid, password.as_deref());
+        if res.is_ok() {
+            telemetry::mark_radios_dirty();
+        }
+        res
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn wifi_disconnect() -> Result<(), String> {
-    blocking(crate::win32::wifi::disconnect).await
+    blocking(|| {
+        crate::win32::wifi::disconnect()?;
+        telemetry::mark_radios_dirty();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn wifi_forget(ssid: String) -> Result<(), String> {
+    blocking(move || {
+        crate::win32::wifi::forget(&ssid)?;
+        telemetry::mark_radios_dirty();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1224,13 +1285,32 @@ pub async fn bluetooth_devices() -> Result<Vec<crate::win32::bluetooth::BtDevice
 /// Unpaired Bluetooth devices seen nearby during a short scan (about 6 s).
 #[tauri::command]
 pub async fn bluetooth_nearby() -> Result<Vec<crate::win32::bluetooth::BtDevice>, String> {
-    blocking(crate::win32::bluetooth::nearby).await
+    dedicated_blocking("lucent-bt-nearby", crate::win32::bluetooth::nearby).await
 }
 
-/// Pairs a nearby Bluetooth device (Quick Toggles / Start menu list).
+/// Pairs a nearby Bluetooth device inline, emitting `bt:pair-prompt` if PIN confirmation/entry is needed.
 #[tauri::command]
-pub async fn bluetooth_pair(id: String) -> Result<(), String> {
-    blocking(move || crate::win32::bluetooth::pair(&id)).await
+pub async fn bluetooth_pair(app: AppHandle, id: String) -> Result<(), String> {
+    dedicated_blocking("lucent-bt-pair", move || crate::win32::bluetooth::pair(&app, &id)).await
+}
+
+/// Responds to an active `bt:pair-prompt` (confirm/reject/provide PIN).
+#[tauri::command]
+pub fn bluetooth_pair_respond(accept: bool, pin: Option<String>) {
+    crate::win32::bluetooth::pair_respond(accept, pin);
+}
+
+/// Connects or disconnects a paired Bluetooth device directly inline (audio via KSPROPSETID_BtAudio
+/// + Classic service fallback).
+#[tauri::command]
+pub async fn bluetooth_connect(id: String, connect: bool) -> Result<(), String> {
+    dedicated_blocking("lucent-bt-connect", move || crate::win32::bluetooth::connect(&id, connect)).await
+}
+
+/// Unpairs/removes a paired Bluetooth device directly inline.
+#[tauri::command]
+pub async fn bluetooth_unpair(id: String) -> Result<(), String> {
+    dedicated_blocking("lucent-bt-unpair", move || crate::win32::bluetooth::unpair(&id)).await
 }
 
 #[tauri::command]
@@ -1257,9 +1337,9 @@ pub async fn app_window_command(hwnd: i64, action: String) -> Result<(), String>
 
 /// Live DWM thumbnails in the dock for the open preview card (`items`: window + CSS rect); [] removes them.
 #[tauri::command]
-pub fn set_live_thumbnails(window: WebviewWindow, items: Vec<(i64, [f64; 4])>, css_width: f64) -> Result<(), String> {
+pub async fn set_live_thumbnails(window: WebviewWindow, items: Vec<(i64, [f64; 4])>, css_width: f64) -> Result<(), String> {
     let dest = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    crate::win32::window_previews::set_live(dest, css_width, items)
+    blocking(move || crate::win32::window_previews::set_live(dest, css_width, items)).await
 }
 
 #[tauri::command]

@@ -52,11 +52,21 @@ function conditionKey(code: number | null): TranslationKey {
   return "weather.cond.unknown";
 }
 
-/** Sun-tinted when the sky is clear-ish by day, soft white otherwise. */
-function WeatherGlyph({ code, isDay = true, size }: { code: number | null; isDay?: boolean; size: number }) {
+/** Sun-tinted when clear by day; crisp white over the sky tile, or theme text color inside light/dark popovers. */
+function WeatherGlyph({ code, isDay = true, size, onSky = false }: { code: number | null; isDay?: boolean; size: number; onSky?: boolean }) {
   const Icon = weatherIcon(code, isDay);
   const sunny = isDay && code !== null && code <= 2;
-  return <Icon size={size} strokeWidth={2.2} className="shrink-0" style={{ color: sunny ? "oklch(86% 0.15 85)" : "rgb(255 255 255 / 0.92)", filter: "drop-shadow(0 1px 2px rgb(0 0 0 / 0.25))" }} />;
+  return (
+    <Icon
+      size={size}
+      strokeWidth={2.2}
+      className="shrink-0"
+      style={{
+        color: sunny ? (onSky ? "oklch(86% 0.15 85)" : "var(--lb-amber)") : onSky ? "rgb(255 255 255 / 0.92)" : "var(--lb-text)",
+        filter: onSky ? "drop-shadow(0 1px 2px rgb(0 0 0 / 0.25))" : undefined,
+      }}
+    />
+  );
 }
 
 const deg = (v: number | null | undefined) => (v === null || v === undefined ? "–" : `${Math.round(v)}°`);
@@ -100,6 +110,7 @@ export function CitySearch({ onDone }: { onDone: () => void }) {
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
             if (e.key === "Escape") {
+              e.preventDefault();
               e.stopPropagation();
               if (query) setQuery("");
               else onDone();
@@ -191,7 +202,7 @@ export function WeatherWidget({ span }: WidgetProps) {
         <div aria-hidden className="pointer-events-none absolute inset-0" style={{ background: sky, boxShadow: "inset 0 1px 0 rgb(255 255 255 / 0.35), inset 0 0 0 1px rgb(255 255 255 / 0.12)", borderRadius: "inherit" }} />
         {span === "1x1" ? (
           <div className="relative flex w-full items-center justify-center gap-1.5">
-            <WeatherGlyph code={d.code} isDay={d.isDay} size={20} />
+            <WeatherGlyph code={d.code} isDay={d.isDay} size={20} onSky />
             <span className="font-light tabular-nums" style={{ fontSize: "var(--lb-large)" }}>{deg(d.current)}</span>
           </div>
         ) : (
@@ -202,7 +213,7 @@ export function WeatherWidget({ span }: WidgetProps) {
             </div>
             <span className="relative font-light tabular-nums" style={{ fontSize: "calc(var(--lb-large) + 4px)" }}>{deg(d.current)}</span>
             <span className="relative">
-              <WeatherGlyph code={d.code} isDay={d.isDay} size={span === "3x1" ? 26 : 22} />
+              <WeatherGlyph code={d.code} isDay={d.isDay} size={span === "3x1" ? 26 : 22} onSky />
             </span>
           </>
         )}

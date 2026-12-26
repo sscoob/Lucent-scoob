@@ -199,7 +199,7 @@ export function ProviderState(props: {
   const { t } = useI18n();
   const loading = status === "loading";
   return (
-    <WidgetCard span={span} onClick={preview || loading ? undefined : () => openSettings(tab)} title={error ?? undefined}>
+    <WidgetCard span={span} onClick={preview || loading ? undefined : () => openSettings(tab)} title={error ?? ""}>
       <div className="flex min-w-0 items-center gap-2">
         <div className="shrink-0">{glyph}</div>
         <div className="min-w-0 leading-tight">
@@ -270,6 +270,52 @@ function CardFlow(props: { anchor: RefObject<HTMLElement | null>; card: RefObjec
 }
 
 /**
+ * Compute an element's resting viewport rect by inverting any active scale/translate CSS transform
+ * on its ancestor `.lb-pill` (e.g. while an auto-hidden dock slides in from `translateY(110%) scale(0.94)`).
+ * This lets Win-key Start menu and Alt+Space Search open immediately above the dock's resting edge
+ * instead of overlapping the bar at `t = 0`.
+ */
+function restingAnchorRect(el: HTMLElement, position: "bottom" | "top" | "left" | "right"): DOMRect {
+  const r = el.getBoundingClientRect();
+  const pill = el.closest<HTMLElement>(".lb-pill");
+  if (!pill) return r;
+  const pillRect = pill.getBoundingClientRect();
+  const cs = getComputedStyle(pill);
+  let left = r.left;
+  let top = r.top;
+  let width = r.width;
+  let height = r.height;
+  let pillLeft = pillRect.left;
+  let pillTop = pillRect.top;
+  let pillRight = pillRect.right;
+  let pillBottom = pillRect.bottom;
+  if (cs.transform && cs.transform !== "none") {
+    const m = new DOMMatrixReadOnly(cs.transform);
+    if (!m.isIdentity && Math.abs(m.b) <= 1e-4 && Math.abs(m.c) <= 1e-4 && Math.abs(m.a) >= 1e-4 && Math.abs(m.d) >= 1e-4) {
+      const [oxRaw, oyRaw] = cs.transformOrigin.split(" ");
+      const ox = Number.parseFloat(oxRaw) || pill.offsetWidth / 2;
+      const oy = Number.parseFloat(oyRaw) || pill.offsetHeight / 2;
+      pillLeft = pillRect.left - m.e - ox * (1 - m.a);
+      pillTop = pillRect.top - m.f - oy * (1 - m.d);
+      pillRight = pillLeft + pillRect.width / m.a;
+      pillBottom = pillTop + pillRect.height / m.d;
+      left = pillLeft + (r.left - pillRect.left) / m.a;
+      top = pillTop + (r.top - pillRect.top) / m.d;
+      width = r.width / m.a;
+      height = r.height / m.d;
+    }
+  }
+  if (position === "bottom" || position === "top") {
+    const t = Math.min(top, pillTop);
+    const b = Math.max(top + height, pillBottom);
+    return new DOMRect(left, t, width, b - t);
+  }
+  const l = Math.min(left, pillLeft);
+  const rt = Math.max(left + width, pillRight);
+  return new DOMRect(l, top, rt - l, height);
+}
+
+/**
  * Popover rendered above (bottom dock) or below (top dock) its anchor, inside the dock window.
  * Opens and closes with a short fade + rise (`CardFlow`); reduced motion skips it.
  */
@@ -282,11 +328,14 @@ export function Popover(props: {
   /** Custom surface: no default menu background / padding (the caller styles it). */
   surface?: CSSProperties;
   testId?: string;
+  /** Close when clicking inside `anchor` too (needed when `anchor` is the entire dock pill, e.g. search palette). */
+  dismissOnAnchorClick?: boolean;
 }) {
-  const { anchor, open, onClose, width: desiredWidth, children, surface, testId } = props;
+  const { anchor, open, onClose, width: desiredWidth, children, surface, testId, dismissOnAnchorClick } = props;
   const position = useHub((s) => s.position);
+  const hidden = useHub((s) => s.fullscreen);
   const ref = useRef<HTMLDivElement | null>(null);
-  const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden" });
+  const [style, setStyle] = useState<CSSProperties | null>(null);
   // Stays mounted through the closing flow; `flow` (re)starts the card motion on each open / close.
   const [mounted, setMounted] = useState(open);
   const [flow, setFlow] = useState<"in" | "out" | null>(null);
@@ -307,24 +356,28 @@ export function Popover(props: {
       setFlow("out");
     } else {
       setMounted(false);
+      setStyle(null);
     }
-  }, [open]);
+  }, [open, position, anchor, testId]);
 
   useLayoutEffect(() => {
     const el = anchor.current;
     if (!open || !el) return;
     let placed = "";
     const place = () => {
-      const r = el.getBoundingClientRect();
-      const width = Math.min(desiredWidth, window.innerWidth - 16);
-      const left = clamp(r.left + r.width / 2 - width / 2, 8, window.innerWidth - width - 8);
+      const r = restingAnchorRect(el, position);
       const side = position === "left" || position === "right" ? position : null;
+      const availWidth = side
+        ? Math.max(220, side === "left" ? window.innerWidth - r.right - 18 : r.left - 18)
+        : window.innerWidth - 16;
+      const width = Math.min(desiredWidth, availWidth);
+      const left = clamp(r.left + r.width / 2 - width / 2, 8, window.innerWidth - width - 8);
       const next: CSSProperties = side
-        ? { ...placeBeside(r, width, ref.current?.offsetHeight ?? 0, side), width, maxHeight: window.innerHeight - 16, overflowY: "auto" }
+        ? { ...placeBeside(r, width, ref.current?.offsetHeight ?? 0, side), width, maxHeight: Math.max(120, window.innerHeight - 16), overflowY: "auto" }
         : position === "bottom"
           // Cap to the room left on screen; the card scrolls instead of running off the top / bottom edge.
-          ? { left, bottom: window.innerHeight - r.top + 10, width, maxHeight: r.top - 18, overflowY: "auto", overflowX: "hidden" }
-          : { left, top: r.bottom + 10, width, maxHeight: window.innerHeight - r.bottom - 18, overflowY: "auto", overflowX: "hidden" };
+          ? { left, bottom: Math.max(8, window.innerHeight - r.top + 10), width, maxHeight: Math.max(120, r.top - 18), overflowY: "auto", overflowX: "hidden" }
+          : { left, top: Math.max(8, r.bottom + 10), width, maxHeight: Math.max(120, window.innerHeight - r.bottom - 18), overflowY: "auto", overflowX: "hidden" };
       // Scrolling inside the card lands here too: re-render only when the card really has to move.
       const key = JSON.stringify(next);
       if (key === placed) return;
@@ -332,28 +385,33 @@ export function Popover(props: {
       setStyle(next);
     };
     place();
-    // The tile moves when the dock changes width while the card is open (an app opens, another
-    // screen / DPI relayout): follow it. Event-driven, no per-frame measuring.
+    const pill = el.closest<HTMLElement>(".lb-pill");
+    // The tile moves when the dock changes width or finishes sliding in from auto-hide.
     const resized = new ResizeObserver(place);
-    resized.observe(el.closest(".lb-pill") ?? document.documentElement, { box: "border-box" });
+    resized.observe(pill ?? document.documentElement, { box: "border-box" });
     // Beside a side dock the card is centred on its tile: re-centre when its content grows.
     if (ref.current) resized.observe(ref.current, { box: "border-box" });
+    const onTransitionEnd = (e: TransitionEvent) => {
+      if (e.target === pill && e.propertyName === "transform") place();
+    };
+    pill?.addEventListener("transitionend", onTransitionEnd);
     window.addEventListener("resize", place);
     // A full dock scrolls its strip under the wheel: scroll events do not bubble, so capture them.
     window.addEventListener("scroll", place, true);
     return () => {
       resized.disconnect();
+      pill?.removeEventListener("transitionend", onTransitionEnd);
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, anchor, desiredWidth, position, mounted]);
+  }, [open, anchor, desiredWidth, position, mounted, hidden]);
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       // A context menu opened from inside the popover (portaled to <body>) belongs to it.
-      if (ref.current?.contains(target) || anchor.current?.contains(target) || (target as Element).closest?.('[role="menu"]')) return;
+      if (ref.current?.contains(target) || (!dismissOnAnchorClick && anchor.current?.contains(target)) || (target as Element).closest?.('[role="menu"]')) return;
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -370,9 +428,9 @@ export function Popover(props: {
       document.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
     };
-  }, [open, onClose, anchor]);
+  }, [open, onClose, anchor, dismissOnAnchorClick]);
 
-  const positioned = style.visibility !== "hidden";
+  const positioned = style !== null;
   if (!mounted || (!open && !positioned)) return null;
   const closing = !open;
   return createPortal(
@@ -384,10 +442,10 @@ export function Popover(props: {
         // Always set: dropping it after the flow would restart the CSS pop-in and flash the card.
         inert={closing}
         data-liquid=""
-        className={surface ? "lb-pop fixed z-50" : "lb-menu lb-pop fixed z-50 p-3"}
+        className={surface ? "lb-pop lb-thin-scroll fixed z-50" : "lb-menu lb-pop lb-thin-scroll fixed z-50 p-3"}
         style={{
           ...surface,
-          ...style,
+          ...(style ?? { opacity: 0, pointerEvents: "none" }),
           transformOrigin: { bottom: "bottom center", top: "top center", left: "center left", right: "center right" }[position],
           color: "var(--lb-text)",
           pointerEvents: closing ? "none" : undefined,
@@ -405,7 +463,14 @@ export function Popover(props: {
           anchor={anchor}
           card={ref}
           closing={flow === "out"}
-          onDone={() => (flow === "out" ? setMounted(false) : setFlow(null))}
+          onDone={() => {
+            if (flow === "out") {
+              setMounted(false);
+              setStyle(null);
+            } else {
+              setFlow(null);
+            }
+          }}
         />
       )}
     </>,

@@ -100,7 +100,7 @@ export function PomodoroWidget({ span, instance, preview }: WidgetProps) {
         <button className="lb-icon-btn h-7 w-7 shrink-0" style={{ background: color, color: "#fff" }} onClick={toggle} aria-label={state.running ? t("common.pause") : t("common.start")}>
           {state.running ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" className="translate-x-[1px]" />}
         </button>
-        {span !== "1x1" && (
+        {(span !== "1x1" || (!state.running && remaining !== total)) && (
           <button className="lb-icon-btn h-6 w-6 shrink-0" onClick={reset} aria-label={t("common.reset")}>
             <RotateCcw size={12} />
           </button>
@@ -233,17 +233,37 @@ export function TodosWidget({ span, instance, preview }: WidgetProps) {
         <div className="lb-thin-scroll flex max-h-[280px] flex-col gap-0.5 overflow-y-auto">
           {todos.length === 0 && <div className="py-2 lb-muted">{t("todos.empty")}</div>}
           {todos.map((todo) => (
-            <div key={todo.id} className="group flex items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-[var(--lb-card)]">
-              <button
+            <div
+              key={todo.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => void run(ipc.setTodoDone(list, todo.id, !todo.done))}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  void run(ipc.setTodoDone(list, todo.id, !todo.done));
+                }
+              }}
+              className="lb-focus group flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-[var(--lb-card)]"
+            >
+              <span
+                aria-hidden="true"
                 className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border p-0"
                 style={{ borderColor: todo.done ? "var(--lb-accent)" : "var(--lb-muted)", background: todo.done ? "var(--lb-accent)" : "transparent" }}
-                onClick={() => void run(ipc.setTodoDone(list, todo.id, !todo.done))}
-                aria-label={todo.done ? t("todos.markNotDone") : t("todos.markDone")}
               >
                 {todo.done && <Check size={10} color="#fff" strokeWidth={3} />}
-              </button>
+              </span>
               <span className={`min-w-0 flex-1 truncate ${todo.done ? "line-through lb-faint" : ""}`}>{todo.text}</span>
-              <button className="lb-icon-btn h-5 w-5 shrink-0 opacity-0 group-hover:opacity-100" onClick={() => void run(ipc.deleteTodo(list, todo.id))} aria-label={t("common.delete")}>
+              <button
+                type="button"
+                className="lb-icon-btn lb-focus h-5 w-5 shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void run(ipc.deleteTodo(list, todo.id));
+                }}
+                aria-label={t("common.delete")}
+              >
                 <X size={11} />
               </button>
             </div>
@@ -388,7 +408,7 @@ export function WorldClocksWidget({ span }: WidgetProps) {
             {valid && <AnalogClock date={now} timeZone={c.timeZone} size={22} />}
             <div className="min-w-0 leading-tight">
               <div className="font-semibold" style={{ fontSize: "var(--lb-small)" }}>{c.label}</div>
-              <div className="truncate tabular-nums lb-muted" style={{ fontSize: "var(--lb-small)" }}>{time}</div>
+              <div data-keep-vertical="" className="truncate tabular-nums lb-muted" style={{ fontSize: "var(--lb-small)" }}>{time}</div>
             </div>
           </div>
         );
@@ -411,7 +431,7 @@ export function QuickFoldersWidget({ span, preview }: WidgetProps) {
   const { t } = useI18n();
   const shown = span === "1x1" ? FOLDERS.slice(0, 2) : FOLDERS;
   return (
-    <WidgetCard span={span} padded={false} className="gap-0.5 p-1" title={error ?? undefined}>
+    <WidgetCard span={span} padded={false} className="gap-0.5 p-1" title={error ?? ""}>
       {shown.map(({ id, label, short, icon: Icon }) => (
         <button
           key={id}
