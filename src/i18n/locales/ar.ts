@@ -421,6 +421,8 @@ export const ar: Dictionary = {
   "metric.battery": "البطارية",
   "metric.storage": "المساحة الحرة",
   "metric.plugged": "بالشاحن",
+  "metric.charging": "قيد الشحن",
+  "metric.onBattery": "على البطارية",
   "storage.freeOf": "{free} متاحة من {total}",
   "apps.none": "لا توجد تطبيقات",
   "apps.newWindow": "نافذة جديدة",

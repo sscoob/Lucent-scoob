@@ -84,8 +84,16 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; onBack?: () =
       e.preventDefault();
       e.stopPropagation();
       onBack();
+    } else if (e.key === "Escape" && onBack) {
+      e.preventDefault();
+      e.stopPropagation();
+      onBack();
     }
   };
+
+  const closeSubTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(closeSubTimer.current), []);
+  const subItems = openSub ? (items.find((i) => i.id === openSub)?.submenu ?? []) : [];
 
   return (
     <>
@@ -115,8 +123,12 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; onBack?: () =
               }}
               onMouseEnter={(e) => {
                 (e.currentTarget as HTMLButtonElement).style.background = "var(--lb-card-hover)";
+                window.clearTimeout(closeSubTimer.current);
                 if (item.submenu) openSubmenu(item);
-                else setOpenSub(null);
+                else if (openSub) {
+                  // Brief hover grace lets diagonal pointer movement reach an open submenu safely.
+                  closeSubTimer.current = window.setTimeout(() => setOpenSub(null), 150);
+                }
               }}
               onMouseLeave={(e) => {
                 if (openSub !== item.id) (e.currentTarget as HTMLButtonElement).style.background = "";
@@ -137,9 +149,9 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; onBack?: () =
           </div>
         ))}
       </div>
-      {openSub && (
+      {openSub && subItems.length > 0 && (
         <MenuList
-          items={items.find((i) => i.id === openSub)?.submenu ?? []}
+          items={subItems}
           onClose={onClose}
           onBack={() => {
             const id = openSub;
@@ -177,7 +189,7 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; on
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.isComposing) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();
       onClose();
@@ -188,13 +200,13 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; on
       document.addEventListener("pointerdown", onDown, true);
       document.addEventListener("contextmenu", onDown as unknown as EventListener, true);
     }, 0);
-    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("keydown", onKey);
     window.addEventListener("blur", onBlur);
     return () => {
       window.clearTimeout(t);
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("contextmenu", onDown as unknown as EventListener, true);
-      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
     };
   }, [onClose]);

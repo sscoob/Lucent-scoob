@@ -891,19 +891,23 @@ pub fn set_title_bar_hook(enabled: bool) {
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP};
-    if code == HC_ACTION as i32 && (wp.0 as u32 == WM_LBUTTONDOWN || wp.0 as u32 == WM_LBUTTONUP) {
-        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
-        let target = min_button_under(info.pt);
-        if wp.0 as u32 == WM_LBUTTONDOWN {
+    if code == HC_ACTION as i32 {
+        let msg = wp.0 as u32;
+        if msg == WM_LBUTTONDOWN {
+            let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+            let target = min_button_under(info.pt);
             *PRESSED.lock() = target.map(|(h, _, _)| h.0 as isize);
             // The press comes ~100 ms before the release: the snapshot is ready when the window goes.
             if let Some((h, _, _)) = target {
                 prepare(h);
             }
-        } else if let Some(pressed) = PRESSED.lock().take() {
-            // A real click: pressed and released on the same window's minimize button.
-            if let Some((hwnd, icon, kind)) = target.filter(|(h, _, _)| h.0 as isize == pressed) {
-                on_minimize_click(hwnd, icon, kind);
+        } else if msg == WM_LBUTTONUP {
+            // Fast path: 99.9% of button-ups did not start on a minimize button — skip hit testing completely.
+            if let Some(pressed) = PRESSED.lock().take() {
+                let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+                if let Some((hwnd, icon, kind)) = min_button_under(info.pt).filter(|(h, _, _)| h.0 as isize == pressed) {
+                    on_minimize_click(hwnd, icon, kind);
+                }
             }
         }
     }
@@ -922,6 +926,11 @@ fn min_button_under(pt: windows::Win32::Foundation::POINT) -> Option<(HWND, RECT
         let under = WindowFromPoint(pt);
         let root = GetAncestor(under, GA_ROOT);
         let icon = *ICONS.try_lock()?.get(&(root.0 as isize))?;
+        // Cheap local rect rejection before issuing cross-process DWM IPC on every click inside a window.
+        let mut wr = RECT::default();
+        if GetWindowRect(root, &mut wr).is_ok() && (pt.y - wr.top > 112 || wr.right - pt.x > 496) {
+            return None;
+        }
         // Caption buttons sit in the top-right corner: skip the hit test for every other click.
         let mut frame = RECT::default();
         DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as _, size_of::<RECT>() as u32).ok()?;

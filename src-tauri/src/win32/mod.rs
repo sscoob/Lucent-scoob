@@ -58,6 +58,16 @@ impl ComApartment {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(), std::marker::PhantomData)
     }
+
+    pub fn sta() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(), std::marker::PhantomData)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_ok(&self) -> bool {
+        self.0
+    }
 }
 
 impl Drop for ComApartment {

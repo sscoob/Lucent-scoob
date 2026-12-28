@@ -21,7 +21,7 @@ use windows::Win32::System::Memory::{SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProces
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
 
-pub const PERIODIC_TRIM: Duration = Duration::from_secs(5 * 60);
+pub const PERIODIC_TRIM: Duration = Duration::from_secs(30 * 60);
 pub const STARTUP_TRIM_DELAY: Duration = Duration::from_secs(10);
 /// WebView2 needs a moment to tear a destroyed window's renderer down before trimming pays off.
 pub const WINDOW_CLOSE_TRIM_DELAY: Duration = Duration::from_millis(1500);

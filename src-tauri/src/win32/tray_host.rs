@@ -91,6 +91,7 @@ struct Live {
     version: u32,
     hidden: bool,
     png: Option<String>,
+    pixel_hash: Option<u64>,
     changed: Instant,
 }
 
@@ -106,9 +107,28 @@ impl Live {
 static LIVE: Lazy<Mutex<Vec<Live>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static APP: OnceCell<AppHandle> = OnceCell::new();
 static HOST: AtomicIsize = AtomicIsize::new(0);
+static CACHED_PRIMARY: AtomicIsize = AtomicIsize::new(0);
+/// Minimum interval between PNG/Base64 re-encodes for a rapidly animating tray icon (e.g. CPU/temp meter).
+const ICON_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn cached_primary() -> Option<HWND> {
+    let raw = CACHED_PRIMARY.load(Ordering::Relaxed);
+    if raw != 0 {
+        let h = HWND(raw as *mut c_void);
+        if unsafe { IsWindow(Some(h)) }.as_bool() {
+            return Some(h);
+        }
+    }
+    let found = taskbar::primary();
+    CACHED_PRIMARY.store(found.map(|h| h.0 as isize).unwrap_or(0), Ordering::Relaxed);
+    found
+}
 
 /// `tray:icon`: the app (lower-case exe path) changed its icon, or took it away (`gone`).
 fn announce_change(exe: &str, png: Option<&str>, gone: bool) {
+    if !super::sentinel::display_on() || super::sentinel::session_locked() {
+        return;
+    }
     if let Some(app) = APP.get() {
         let _ = app.emit("tray:icon", serde_json::json!({ "exe": exe, "iconPng": png, "gone": gone }));
     }
@@ -128,13 +148,34 @@ fn record(n: &Notify) {
     if !matches!(n.message, NIM_ADD | NIM_MODIFY | NIM_SETVERSION) {
         return;
     }
-    // The sender waits for our answer, so its icon is still valid here.
-    let png = n
-        .icon
-        .filter(|h| *h != 0)
-        .and_then(|h| apps_enum::hicon_to_png(HICON(h as usize as *mut c_void)))
-        .map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)));
-    let known = LIVE.lock().iter().any(|l| l.is(n));
+    let now = Instant::now();
+    // Snapshot prior hash/throttle state before rendering the HICON: skip PNG deflate entirely
+    // when pixels haven't changed or an animated meter icon is spamming NIM_MODIFY every tick.
+    let (known, prev_hash, throttled) = {
+        let live = LIVE.lock();
+        match live.iter().find(|l| l.is(n)) {
+            Some(l) => (
+                true,
+                l.pixel_hash,
+                l.png.is_some() && now.duration_since(l.changed) < ICON_UPDATE_MIN_INTERVAL,
+            ),
+            None => (false, None, false),
+        }
+    };
+    let rendered = if throttled {
+        None
+    } else {
+        n.icon
+            .filter(|h| *h != 0)
+            .and_then(|h| apps_enum::hicon_to_rgba(HICON(h as usize as *mut c_void)))
+    };
+    let png_and_hash = rendered.and_then(|(size, rgba, hash)| {
+        if prev_hash == Some(hash) {
+            return None;
+        }
+        let bytes = apps_enum::rgba_to_png(size, rgba)?;
+        Some((format!("data:image/png;base64,{}", STANDARD.encode(bytes)), hash))
+    });
     // Looked up outside the lock: a new icon only.
     let owner = if known {
         None
@@ -158,7 +199,8 @@ fn record(n: &Notify) {
                 version: 0,
                 hidden: false,
                 png: None,
-                changed: Instant::now(),
+                pixel_hash: None,
+                changed: now,
             });
         }
         let Some(l) = live.iter_mut().find(|l| l.is(n)) else { return };
@@ -179,12 +221,20 @@ fn record(n: &Notify) {
         } else {
             false
         };
-        if png.is_some() && png != l.png {
-            l.png = png;
-            l.changed = Instant::now();
-            Some((l.exe.clone(), l.png.clone(), l.hidden))
+        if let Some((png, hash)) = png_and_hash {
+            l.pixel_hash = Some(hash);
+            if l.png.as_deref() != Some(png.as_str()) {
+                l.png = Some(png);
+                l.changed = now;
+                Some((l.exe.clone(), l.png.clone(), l.hidden))
+            } else if hidden_changed {
+                l.changed = now;
+                Some((l.exe.clone(), l.png.clone(), l.hidden))
+            } else {
+                None
+            }
         } else if hidden_changed {
-            l.changed = Instant::now();
+            l.changed = now;
             Some((l.exe.clone(), l.png.clone(), l.hidden))
         } else {
             None
@@ -269,7 +319,7 @@ pub fn click(exe_lower: &str, click: Click) -> bool {
 
 /// Hand a message to Explorer's taskbar and return its answer (0 when it is gone or hung).
 fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    let Some(real) = taskbar::primary() else { return 0 };
+    let Some(real) = cached_primary() else { return 0 };
     let mut answer = 0usize;
     unsafe {
         SendMessageTimeoutW(real, msg, wparam, lparam, SMTO_ABORTIFHUNG, FORWARD_TIMEOUT_MS, Some(&mut answer));
@@ -390,19 +440,24 @@ fn raise(host: HWND, real: HWND) {
 fn tick() {
     let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
     let alive = !host.is_invalid() && unsafe { IsWindow(Some(host)) }.as_bool();
-    let real = taskbar::primary().filter(|_| taskbar::replaced());
+    let real = cached_primary().filter(|_| taskbar::replaced());
     match real {
         Some(real) if !alive => create_host(real),
         Some(real) => {
             if unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() != Some(host) {
                 raise(host, real);
             }
-            // Apps that died without removing their icon.
+            // Apps that died without removing their icon (single pass).
             let gone: Vec<String> = {
                 let mut live = LIVE.lock();
-                let dead = |l: &Live| !unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool();
-                let gone = live.iter().filter(|l| dead(l)).map(|l| l.exe.clone()).collect();
-                live.retain(|l| !dead(l));
+                let mut gone = Vec::new();
+                live.retain(|l| {
+                    let ok = unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool();
+                    if !ok {
+                        gone.push(l.exe.clone());
+                    }
+                    ok
+                });
                 gone
             };
             for exe in gone {

@@ -483,11 +483,19 @@ export function ClockWidget({ span, instance, preview }: WidgetProps) {
       <WidgetCard span={span} cardRef={ref} padded={false} title={formatDateTime(now)}>
         <button
           type="button"
-          className="lb-focus flex h-full w-full flex-col items-center justify-center border-none bg-transparent px-2.5 leading-tight"
+          className="lb-focus relative flex h-full w-full flex-col items-center justify-center border-none bg-transparent px-2.5 leading-tight"
           aria-haspopup="dialog"
           aria-expanded={open}
           onClick={() => !preview && setOpen((o) => !o)}
         >
+          {timer && (
+            <span
+              aria-hidden
+              data-testid="clock-timer-dot"
+              className="absolute end-[5px] top-[5px] h-1.5 w-1.5 rounded-full"
+              style={{ background: "var(--lb-accent)" }}
+            />
+          )}
           <span className="whitespace-nowrap font-semibold tabular-nums" style={{ fontSize: span === "1x1" ? "var(--lb-font)" : "var(--lb-large)" }}>
             {formatTime(now)}
           </span>
@@ -507,7 +515,7 @@ function ClockFlyout({ timer, setTimer }: { timer: QuickTimer; setTimer: (timer:
   const { t } = useI18n();
   const settings = useSettings();
   const hidden = useHub((s) => s.fullscreen);
-  const now = useNow(250); // mounted only while open
+  const now = useNow(1000); // mounted only while open; CSS .lb-sweep handles smooth 60fps second hand
   const date = new Date(now);
   // Seconds into the minute at mount (and whenever resuming from fullscreen): the CSS sweep starts there on the compositor.
   const [sweep, setSweep] = useState(() => ({ delay: clockSweepDelaySeconds(new Date()), key: 0 }));
@@ -521,7 +529,8 @@ function ClockFlyout({ timer, setTimer }: { timer: QuickTimer; setTimer: (timer:
   const h = date.getHours();
   const m = date.getMinutes();
   const sec = date.getSeconds();
-  const zones = [{ label: "UTC", timeZone: "UTC" }, ...(settings?.worldClocks ?? DEFAULT_WORLD_CLOCKS).slice(0, 2)];
+  const extraZones = (settings?.worldClocks ?? DEFAULT_WORLD_CLOCKS).filter((z) => z.timeZone !== "UTC").slice(0, 2);
+  const zones = [{ label: "UTC", timeZone: "UTC" }, ...extraZones];
   const readout =
     timer?.kind === "countdown"
       ? formatClock(Math.max(0, timer.endsAt - now) / 1000)

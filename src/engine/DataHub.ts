@@ -230,6 +230,24 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
   let mediaArrived = false;
   let mediaEpoch = 0;
   const acceptMedia = (media: MediaState) => {
+    const prev = state.media;
+    if (
+      prev.available === media.available &&
+      prev.status === media.status &&
+      prev.title === media.title &&
+      prev.artist === media.artist &&
+      prev.album === media.album &&
+      prev.sourceApp === media.sourceApp &&
+      prev.positionMs === media.positionMs &&
+      prev.positionAt === media.positionAt &&
+      prev.durationMs === media.durationMs &&
+      prev.canNext === media.canNext &&
+      prev.canPrevious === media.canPrevious &&
+      prev.canSeek === media.canSeek &&
+      prev.thumbnail === media.thumbnail
+    ) {
+      return;
+    }
     setHub({ media });
     bus.emit("media:state", media);
   };

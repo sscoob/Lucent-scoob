@@ -194,8 +194,11 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
     el.style.left = `${Math.min(max, Math.max(8, tip.x - el.offsetWidth / 2))}px`;
   }, [tip]);
   const [menu, setMenu] = useState<MenuState | null>(null);
-  const pinnedKeys = useSettings()?.trayPinned ?? [];
-  const isPinned = (icon: TrayIcon) => pinnedKeys.includes(exeKey(icon.exe));
+  const pinnedKeys = (useSettings()?.trayPinned ?? []).filter(Boolean);
+  const isPinned = (icon: TrayIcon) => {
+    const key = exeKey(icon.exe);
+    return key !== "" && pinnedKeys.includes(key);
+  };
 
   const poll = useMemo(() => pollSnapshot(ipc.getTrayIcons, (list) => {
     lastIcons = list;
@@ -257,6 +260,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   const closeCard = useCallback(() => {
     setOpen(false);
     setTip(null);
+    setError(null);
   }, []);
   const closeMenu = useCallback(() => setMenu(null), []);
   // Quitting an app shifts focus as its windows close, which would blur the dock and fold the card:
@@ -292,11 +296,15 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
 
   const togglePin = (icon: TrayIcon) => {
     const key = exeKey(icon.exe);
+    if (!key) return;
     closeCard();
-    void patchSettings((s) => ({
-      ...s,
-      trayPinned: s.trayPinned.includes(key) ? s.trayPinned.filter((k) => k !== key) : [...s.trayPinned, key],
-    })).catch((e) => setError(errorMessage(e)));
+    void patchSettings((s) => {
+      const cleaned = s.trayPinned.filter(Boolean);
+      return {
+        ...s,
+        trayPinned: cleaned.includes(key) ? cleaned.filter((k) => k !== key) : [...cleaned, key],
+      };
+    }).catch((e) => setError(errorMessage(e)));
   };
   const openMenu = (e: ReactMouseEvent<HTMLButtonElement>, icon: TrayIcon) => {
     // lucent's own menu for the app, never the Windows tray.
@@ -348,6 +356,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
           e.stopPropagation();
           if (preview) return;
           setMenu(null);
+          setError(null);
           setOpen((v) => !v);
         }}
       >
@@ -372,6 +381,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
                   style={{ width: CELL, height: CELL }}
                   aria-label={icon.name}
                   onPointerEnter={(e) => {
+                    if (menu) return;
                     const r = e.currentTarget.getBoundingClientRect();
                     // Above the icon, unless the window's top edge is too close (36 px = the name + its 9 px gap).
                     const below = r.top < 36;
@@ -395,7 +405,7 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
               {loaded ? t("tray.none") : t("tray.loading")}
             </div>
           )}
-          {tip &&
+          {tip && !menu &&
             createPortal(
               <div ref={tipRef} data-testid="tray-tooltip" className="lb-tray-tip" data-below={tip.below ? "" : undefined} style={{ top: tip.y }}>
                 {tip.name}

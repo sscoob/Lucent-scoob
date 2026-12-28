@@ -421,6 +421,8 @@ export const ko: Dictionary = {
   "metric.battery": "배터리",
   "metric.storage": "여유 공간",
   "metric.plugged": "전원 연결",
+  "metric.charging": "충전 중",
+  "metric.onBattery": "배터리 사용 중",
   "storage.freeOf": "{total} 중 {free} 사용 가능",
   "apps.none": "앱 없음",
   "apps.newWindow": "새 창",

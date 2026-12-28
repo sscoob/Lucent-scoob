@@ -210,9 +210,11 @@ export function WindowsButton() {
       <Popover
         anchor={ref}
         open={open}
-        onClose={() => {
+        onClose={(reason) => {
           setOpen(false);
-          void ipc.restoreLastForeground().catch(() => undefined);
+          // Only restore previous app focus on explicit Escape dismissal — clicking another dock
+          // widget or another desktop app must keep focus where the user just clicked.
+          if (reason === "escape") void ipc.restoreLastForeground().catch(() => undefined);
         }}
         width={MENU_WIDTH}
         surface={SURFACE}

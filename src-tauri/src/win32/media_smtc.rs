@@ -402,6 +402,8 @@ struct Cover {
     /// Retry missing or outgoing art quickly during a track change.
     refresh_until: Instant,
     retry_at: Instant,
+    /// Post-refresh misses: cap infinite 3 s retries for tracks that simply have no cover art.
+    misses: u8,
     /// Previous track's cover, shown until the new one arrives or the hold expires.
     carried: Option<(std::sync::Arc<str>, Instant)>,
 }
@@ -463,9 +465,9 @@ struct Poller {
 impl Poller {
     /// A running Liner that exposes no media session at all: show what its window title says.
     fn window_only_state(&mut self) -> MediaState {
-        // Enumerating windows every second for players that are not running would be wasteful.
+        // Enumerating processes every few seconds when Liner isn't installed burns CPU: poll every 15 ticks.
         self.idle_polls = self.idle_polls.wrapping_add(1);
-        if self.idle_polls % 3 == 1 {
+        if self.idle_polls % 15 == 1 {
             self.windowed = liner::window_metadata().filter(|(_, artist)| !artist.is_empty()).map(|(title, artist)| MediaState {
                 available: true,
                 title,
@@ -492,10 +494,10 @@ impl Poller {
                 .filter(|p| state.is_liner && p.source == state.source_app)
                 .and_then(|p| p.data.or(p.carried.filter(|(_, until)| *until > now).map(|(data, _)| data)))
                 .map(|data| (data, now + CROSSFADE_HOLD));
-            self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, retry_at: now, carried });
+            self.cover = Some(Cover { source: state.source_app.clone(), key, data: None, refresh_until: now + COVER_REFRESH, retry_at: now, misses: 0, carried });
         }
         let cover = self.cover.as_mut()?;
-        if cover.data.is_none() && now >= cover.retry_at {
+        if cover.data.is_none() && now >= cover.retry_at && cover.misses < 4 {
             cover.retry_at = now + Duration::from_secs(if now < cover.refresh_until { 1 } else { 3 });
             if let Some(fresh) = props.and_then(read_thumbnail) {
                 // A cover identical to the carried one is the outgoing track's: not "arrived" yet.
@@ -503,7 +505,10 @@ impl Poller {
                 if !stale {
                     cover.data = Some(fresh.into());
                     cover.carried = None;
+                    cover.misses = 0;
                 }
+            } else if now >= cover.refresh_until {
+                cover.misses = cover.misses.saturating_add(1);
             }
         }
         cover.data.clone().or_else(|| cover.carried.as_ref().filter(|(_, until)| *until > now).map(|(data, _)| data.clone()))
@@ -727,11 +732,13 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
     let mut follow_up_wake: Option<Instant> = None;
+    let mut playing_ticks: u32 = 0;
     loop {
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
         }
-        let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
+        let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
+        let hidden = !awake || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
         let base_timeout = if hidden { Duration::from_secs(5) } else { Duration::from_secs(1) };
         let timeout = match follow_up_wake {
             Some(at) => at.saturating_duration_since(Instant::now()).min(base_timeout),
@@ -756,7 +763,8 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
+        let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
+        let hidden = !awake || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
         let state = match &manager {
             Some(m) => poller.snapshot(m, hidden),
             None => MediaState::default(),
@@ -776,9 +784,14 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
             state.thumbnail = state.thumbnail.take().or(cover);
             last_sent = Some(state);
         }
-        // Visibility, device and settings changes also wake audio directly. Only active
-        // playback needs periodic retries for an unsupported / disconnected loopback.
-        if playing || was_playing {
+        // Only wake audio on playback transitions or every 5th active tick (for loopback recovery),
+        // instead of poking the audio thread every second while loopback is already healthy.
+        if playing {
+            playing_ticks = playing_ticks.wrapping_add(1);
+        } else {
+            playing_ticks = 0;
+        }
+        if playing != was_playing || (playing && awake && playing_ticks % 5 == 0) {
             super::audio::refresh_music();
         }
     }

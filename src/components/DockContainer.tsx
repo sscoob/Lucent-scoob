@@ -300,12 +300,13 @@ export function DockContainer() {
       stale = true;
       if (source !== getCurrentWindow().label) setLayout(sanitizeLayout(next));
     }, () => {
+      if (stale) return;
       void ipc.getLayout().then((stored) => {
         if (stale) return;
         const clean = sanitizeLayout(stored);
         setLayout(clean);
         if (!stored && !isExtraDock) void ipc.saveLayout(clean);
-      });
+      }).catch(() => undefined);
     });
     return () => { stale = true; off(); };
   }, []);
@@ -474,7 +475,11 @@ export function DockContainer() {
       // A drag whose pointerup never reaches the pill (capture lost, window blurred) still ends.
       p.release = pushDragCapture((ev) => finishRef.current(ev instanceof PointerEvent ? ev : undefined));
       pillRef.current?.setPointerCapture(e.pointerId);
-      const tearable = vertical && p.itemId && layout.find((it) => it.instanceId === p.itemId)?.widgetId === "media";
+      const tearable =
+        vertical &&
+        p.itemId &&
+        layout.find((it) => it.instanceId === p.itemId)?.widgetId === "media" &&
+        getHub().media.available;
       if (tearable && p.itemId) {
         setPlayerUp(false);
         setDrag({ kind: "tear", id: p.itemId, dx, dy, x: e.clientX, y: e.clientY });

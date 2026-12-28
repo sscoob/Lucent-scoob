@@ -41,6 +41,7 @@ export function LiveIsland({ position }: { position: DockPosition }) {
   const [event, setEvent] = useState<IslandEvent | null>(null);
   const [shown, setShown] = useState(false);
   const timer = useRef(0);
+  const clearTimer = useRef(0);
 
   useEffect(() => {
     const show = (e: IslandEvent) => {
@@ -49,7 +50,12 @@ export function LiveIsland({ position }: { position: DockPosition }) {
       setEvent(e);
       setShown(true);
       window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setShown(false), SHOW_MS);
+      window.clearTimeout(clearTimer.current);
+      timer.current = window.setTimeout(() => {
+        setShown(false);
+        // Release decoded cover art PNG from DOM/GPU after the collapse transition completes.
+        clearTimer.current = window.setTimeout(() => setEvent(null), 350);
+      }, SHOW_MS);
     };
     // The first media state and drive list only set the baseline.
     let track: string | undefined;
@@ -84,6 +90,7 @@ export function LiveIsland({ position }: { position: DockPosition }) {
       offMedia();
       offUsb();
       window.clearTimeout(timer.current);
+      window.clearTimeout(clearTimer.current);
     };
   }, []);
 

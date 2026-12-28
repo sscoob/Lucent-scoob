@@ -71,13 +71,18 @@ export function scheduleHitFlush(): void {
   if (!frame) frame = requestAnimationFrame(flush);
 }
 
+let sharedRo: ResizeObserver | null = null;
+const LAYOUT_TRANSITION_PROPS = new Set(["transform", "width", "height", "top", "bottom", "left", "right", "padding", "margin"]);
+
 function ensureStarted(): void {
   if (started) return;
   started = true;
-  // Event-driven updates + 1 s safety net while visible (down from 250 ms forever).
-  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 1000);
+  // Event-driven updates + 5 s safety net while visible (down from 1 s forever).
+  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 5000);
   window.addEventListener("resize", scheduleHitFlush);
-  window.addEventListener("transitionend", scheduleHitFlush);
+  window.addEventListener("transitionend", (e) => {
+    if (LAYOUT_TRANSITION_PROPS.has(e.propertyName)) scheduleHitFlush();
+  });
   window.addEventListener("animationend", scheduleHitFlush);
   window.addEventListener("focusin", scheduleHitFlush);
   window.addEventListener("focusout", scheduleHitFlush);
@@ -96,11 +101,11 @@ export function registerHitElement(el: HTMLElement, hold = false): () => void {
   ensureStarted();
   elements.add(el);
   if (hold) holdElements.add(el);
-  const ro = new ResizeObserver(scheduleHitFlush);
-  ro.observe(el);
+  sharedRo ??= new ResizeObserver(scheduleHitFlush);
+  sharedRo.observe(el);
   scheduleHitFlush();
   return () => {
-    ro.disconnect();
+    sharedRo?.unobserve(el);
     elements.delete(el);
     holdElements.delete(el);
     scheduleHitFlush();

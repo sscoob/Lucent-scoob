@@ -206,15 +206,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if setting.PowerSetting == brightness::VIDEO_CURRENT_BRIGHTNESS {
                     dispatch(SentinelEvent::BrightnessChanged(value.min(100)));
                 } else if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
-                    DISPLAY_ON.store(value != 0, Ordering::SeqCst);
+                    let on = value != 0;
+                    if DISPLAY_ON.swap(on, Ordering::SeqCst) != on {
+                        crate::graphics::dxgi_capture::wake();
+                        super::telemetry::notify_wake();
+                        super::window_manager::notify_foreground_changed();
+                        if !on {
+                            super::memory::request_trim(std::time::Duration::from_secs(2));
+                        }
+                    }
                 }
             }
             LRESULT(1)
         }
         WM_WTSSESSION_CHANGE => {
             match wparam.0 {
-                WTS_SESSION_LOCK => SESSION_LOCKED.store(true, Ordering::SeqCst),
-                WTS_SESSION_UNLOCK => SESSION_LOCKED.store(false, Ordering::SeqCst),
+                WTS_SESSION_LOCK => {
+                    if !SESSION_LOCKED.swap(true, Ordering::SeqCst) {
+                        crate::graphics::dxgi_capture::wake();
+                        super::telemetry::notify_wake();
+                        super::window_manager::notify_foreground_changed();
+                        super::memory::request_trim(std::time::Duration::from_secs(2));
+                    }
+                }
+                WTS_SESSION_UNLOCK => {
+                    if SESSION_LOCKED.swap(false, Ordering::SeqCst) {
+                        crate::graphics::dxgi_capture::wake();
+                        super::telemetry::notify_wake();
+                        super::window_manager::notify_foreground_changed();
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)

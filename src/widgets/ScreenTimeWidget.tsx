@@ -1,10 +1,10 @@
 // Screen Time: total foreground time today + hourly histogram; popover lists top apps / domains.
 
-import { Hourglass } from "lucide-react";
+import { ChevronLeft, ChevronRight, Hourglass } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
 import { useI18n } from "../i18n";
-import { formatDuration } from "../lib/format";
+import { formatDuration, formatMediumDate } from "../lib/format";
 import { ipc } from "../lib/ipc";
 import { usePolled, usePreview } from "../lib/hooks";
 import type { ScreenTimeDay, WidgetProps } from "../types/lucent";
@@ -20,25 +20,45 @@ const SAMPLE: ScreenTimeDay = {
   ],
 };
 
+function isoDayOffset(daysBack: number): { iso: string; date: Date } {
+  const d = new Date();
+  d.setHours(12, 0, 0, 0);
+  d.setDate(d.getDate() - daysBack);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return { iso: `${y}-${m}-${day}`, date: d };
+}
+
 export function ScreenTimeWidget({ span }: WidgetProps) {
   const preview = usePreview();
   const { t, lang } = useI18n();
-  // Paused while the dock is slid away or behind a fullscreen app; refreshed immediately on popover open.
-  const [live, setLive] = usePolled(ipc.getScreenTime, 15_000, true);
+  // Paused while the dock is slid away or behind a fullscreen app; disabled in picker preview.
+  const [live, setLive] = usePolled(ipc.getScreenTime, 15_000, !preview);
   const data = preview && (!live || live.totalSeconds === 0) ? SAMPLE : live;
   const [open, setOpen] = useState(false);
+  const [daysBack, setDaysBack] = useState(0);
+  const [pastData, setPastData] = useState<ScreenTimeDay | null>(null);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open || preview) return;
     let cancelled = false;
-    void ipc.getScreenTime().then((fresh) => {
-      if (!cancelled) setLive(fresh);
-    }).catch(() => undefined);
+    if (daysBack === 0) {
+      setPastData(null);
+      void ipc.getScreenTime().then((fresh) => {
+        if (!cancelled) setLive(fresh);
+      }).catch(() => undefined);
+    } else {
+      const { iso } = isoDayOffset(daysBack);
+      void ipc.getScreenTime(iso).then((fresh) => {
+        if (!cancelled) setPastData(fresh);
+      }).catch(() => undefined);
+    }
     return () => {
       cancelled = true;
     };
-  }, [open, preview, setLive]);
+  }, [open, preview, daysBack, setLive]);
 
   const hourly = data?.hourly ?? new Array<number>(24).fill(0);
   const currentHour = new Date().getHours();
@@ -47,6 +67,12 @@ export function ScreenTimeWidget({ span }: WidgetProps) {
   const visible = span === "3x1" ? hourly : hourly.slice(offset, offset + 12);
   const max = Math.max(3600, ...visible);
   const hourSuffix = lang === "fr" ? " h" : ":00";
+
+  const popData = daysBack === 0 ? data : pastData;
+  const popHourly = popData?.hourly ?? new Array<number>(24).fill(0);
+  const popMax = Math.max(3600, ...popHourly);
+  const topMax = Math.max(1, popData?.topApps?.[0]?.seconds ?? 1);
+  const dayLabel = daysBack === 0 ? t("common.today") : formatMediumDate(isoDayOffset(daysBack).date);
 
   return (
     <>
@@ -79,19 +105,41 @@ export function ScreenTimeWidget({ span }: WidgetProps) {
           )}
         </div>
       </WidgetCard>
-      <Popover anchor={ref} open={open} onClose={() => setOpen(false)} width={280}>
-        <div className="mb-2 flex items-baseline justify-between">
-          <span className="font-semibold">{t("common.today")}</span>
-          <span className="tabular-nums lb-muted">{data ? formatDuration(data.totalSeconds) : "–"}</span>
+      <Popover anchor={ref} open={open} onClose={() => { setOpen(false); setDaysBack(0); }} width={280}>
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              data-testid="screen-time-prev"
+              className="lb-icon-btn h-6 w-6"
+              disabled={daysBack >= 59}
+              aria-label="Previous day"
+              onClick={() => setDaysBack((d) => Math.min(59, d + 1))}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span className="font-semibold">{dayLabel}</span>
+            <button
+              type="button"
+              data-testid="screen-time-next"
+              className="lb-icon-btn h-6 w-6"
+              disabled={daysBack === 0}
+              aria-label="Next day"
+              onClick={() => setDaysBack((d) => Math.max(0, d - 1))}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+          <span className="tabular-nums lb-muted">{popData ? formatDuration(popData.totalSeconds) : "–"}</span>
         </div>
         {/* Whole day, hour by hour. */}
         <div data-testid="screen-time-hours" className="mb-1 flex h-[44px] items-end gap-[2px]">
-          {hourly.map((v, h) => (
+          {popHourly.map((v, h) => (
             <div
               key={h}
               className="flex-1 rounded-[2px]"
               title={`${h}${hourSuffix} · ${formatDuration(v)}`}
-              style={{ height: `${Math.max(5, (v / Math.max(3600, ...hourly)) * 100)}%`, background: h === currentHour ? "var(--lb-accent)" : v > 0 ? "var(--lb-muted)" : "var(--lb-track)", opacity: v > 0 ? 1 : 0.6 }}
+              style={{ height: `${Math.max(5, (v / popMax) * 100)}%`, background: daysBack === 0 && h === currentHour ? "var(--lb-accent)" : v > 0 ? "var(--lb-muted)" : "var(--lb-track)", opacity: v > 0 ? 1 : 0.6 }}
             />
           ))}
         </div>
@@ -100,16 +148,16 @@ export function ScreenTimeWidget({ span }: WidgetProps) {
           <span>12{hourSuffix}</span>
           <span>23{hourSuffix}</span>
         </div>
-        {data && data.topApps.length > 0 ? (
+        {popData && popData.topApps.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            {data.topApps.map((a) => (
+            {popData.topApps.map((a) => (
               <div key={`${a.app}-${a.domain ?? ""}`} className="flex flex-col gap-0.5">
                 <div className="flex justify-between gap-2">
                   <span className="truncate">{a.domain ?? a.app}</span>
                   <span className="shrink-0 tabular-nums lb-muted">{formatDuration(a.seconds)}</span>
                 </div>
                 <div className="h-[3px] rounded-full" style={{ background: "var(--lb-track)" }}>
-                  <div className="h-full rounded-full" style={{ width: `${(a.seconds / data.topApps[0].seconds) * 100}%`, background: "var(--lb-accent)" }} />
+                  <div className="h-full rounded-full" style={{ width: `${(a.seconds / topMax) * 100}%`, background: "var(--lb-accent)" }} />
                 </div>
               </div>
             ))}

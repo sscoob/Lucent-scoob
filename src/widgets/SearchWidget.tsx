@@ -342,11 +342,16 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       disabled={preview}
       autoFocus={compact}
       onChange={(e) => {
-        if (q !== e.target.value.trim()) {
+        const nextTrim = e.target.value.trim();
+        if (q !== nextTrim) {
           seq.current++;
-          setHits([]);
-          setPaths([]);
-          setHung(null);
+          // Keep existing hits visible until the debounced query resolves so fast typing + Enter
+          // launches the matched app instead of falling through to a Bing web search.
+          if (!nextTrim) {
+            setHits([]);
+            setPaths([]);
+            setHung(null);
+          }
           setSelected(0);
         }
         setQuery(e.target.value);

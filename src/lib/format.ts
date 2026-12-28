@@ -164,9 +164,9 @@ export function formatNumericDate(date: Date): string {
   return date.toLocaleDateString(getLocale(), { month: "numeric", day: "numeric", year: "numeric" });
 }
 
-/** Full date + time to the minute (the clock tile's tooltip refreshes once a minute: no stale seconds). */
+/** Full date + time to the minute (respects user's 12h/24h timeFormat setting). */
 export function formatDateTime(date: Date): string {
-  return date.toLocaleString(getLocale(), { dateStyle: "full", timeStyle: "short" });
+  return `${formatFullDate(date)} · ${formatTime(date)}`;
 }
 
 export function relativeDayWord(date: Date, now = new Date()): "today" | "tomorrow" | null {

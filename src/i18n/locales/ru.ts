@@ -421,6 +421,8 @@ export const ru: Dictionary = {
   "metric.battery": "Батарея",
   "metric.storage": "Свободно",
   "metric.plugged": "Сеть",
+  "metric.charging": "Зарядка",
+  "metric.onBattery": "От батареи",
   "storage.freeOf": "Свободно {free} из {total}",
   "apps.none": "Нет приложений",
   "apps.newWindow": "Новое окно",

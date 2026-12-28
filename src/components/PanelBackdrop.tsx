@@ -84,10 +84,11 @@ export function PanelBackdrop(props: { onState: (state: BackdropState) => void }
         }
         fetched = seq;
       } catch (err) {
+        fetched = seq; // Advance past the failed frame instead of spinning in a tight retry loop.
         console.warn("[lucent] settings backdrop fetch failed", err);
       } finally {
         inflight = false;
-        if (wanted !== fetched) void pull();
+        if (!disposed && wanted !== fetched) void pull();
       }
     };
 

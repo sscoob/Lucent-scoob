@@ -1910,8 +1910,14 @@ export function SettingsModal() {
   }, [focusSetting, tab]);
 
   // Every change is written by the backend before it echoes the new document back.
+  // Skip the very first hydration so "Saving…" never flashes on modal open.
+  const hydratedRef = useRef(false);
   useEffect(() => {
     if (!settings) return;
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      return;
+    }
     setSaving(true);
     const timer = window.setTimeout(() => setSaving(false), 500);
     return () => window.clearTimeout(timer);
@@ -1951,7 +1957,7 @@ export function SettingsModal() {
   return (
     <div className="flex h-full w-full">
       <div className="lgs relative flex h-full w-full overflow-hidden rounded-[20px]" style={rootStyle} data-ambient={ambient.length > 0 ? "on" : "off"} data-backdrop={backdrop}>
-        <PanelBackdrop onState={setBackdrop} />
+        {THEMES[settings?.theme ?? "liquid-glass"]?.usesGlassShader !== false && <PanelBackdrop onState={setBackdrop} />}
         {/* Smoke over the whole window (stronger over bright desktops), music colours from the top edge. */}
         <div
           aria-hidden

@@ -226,7 +226,11 @@ function AppVolumeRow({ app, onChanged, onError }: { app: AppAudio; onChanged: (
             testId="app-volume-slider"
             value={shownLevel}
             onChange={setLevel}
-            onStep={(d) => setLevel((latest.current ?? level) + d)}
+            onStep={(d) => {
+              // Never unmute and blast audio at prior volume when scrolling DOWN on a muted app.
+              if (app.muted && d < 0) return;
+              setLevel((app.muted ? 0 : (latest.current ?? level)) + d);
+            }}
             label={name}
           />
         </div>
@@ -254,7 +258,8 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
   const inFlight = useRef(false);
 
   const shown = pending ?? state.volume;
-  const level = volumeLevel(shown, state.muted);
+  const effectiveMuted = state.muted && pending === null;
+  const level = volumeLevel(shown, effectiveMuted);
 
   // One request in flight, the latest intent sent next: a slider drag fired one call per pixel, unordered, and
   // each answer reset the optimistic level, so the knob jumped back mid-drag.
@@ -309,7 +314,10 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
   const toggleMute = () => {
     ipc
       .audioSetMute(null)
-      .then(setAudio)
+      .then((s) => {
+        setAudio(s);
+        setError(null);
+      })
       .catch((e) => setError(errorMessage(e)));
   };
 
@@ -328,7 +336,7 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
     if (!state.available) setOpen(false);
   }, [state.available]);
 
-  const label = state.available ? (state.muted ? t("volume.muted") : `${shown}%`) : "–";
+  const label = state.available ? (effectiveMuted ? t("volume.muted") : `${shown}%`) : "–";
   const wide = span !== "1x1";
 
   return (
@@ -338,11 +346,21 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
           cardRef={ref}
           title={error ?? (state.available ? `${state.deviceName} · ${label}` : t("volume.unavailable"))}
           onClick={() => !preview && state.available && setOpen((o) => !o)}
+          onMouseDown={(e) => e.button === 1 && e.preventDefault()}
+          onAuxClick={(e) => {
+            if (e.button === 1 && !preview && state.available) {
+              e.stopPropagation();
+              toggleMute();
+            }
+          }}
           onWheel={onCardWheel}
           className="cursor-pointer gap-2"
           fit="icon"
         >
-          <div data-testid="volume-widget" className={`flex min-w-0 items-center gap-2 ${wide ? "w-full" : "justify-center"}`}>
+          <div
+            data-testid="volume-widget"
+            className={`flex min-w-0 items-center gap-2 ${wide ? "w-full" : "justify-center"}`}
+          >
             <VolumeGlyph level={state.available ? level : "muted"} size={wide ? 18 : 17} />
             {wide ? (
               <div className="min-w-0 flex-1 leading-tight">
@@ -353,13 +371,13 @@ export function VolumeWidget({ span, preview: previewProp }: WidgetProps) {
                 <div className="mt-1 h-1 w-full overflow-hidden rounded-full" style={{ background: "var(--lb-track)" }}>
                   <div
                     className="h-full rounded-full transition-[width] duration-150"
-                    style={{ width: `${state.muted ? 0 : shown}%`, background: "var(--lb-accent)" }}
+                    style={{ width: `${effectiveMuted ? 0 : shown}%`, background: "var(--lb-accent)" }}
                   />
                 </div>
               </div>
             ) : (
               <StableValue widest="100%" className="font-semibold tabular-nums" style={{ fontSize: "var(--lb-small)" }}>
-                {state.available ? (state.muted ? "0%" : `${shown}%`) : "–"}
+                {state.available ? (effectiveMuted ? "0%" : `${shown}%`) : "–"}
               </StableValue>
             )}
           </div>

@@ -78,5 +78,7 @@ export function useAmbientColors(enabled: boolean): string[] {
 
   if (!enabled || !available || (!playing && (!paused || pausedLong))) return EMPTY_COLORS;
   if (key && sampled?.key === key) return sampled.colors;
+  // Hold the previous track's palette while the incoming cover decodes (~5–20 ms) instead of flashing fallback.
+  if (key && sampled?.colors.length) return sampled.colors;
   return playing ? FALLBACK : EMPTY_COLORS;
 }

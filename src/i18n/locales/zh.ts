@@ -421,6 +421,8 @@ export const zh: Dictionary = {
   "metric.battery": "电池",
   "metric.storage": "可用空间",
   "metric.plugged": "接通电源",
+  "metric.charging": "充电中",
+  "metric.onBattery": "使用电池",
   "storage.freeOf": "{total} 中可用 {free}",
   "apps.none": "没有应用",
   "apps.newWindow": "新窗口",

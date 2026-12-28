@@ -53,8 +53,8 @@ export function installTooltips(): () => void {
     if (el.closest("[data-mag]")) return true;
     // Active popover trigger: never float a tooltip over an open menu/flyout.
     if (el.getAttribute("aria-expanded") === "true") return true;
-    // Don't show dock-bar tooltips behind an open popover.
-    if (el.closest(".lb-pill") && document.querySelector(".lb-pop:not([inert])")) return true;
+    // Don't show dock-bar tooltips behind an open popover or hover window preview card.
+    if (el.closest(".lb-pill") && document.querySelector(".lb-pop:not([inert]), .lb-preview-card")) return true;
     // Inside popovers & context menus, skip redundant tooltips on elements that already display
     // their full non-truncated text (keep tooltips for icon-only buttons and truncated labels).
     if (el.closest('.lb-pop, [role="menu"]')) {
@@ -86,6 +86,7 @@ export function installTooltips(): () => void {
   };
   document.addEventListener("pointerover", over, true);
   document.addEventListener("pointerdown", hide, true);
+  document.addEventListener("keydown", hide, true);
   document.addEventListener("wheel", hide, { capture: true, passive: true });
   document.documentElement.addEventListener("pointerleave", hide);
   window.addEventListener("blur", hide);
@@ -95,6 +96,7 @@ export function installTooltips(): () => void {
     tip.remove();
     document.removeEventListener("pointerover", over, true);
     document.removeEventListener("pointerdown", hide, true);
+    document.removeEventListener("keydown", hide, true);
     document.removeEventListener("wheel", hide, { capture: true });
     document.documentElement.removeEventListener("pointerleave", hide);
     window.removeEventListener("blur", hide);

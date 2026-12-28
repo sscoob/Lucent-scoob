@@ -168,6 +168,9 @@ fn classify(best_index: Option<u32>, adapters: &[Adapter]) -> (&'static str, Opt
         return ("disconnected", None);
     }
     for require_gateway in [true, false] {
+        if !require_gateway && best_index.is_none() {
+            break;
+        }
         for wanted in [IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211] {
             if let Some(a) = adapters
                 .iter()
@@ -490,6 +493,9 @@ fn is_dock_window(label: &str) -> bool {
 
 /// Union of wanted capabilities across windows that are currently visible.
 fn active_caps() -> u32 {
+    if !super::sentinel::display_on() || super::sentinel::session_locked() {
+        return 0;
+    }
     let all_docks_hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst) && !super::window_manager::extra_dock_visible();
     let demand = DEMAND.lock();
     let mut caps = 0u32;
@@ -586,7 +592,7 @@ pub fn start(app: AppHandle) {
                 // Skip `pdh.sample()` on the exact tick `Pdh::open()` runs: rate counters need two
                 // spaced collections, so reading immediately after open returns a bogus 0% dip.
                 let (gpu_percent, vram_used, cores, temp) = if caps & CAP_GPU_TEMP != 0 {
-                    let reopened = if pdh.is_none() || tick % 300 == 0 {
+                    let reopened = if pdh.is_none() || (tick > 0 && tick % 1800 == 0) {
                         // Drop the previous query before opening a new one to avoid overlapping PerfLib handles.
                         drop(pdh.take());
                         pdh = Pdh::open();

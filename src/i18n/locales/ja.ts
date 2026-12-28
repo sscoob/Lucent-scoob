@@ -421,6 +421,8 @@ export const ja: Dictionary = {
   "metric.battery": "バッテリー",
   "metric.storage": "空き容量",
   "metric.plugged": "電源接続",
+  "metric.charging": "充電中",
+  "metric.onBattery": "バッテリー駆動",
   "storage.freeOf": "{total} 中 {free} 空き",
   "apps.none": "アプリなし",
   "apps.newWindow": "新しいウィンドウ",

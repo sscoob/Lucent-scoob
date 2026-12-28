@@ -142,8 +142,11 @@ pub(crate) fn wake() {
 }
 
 /// What to capture: the dock region (liquid-glass theme, known rect, visible dock) and the
-/// Settings window region (while it is open).
+/// Settings/Start-menu panel region (while it is open). Parks completely while display is off or locked.
 fn targets() -> (Option<RECT>, Option<RECT>) {
+    if !crate::win32::sentinel::display_on() || crate::win32::sentinel::session_locked() {
+        return (None, None);
+    }
     let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
     let dock = if !ENABLED.load(Ordering::SeqCst) || PAUSED.load(Ordering::SeqCst) || frozen { None } else { *CAPTURE_RECT.lock() };
     let panel = if PANEL_DONE.load(Ordering::SeqCst) { None } else { *PANEL_RECT.lock() };
@@ -357,14 +360,16 @@ fn extra_loop(app: AppHandle, label: String, slot: Arc<ExtraSlot>) {
             }
             return;
         }
-        // Nothing to draw: not liquid glass, snapshot mode, tucked by auto-hide, or hidden (fullscreen on its screen).
+        // Nothing to draw: not liquid glass, snapshot mode, tucked by auto-hide, hidden, display off, or locked.
         let visible = || {
-            extra_slot_should_capture(
-                ENABLED.load(Ordering::SeqCst),
-                SNAPSHOT.load(Ordering::SeqCst),
-                slot.tucked.load(Ordering::Acquire),
-                unsafe { IsWindowVisible(hwnd) }.as_bool(),
-            )
+            crate::win32::sentinel::display_on()
+                && !crate::win32::sentinel::session_locked()
+                && extra_slot_should_capture(
+                    ENABLED.load(Ordering::SeqCst),
+                    SNAPSHOT.load(Ordering::SeqCst),
+                    slot.tucked.load(Ordering::Acquire),
+                    unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                )
         };
         let active = visible();
         // Excluded only while its live glass is on screen (see the module notes on NVIDIA capture).
@@ -646,6 +651,7 @@ fn with_cached_device<T, R, E>(
     valid: impl FnOnce(&T) -> bool,
     create: impl FnOnce() -> Result<T, E>,
     open: impl FnOnce(&T) -> Result<R, E>,
+    fatal: impl FnOnce(&E) -> bool,
 ) -> Result<R, E> {
     if cache.as_ref().is_some_and(|item| !valid(item)) {
         *cache = None;
@@ -657,10 +663,17 @@ fn with_cached_device<T, R, E>(
     match open(item) {
         Ok(res) => Ok(res),
         Err(err) => {
-            *cache = None;
+            if fatal(&err) {
+                *cache = None;
+            }
             Err(err)
         }
     }
+}
+
+fn is_fatal_duplication_error(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL};
+    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET || code == DXGI_ERROR_INVALID_CALL
 }
 
 fn intersects(a: &RECT, b: &RECT) -> bool {
@@ -700,6 +713,15 @@ struct CaptureDevice {
     context: ID3D11DeviceContext,
 }
 
+impl Drop for CaptureDevice {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+}
+
 impl CaptureDevice {
     fn valid(&self, target: &RECT) -> bool {
         contains_point(&self.desktop, (target.left + target.right) / 2, (target.top + target.bottom) / 2)
@@ -735,6 +757,7 @@ impl CaptureDevice {
 
 impl Capture {
     fn create(target: &RECT, cache: &mut Option<CaptureDevice>) -> Result<Self, String> {
+        let duplicate_code = std::cell::Cell::new(None);
         with_cached_device(
             cache,
             |gpu| gpu.valid(target),
@@ -742,7 +765,10 @@ impl Capture {
             |gpu| unsafe {
                 let device = gpu.device.clone();
                 let context = gpu.context.clone();
-                let duplication = gpu.output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
+                let duplication = gpu.output.DuplicateOutput(&device).map_err(|e| {
+                    duplicate_code.set(Some(e.code()));
+                    format!("DuplicateOutput: {e}")
+                })?;
                 Ok(Capture {
                     device,
                     context,
@@ -759,6 +785,7 @@ impl Capture {
                     dock_read: None,
                 })
             },
+            |_| duplicate_code.get().is_some_and(is_fatal_duplication_error),
         )
     }
 
@@ -1094,11 +1121,13 @@ pub fn start(app: AppHandle) {
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + textures and park indefinitely until woken.
                     capture = None;
-                    if !ENABLED.load(Ordering::SeqCst) && PANEL_RECT.lock().is_none() {
-                        // Non-glass theme with Settings closed: release D3D11 driver threads + handles too.
-                        gpu = None;
-                    }
-                    set_status(if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
+                    set_status(if !crate::win32::sentinel::display_on() || crate::win32::sentinel::session_locked() {
+                        "paused (locked/display off)"
+                    } else if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) {
+                        "paused (fullscreen)"
+                    } else {
+                        "idle"
+                    });
                     let mut guard = WAKE.0.lock();
                     if targets() == (None, None) {
                         WAKE.1.wait(&mut guard);
@@ -1250,7 +1279,12 @@ pub fn start(app: AppHandle) {
                                 PANEL_PENDING.store(false, Ordering::SeqCst);
                                 last_panel = Instant::now();
                                 if let Some(seq) = seq {
-                                    let _ = app.emit_to("settings", "glass:panel", seq);
+                                    let target_win = if PANEL_HWND.load(Ordering::SeqCst) == DOCK_HWND.load(Ordering::SeqCst) {
+                                        "dock"
+                                    } else {
+                                        "settings"
+                                    };
+                                    let _ = app.emit_to(target_win, "glass:panel", seq);
                                 }
                                 // « Visible dans les captures »: still taken, the panel's window shows in screenshots
                                 // again until it moves. Otherwise it stays excluded and its glass stays live.
@@ -1420,16 +1454,19 @@ mod tests {
     }
 
     #[test]
-    fn with_cached_device_clears_on_open_error_and_reuses_valid() {
+    fn with_cached_device_keeps_device_on_transient_error_and_clears_on_fatal() {
         let mut cache: Option<u32> = None;
         let mut created = 0u32;
-        let first = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id)).unwrap();
-        let second = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id)).unwrap();
+        let first = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id), |_| false).unwrap();
+        let second = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id), |_| false).unwrap();
         assert_eq!((first, second, created, cache), (1, 1, 1, Some(1)));
-        let err = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |_| Err::<u32, _>("DuplicateOutput failed"));
-        assert_eq!(err, Err("DuplicateOutput failed"));
-        assert_eq!(cache, None);
-        let third = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id)).unwrap();
+        // Transient errors (e.g. E_ACCESSDENIED during lock screen / UAC) keep the D3D11 device cached.
+        let transient = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |_| Err::<u32, _>("E_ACCESSDENIED"), |_| false);
+        assert_eq!((transient, created, cache), (Err("E_ACCESSDENIED"), 1, Some(1)));
+        // Fatal device errors (DXGI_ERROR_DEVICE_REMOVED / RESET / INVALID_CALL) clear and recreate.
+        let fatal = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |_| Err::<u32, _>("DEVICE_REMOVED"), |_| true);
+        assert_eq!((fatal, cache), (Err("DEVICE_REMOVED"), None));
+        let third = with_cached_device(&mut cache, |_| true, || { created += 1; Ok::<_, &'static str>(created) }, |id| Ok(*id), |_| false).unwrap();
         assert_eq!((third, created, cache), (2, 2, Some(2)));
     }
 

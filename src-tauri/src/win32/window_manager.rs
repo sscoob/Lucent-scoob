@@ -938,7 +938,7 @@ const POLL_NEAR_PX: i32 = 240;
 const HIT_TEST_EVERY: Duration = Duration::from_millis(33);
 const HIT_TEST_IDLE_EVERY: Duration = Duration::from_millis(100);
 const HIT_TEST_HIDDEN_EVERY: Duration = Duration::from_millis(250);
-const HIT_STYLE_REASSERT_EVERY: Duration = Duration::from_secs(1);
+const HIT_STYLE_REASSERT_EVERY: Duration = Duration::from_secs(5);
 
 struct HitTestState {
     last_cursor: Option<POINT>,
@@ -1118,6 +1118,10 @@ pub fn start_hit_testing() {
                 rects: Vec::with_capacity(8),
             };
             loop {
+                if !super::sentinel::display_on() || super::sentinel::session_locked() {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
                 let near = hit_test_tick(&mut state);
                 let sleep_for = if near || state.lingering {
                     HIT_TEST_EVERY
@@ -2049,9 +2053,20 @@ pub fn start_fullscreen_watch(app: AppHandle) {
             let mut stale: HashMap<String, StaleHold> = HashMap::new();
             let mut dwm = super::compositor::RestartWatch::default();
             loop {
+                let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
                 let auto_on = app.state::<AppState>().settings.read().auto_hide_dock;
-                let foreground_changed = wait_watcher_wake(if auto_on { auto_poll.min(FULLSCREEN_POLL) } else { FULLSCREEN_POLL });
+                let poll = if !awake {
+                    Duration::from_secs(2)
+                } else if auto_on {
+                    auto_poll.min(FULLSCREEN_POLL)
+                } else {
+                    FULLSCREEN_POLL
+                };
+                let foreground_changed = wait_watcher_wake(poll);
                 let display_changed = DISPLAY_CHANGED.swap(false, Ordering::SeqCst);
+                if !super::sentinel::display_on() || super::sentinel::session_locked() {
+                    continue;
+                }
 
                 let Some(dock) = app.get_webview_window("dock") else { continue };
                 if cached_hwnd == 0 {
@@ -2091,19 +2106,41 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     }
                 }
 
-                let (enabled, auto_on, edge, dwell_on, desktop_only) = {
+                let (enabled, auto_on, edge, dwell_on, desktop_only, dock_all) = {
                     let s = app.state::<AppState>();
                     let s = s.settings.read();
-                    (s.hide_on_fullscreen, s.auto_hide_dock, DockEdge::parse(&s.position), s.fullscreen_dwell_reveal, s.desktop_only)
+                    (
+                        s.hide_on_fullscreen,
+                        s.auto_hide_dock,
+                        DockEdge::parse(&s.position),
+                        s.fullscreen_dwell_reveal,
+                        s.desktop_only,
+                        s.dock_all_monitors,
+                    )
                 };
-                // Snapshot extra docks once per tick instead of cloning `webview_windows()` 3x per iteration.
-                let docks = extra_docks(&app);
+                // Skip cloning `webview_windows()` on single-monitor setups when extra docks are disabled.
+                let docks = if dock_all { extra_docks(&app) } else { Vec::new() };
                 // The fullscreen rule keeps its own cadence even while auto-hide polls at 35 ms.
                 if foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
                     last_fullscreen_check = Instant::now();
-                    // Query foreground window info and shell notification state ONCE for all docks.
+                    // Query foreground window info once; only call `SHQueryUserNotificationState()` when
+                    // the foreground window is actually a live captioned non-zoomed window covering a monitor.
                     let fg = foreground_info(unsafe { GetForegroundWindow() });
-                    let signal = if enabled { fullscreen_signal() } else { FullscreenSignal::None };
+                    let needs_signal = enabled
+                        && fg.as_ref().is_some_and(|f| {
+                            f.visible
+                                && !f.iconic
+                                && !f.cloaked
+                                && !f.own_process
+                                && !SHELL_CLASSES.contains(&f.class.as_str())
+                                && !f.zoomed
+                                && f.has_caption
+                                && f.rect.left <= f.monitor.left
+                                && f.rect.top <= f.monitor.top
+                                && f.rect.right >= f.monitor.right
+                                && f.rect.bottom >= f.monitor.bottom
+                        });
+                    let signal = if needs_signal { fullscreen_signal() } else { FullscreenSignal::None };
                     let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
                     fullscreen = app_in_front || (enabled && monitor_rect_of(dock_hwnd).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
                     // Each extra dock hides only for a fullscreen app on its own monitor.
@@ -2180,7 +2217,6 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     }
                 }
                 let hide_now = fullscreen && !peek;
-                let toast = app.get_webview_window("toast");
 
                 if hide_now == hidden {
                     if !hidden {
@@ -2205,8 +2241,12 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             s.hold |= (genie && !auto.is_hidden()) || FORCE_REVEAL_MAIN.swap(false, Ordering::SeqCst);
                             s
                         });
+                        let mut vis_changed = false;
                         match sample.and_then(|s| auto.step(auto_on, s, Instant::now())) {
-                            Some(AutoHideEffect::StartHide) => emit_hidden(&app, false, true),
+                            Some(AutoHideEffect::StartHide) => {
+                                vis_changed = true;
+                                emit_hidden(&app, false, true);
+                            }
                             Some(AutoHideEffect::FinishHide) => {
                                 // The window stays shown but empty: no hit rect is registered, so it is
                                 // fully click-through, and nothing is captured. Not SW_HIDE: WebView2
@@ -2214,6 +2254,7 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                                 graphics::set_paused(true);
                             }
                             Some(AutoHideEffect::Reveal) => {
+                                vis_changed = true;
                                 show_no_activate(&dock);
                                 graphics::set_paused(false);
                                 emit_hidden(&app, false, false);
@@ -2222,7 +2263,6 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                         }
                         // Every extra dock slides away on its own, from its own rects and screen edge.
                         extra_auto.retain(|label, _| docks.iter().any(|w| w.label() == label));
-                        let mut vis_changed = false;
                         for window in &docks {
                             let label = window.label().to_string();
                             if extra_hidden.get(&label).copied().unwrap_or(false) {
@@ -2269,29 +2309,31 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                                 }
                             }
                         }
-                        // Watchdog: a hold whose close event never came (pointerleave lost when the window went
-                        // click-through, a drag that lost its pointerup) froze auto-hide, and a stuck capture kept
-                        // the whole dock window eating clicks. The dock closes what it has open (hitRegions.ts).
-                        let now = Instant::now();
-                        let mut dock_hwnds: Vec<(String, HWND)> = Vec::with_capacity(1 + docks.len());
-                        dock_hwnds.push(("dock".to_string(), dock_hwnd));
-                        dock_hwnds.extend(docks.iter().filter_map(|w| Some((w.label().to_string(), HWND(w.hwnd().ok()?.0)))));
-                        stale.retain(|label, _| dock_hwnds.iter().any(|(l, _)| l == label));
-                        for (label, hwnd) in dock_hwnds {
-                            let idle = hold_is_idle(&label, hwnd);
-                            if stale.entry(label.clone()).or_default().step(idle, now) {
-                                eprintln!("[lucent] released a stale hold in {label}");
-                                let _ = app.emit("dock:release-holds", label);
+                        // Watchdog runs on the 1 Hz housekeeping cadence (`STALE_HOLD` is 10 s), not at 28 Hz.
+                        if do_housekeeping {
+                            let now = Instant::now();
+                            let mut dock_hwnds: Vec<(String, HWND)> = Vec::with_capacity(1 + docks.len());
+                            dock_hwnds.push(("dock".to_string(), dock_hwnd));
+                            dock_hwnds.extend(docks.iter().filter_map(|w| Some((w.label().to_string(), HWND(w.hwnd().ok()?.0)))));
+                            stale.retain(|label, _| dock_hwnds.iter().any(|(l, _)| l == label));
+                            for (label, hwnd) in dock_hwnds {
+                                let idle = hold_is_idle(&label, hwnd);
+                                if stale.entry(label.clone()).or_default().step(idle, now) {
+                                    eprintln!("[lucent] released a stale hold in {label}");
+                                    let _ = app.emit("dock:release-holds", label);
+                                }
                             }
                         }
                         if foreground_changed {
                             // The app that just lost the foreground may have been topmost: keep the
                             // overlays above whatever took over (raw Win32, never activates).
+                            let toast = app.get_webview_window("toast");
                             show_overlays(&dock, toast.as_ref());
                         }
                     }
                     continue;
                 }
+                let toast = app.get_webview_window("toast");
 
                 if hide_now {
                     emit_hidden(&app, true, auto.is_hidden());

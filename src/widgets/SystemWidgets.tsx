@@ -401,10 +401,23 @@ function BatteryCompactWidget({ span }: WidgetProps) {
   const charging = preview && !snap ? false : snap.endsWith(":1");
   const Icon = charging ? BatteryCharging : (percent ?? 100) > 70 ? BatteryFull : (percent ?? 100) > 30 ? BatteryMedium : BatteryLow;
   const text = percent === undefined ? "–" : percent === null ? t("metric.plugged") : formatPercent(percent);
+  const iconColor = charging || percent === null || percent === undefined ? "var(--lb-green)" : percent <= 10 ? "var(--lb-red)" : percent <= 20 ? "var(--lb-amber)" : "var(--lb-green)";
+  const tip =
+    percent === undefined
+      ? t("metric.battery")
+      : percent === null
+        ? `${t("metric.battery")} · ${t("metric.plugged")}`
+        : `${formatPercent(percent)} · ${charging ? t("metric.charging") : t("metric.onBattery")}`;
   return (
-    <WidgetCard span={span} title={t("metric.battery")} fit="value">
+    <WidgetCard
+      span={span}
+      title={tip}
+      fit="value"
+      className="cursor-pointer"
+      onClick={() => !preview && void ipc.openTarget("ms-settings:powersleep").catch(() => undefined)}
+    >
       <div className="flex min-w-0 items-center gap-2">
-        <Icon size={16} className="shrink-0" style={{ color: "var(--lb-green)" }} />
+        <Icon size={16} className="shrink-0" style={{ color: iconColor }} />
         <div className="min-w-0 leading-tight">
           <div className="truncate font-semibold tabular-nums">
             <StableValue widest={formatPercent(100)}>{text}</StableValue>

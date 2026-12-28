@@ -347,7 +347,17 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
     [later],
   );
   useEffect(() => {
-    if (radioOn !== false) load(true);
+    if (radioOn === false) {
+      timers.current.forEach((id) => window.clearTimeout(id));
+      timers.current = [];
+      setPwSsid(null);
+      setPassword("");
+      setPwError(null);
+      setEnterpriseSsid(null);
+      setScanning(false);
+      return;
+    }
+    load(true);
   }, [load, radioOn]);
 
   const connect = (ssid: string, key?: string) => {
@@ -671,6 +681,8 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
   const [pinInput, setPinInput] = useState("");
   const pairPromptRef = useRef<BtPrompt | null>(null);
   pairPromptRef.current = pairPrompt;
+  const busyIdRef = useRef<string | null>(null);
+  busyIdRef.current = busyId;
   const alive = useRef(true);
   const scan = useRef(0);
   const timers = useRef<number[]>([]);
@@ -681,7 +693,8 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
       alive.current = false;
       timers.current.forEach((id) => window.clearTimeout(id));
       timers.current = [];
-      if (pairPromptRef.current) void ipc.bluetoothPairRespond(false).catch(() => undefined);
+      // Cancel any active or starting pairing session so the backend deferral never hangs 45 s.
+      if (pairPromptRef.current || busyIdRef.current !== null) void ipc.bluetoothPairRespond(false).catch(() => undefined);
     };
   }, []);
 
@@ -1127,7 +1140,7 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
     { kind: "shutdown", icon: Power },
   ];
 
-  // Layered Escape: inner overlay/sub-view closes one step at a time instead of dismissing the whole menu.
+  // Layered Escape (bubble phase so inline Wi-Fi password & Bluetooth PIN inputs handle Escape first).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
@@ -1149,8 +1162,8 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
         setView("main");
       }
     };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [cellMenu, confirm, powerMenu, view]);
 
   if (view === "wifi") return <WifiView radioOn={wifi} onBack={() => setView("main")} openPage={settingsPage} radio={{ on: wifi, busy: busy === "wifi", onToggle: () => void toggle("wifi") }} />;
@@ -1238,16 +1251,28 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
           className="min-w-0 flex-1 border-none bg-transparent text-[13px] outline-none placeholder:text-[var(--lb-muted)]"
           style={{ color: "var(--lb-text)" }}
           onChange={(e) => {
-            setQuery(e.target.value);
-            setResults([]);
+            const v = e.target.value;
+            setQuery(v);
+            if (!v.trim()) setResults([]);
             setSelected(0);
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
             const count = Math.min(hits?.length ?? 0, PINNED_MAX);
-            if (count && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-              e.preventDefault();
-              setSelected((i) => (i + (e.key === "ArrowUp" ? -1 : 1) + count) % count);
+            if (count) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSelected((i) => (i + 6 < count ? i + 6 : i % 6));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSelected((i) => (i - 6 >= 0 ? i - 6 : Math.min(count - 1, i + Math.floor((count - 1 - i) / 6) * 6)));
+              } else if (e.key === "ArrowRight" && e.currentTarget.selectionStart === query.length) {
+                e.preventDefault();
+                setSelected((i) => (i + 1) % count);
+              } else if (e.key === "ArrowLeft" && e.currentTarget.selectionStart === 0) {
+                e.preventDefault();
+                setSelected((i) => (i - 1 + count) % count);
+              }
             }
             if (e.key === "Enter" && hits?.[selected]) launch(hits[selected].path, e.ctrlKey && e.shiftKey);
             if (e.key === "Escape" && query) {
@@ -1389,7 +1414,7 @@ export function MenuGlass() {
       timer = window.setTimeout(() => {
         const r = card.getBoundingClientRect();
         if (!isExtraDock) void ipc.setMenuBackdrop([r.left, r.top, r.width, r.height]).catch(() => undefined);
-      }, 480);
+      }, 180);
     };
     const observer = new ResizeObserver(send);
     observer.observe(card);

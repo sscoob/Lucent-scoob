@@ -11,7 +11,7 @@ import { availableMonitors, getCurrentWindow, monitorFromPoint } from "@tauri-ap
 import { Music, Pause, PictureInPicture2, Play, SkipBack, SkipForward, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
-import { useHub } from "../engine/DataHub";
+import { getHub, useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { clamp, formatClock } from "../lib/format";
 import { broadcast, errorMessage, ipc, subscribe } from "../lib/ipc";
@@ -257,7 +257,9 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
     };
     paint();
     if (!playing || preview || hidden || drag !== null) return;
-    const everyMs = clamp(Math.round(media.durationMs / 400), 100, 1000);
+    // Floor to 500 ms (1000 ms in eco) so the transparent dock window isn't re-composited at 10 Hz for shorts.
+    const minEvery = getHub().settings?.ecoMode ? 1000 : 500;
+    const everyMs = clamp(Math.round(media.durationMs / 400), minEvery, 1000);
     const timer = window.setInterval(paint, everyMs);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `currentPos` reads media/held/playing

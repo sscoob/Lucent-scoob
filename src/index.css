@@ -593,9 +593,9 @@ html[data-hidden="true"] *::after {
   transform: scale(0.94);
 }
 .lb-tray-tip {
-  /* Portalled to <body>, viewport coordinates: above every popover card. */
+  /* Portalled to <body>, viewport coordinates: above popover cards (z-50), below right-click TrayMenu (z-100). */
   position: fixed;
-  z-index: 110;
+  z-index: 90;
   pointer-events: none;
   /* `left` is set (clamped inside the window) by HiddenTrayButton. */
   transform: translateY(calc(-100% - 9px));

@@ -414,10 +414,14 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
 function program(gl: WebGL2RenderingContext, frag: string): WebGLProgram {
   const p = gl.createProgram();
   if (!p) throw new Error("createProgram failed");
-  gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, VERT));
-  gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, frag));
+  const vs = compile(gl, gl.VERTEX_SHADER, VERT);
+  const fs = compile(gl, gl.FRAGMENT_SHADER, frag);
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
   gl.bindAttribLocation(p, 0, "a_pos");
   gl.linkProgram(p);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? "link failed");
   return p;
 }
@@ -509,6 +513,7 @@ class GlassRenderer {
   private gauss: WebGLProgram;
   private comp: WebGLProgram;
   private vao: WebGLVertexArrayObject;
+  private vbo: WebGLBuffer;
   private source: WebGLTexture | null = null;
   private srcW = 0;
   private srcH = 0;
@@ -542,6 +547,7 @@ class GlassRenderer {
     const vbo = gl.createBuffer();
     if (!vao || !vbo) throw new Error("buffer allocation failed");
     this.vao = vao;
+    this.vbo = vbo;
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     // Single oversized triangle covering clip space.
@@ -806,6 +812,7 @@ class GlassRenderer {
     gl.deleteProgram(this.up);
     gl.deleteProgram(this.gauss);
     gl.deleteProgram(this.comp);
+    gl.deleteBuffer(this.vbo);
     gl.deleteVertexArray(this.vao);
   }
 }
@@ -862,7 +869,12 @@ function smoothstep(a: number, b: number, x: number): number {
 let probe: CanvasRenderingContext2D | null = null;
 /** Any CSS colour (the ambient palette is oklch) -> sRGB 0..1, rasterised by a 1×1 canvas. */
 function cssRgb(css: string): [number, number, number] {
-  probe ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  if (!probe) {
+    const c = document.createElement("canvas");
+    c.width = 1;
+    c.height = 1;
+    probe = c.getContext("2d", { willReadFrequently: true });
+  }
   if (!probe) return [1, 1, 1];
   probe.clearRect(0, 0, 1, 1);
   probe.fillStyle = "#fff";
@@ -1034,16 +1046,29 @@ export function LiquidGlassCanvas(props: {
     };
     const scheduleDraw = (paced = false) => {
       if (disposed || lost || hidden.current) return;
-      if (!paced && paceTimer) {
+      if (paced) {
+        if (raf || paceTimer) return;
+        const remain = nextFrame - performance.now();
+        if (remain > 2) {
+          paceTimer = window.setTimeout(() => {
+            paceTimer = 0;
+            if (!disposed && !lost && !hidden.current && !raf) {
+              paced60 = true;
+              raf = requestAnimationFrame(draw);
+            }
+          }, Math.floor(remain - 1));
+          return;
+        }
+        paced60 = true;
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+      if (paceTimer) {
         window.clearTimeout(paceTimer);
         paceTimer = 0;
       }
-      if (!raf) {
-        paced60 = paced;
-        raf = requestAnimationFrame(draw);
-      } else if (!paced) {
-        paced60 = false;
-      }
+      paced60 = false;
+      if (!raf) raf = requestAnimationFrame(draw);
     };
     redraw.current = scheduleDraw;
 
@@ -1100,9 +1125,14 @@ export function LiquidGlassCanvas(props: {
     const ro = new ResizeObserver(resize);
     ro.observe(canvas, { box: "device-pixel-content-box" });
 
-    // Cursor droplet: composite-only redraws, one per animation frame at most.
+    // Cursor droplet: composite-only redraws, paced to 60 Hz (avoids 165 Hz GPU churn) and skipped when bulge is off.
+    let hoverWasActive = false;
     const offHover = onGlassHover(() => {
-      if (hasFrame) scheduleDraw();
+      if (!hasFrame || !bulgeRef.current) return;
+      const active = getGlassHover().active > 0.001;
+      if (!active && !hoverWasActive) return;
+      hoverWasActive = active;
+      scheduleDraw(true);
     });
 
     // preventDefault keeps the context restorable; once it is back the effect runs again.

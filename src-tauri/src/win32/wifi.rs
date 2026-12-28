@@ -21,7 +21,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
     WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanReasonCodeToString, WlanRegisterNotification, WlanScan,
     WlanSetProfile, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile, wlan_interface_state_connected,
-    wlan_interface_state_not_ready, wlan_notification_acm_connection_attempt_fail, wlan_notification_acm_connection_complete,
+    wlan_interface_state_not_ready, wlan_notification_acm_connection_complete,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -288,9 +288,26 @@ pub fn build_profile_xml(
 }
 
 struct AcmWaiter {
+    interface: GUID,
     target_ssid: String,
     result: Mutex<Option<Result<(), u32>>>,
     cvar: Condvar,
+}
+
+/// RAII guard: unregisters the WLAN ACM notification callback BEFORE `waiter` drops (even on unwind).
+struct AcmRegistration {
+    handle: HANDLE,
+    active: bool,
+}
+
+impl Drop for AcmRegistration {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = WlanRegisterNotification(self.handle, WLAN_NOTIFICATION_SOURCE_NONE, true, None, None, None, None);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn acm_callback(data: *mut L2_NOTIFICATION_DATA, context: *mut core::ffi::c_void) {
@@ -301,28 +318,27 @@ unsafe extern "system" fn acm_callback(data: *mut L2_NOTIFICATION_DATA, context:
     if data.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM {
         return;
     }
-    let code = data.NotificationCode;
+    // Wait for `connection_complete` (the true terminal ACM event): `connection_attempt_fail` fires
+    // per individual BSSID/band attempt while Windows is still trying other APs on dual-band networks.
     let complete = wlan_notification_acm_connection_complete.0 as u32;
-    let failed = wlan_notification_acm_connection_attempt_fail.0 as u32;
-    if code != complete && code != failed {
+    if data.NotificationCode != complete {
         return;
     }
     if data.pData.is_null() || (data.dwDataSize as usize) < std::mem::size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>() {
         return;
     }
     let info = unsafe { &*(data.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA) };
+    let waiter = unsafe { &*(context as *const AcmWaiter) };
+    if data.InterfaceGuid != waiter.interface {
+        return;
+    }
     let len = (info.dot11Ssid.uSSIDLength as usize).min(32);
     let ssid = String::from_utf8_lossy(&info.dot11Ssid.ucSSID[..len]);
-    let waiter = unsafe { &*(context as *const AcmWaiter) };
     if ssid != waiter.target_ssid {
         return;
     }
-    let outcome = if code == complete && info.wlanReasonCode == 0 {
-        Ok(())
-    } else {
-        Err(info.wlanReasonCode)
-    };
-    let mut slot = waiter.result.lock().unwrap();
+    let outcome = if info.wlanReasonCode == 0 { Ok(()) } else { Err(info.wlanReasonCode) };
+    let mut slot = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         *slot = Some(outcome);
         waiter.cvar.notify_all();
@@ -395,7 +411,10 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     };
 
     // Wait for real Windows ACM completion instead of returning immediately on async start.
+    // `waiter` is declared before `reg`, so Rust's LIFO drop order guarantees `AcmRegistration`
+    // unregisters the callback before `waiter` is freed, even on unwind.
     let waiter = Box::new(AcmWaiter {
+        interface: wlan.interface,
         target_ssid: ssid.to_string(),
         result: Mutex::new(None),
         cvar: Condvar::new(),
@@ -412,6 +431,7 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
             None,
         )
     };
+    let reg = AcmRegistration { handle: wlan.handle, active: reg_code == 0 };
 
     let text = wide(&profile_or_xml);
     let mut dot11: DOT11_SSID = first.dot11Ssid;
@@ -426,14 +446,14 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     let start_code = unsafe { WlanConnect(wlan.handle, &wlan.interface, &params, None) };
     let outcome = if start_code != 0 {
         Err(format!("Windows refused the connection ({start_code})"))
-    } else if reg_code != 0 {
+    } else if !reg.active {
         Ok(())
     } else {
         let deadline = Instant::now() + CONNECT_WAIT;
-        let mut slot = waiter.result.lock().unwrap();
+        let mut slot = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
         while slot.is_none() {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (guard, timeout) = waiter.cvar.wait_timeout(slot, rem).unwrap();
+            let (guard, timeout) = waiter.cvar.wait_timeout(slot, rem).unwrap_or_else(|e| e.into_inner());
             slot = guard;
             if timeout.timed_out() {
                 break;
@@ -461,12 +481,7 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
         }
     };
 
-    // Unregister callback BEFORE `waiter` drops so Windows never invokes a dangling pointer.
-    if reg_code == 0 {
-        unsafe {
-            let _ = WlanRegisterNotification(wlan.handle, WLAN_NOTIFICATION_SOURCE_NONE, true, None, None, None, None);
-        }
-    }
+    drop(reg);
     drop(waiter);
 
     if outcome.is_err() {

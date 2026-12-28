@@ -8,17 +8,14 @@ use base64::engine::general_purpose::STANDARD;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GetDC, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
-    STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -142,33 +139,74 @@ static PINNED_CACHE: Lazy<Mutex<Option<(Instant, Vec<(String, String, Option<Str
 
 type StaJob = Box<dyn FnOnce() + Send>;
 
-/// Dedicated single-threaded-apartment worker. Shell APIs (SHGetFileInfoW, IShellLinkW) require
-/// an STA; Tauri's blocking pool threads may already be MTA, where those calls fail.
-static STA: Lazy<Mutex<std::sync::mpsc::Sender<StaJob>>> = Lazy::new(|| {
+struct StaQueue {
+    tx: std::sync::mpsc::Sender<StaJob>,
+    wake: isize,
+}
+
+/// Dedicated single-threaded-apartment worker with a real Win32 message pump.
+/// Shell APIs (SHGetFileInfoW, IShellLinkW, IPropertyStore) require an STA; pumping COM/OLE
+/// messages prevents cross-apartment proxy/handle buildup and OS threadpool expansion.
+static STA: Lazy<Mutex<StaQueue>> = Lazy::new(|| {
+    use windows::Win32::Foundation::WAIT_FAILED;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+        QS_ALLINPUT, TranslateMessage,
+    };
     let (tx, rx) = std::sync::mpsc::channel::<StaJob>();
+    let wake = unsafe { CreateEventW(None, false, false, None) }.expect("create shell STA event");
+    let wake_raw = wake.0 as isize;
     std::thread::Builder::new()
         .name("lucent-shell-sta".into())
         .spawn(move || {
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-                eprintln!("[lucent] shell STA init failed: {hr:?}");
+            let _com = super::ComApartment::sta();
+            let event = HANDLE(wake_raw as *mut core::ffi::c_void);
+            let pump = || unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            };
+            loop {
+                pump();
+                while let Ok(job) = rx.try_recv() {
+                    job();
+                    pump();
+                }
+                let wait = unsafe { MsgWaitForMultipleObjectsEx(Some(&[event]), u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                if wait == WAIT_FAILED {
+                    if let Ok(job) = rx.recv() {
+                        job();
+                    } else {
+                        break;
+                    }
+                }
             }
-            for job in rx {
-                job();
+            unsafe {
+                let _ = CloseHandle(event);
             }
-            if hr.is_ok() { unsafe { CoUninitialize() }; }
         })
         .expect("spawn shell STA thread");
-    Mutex::new(tx)
+    let _ = unsafe { SetEvent(wake) };
+    Mutex::new(StaQueue { tx, wake: wake_raw })
 });
 
 /// Run `f` on the shell STA thread and wait for its result.
 pub(crate) fn with_com<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use windows::Win32::System::Threading::SetEvent;
     let (tx, rx) = std::sync::mpsc::channel();
     let job: StaJob = Box::new(move || {
         let _ = tx.send(f());
     });
-    STA.lock().send(job).ok()?;
+    {
+        let sta = STA.lock();
+        sta.tx.send(job).ok()?;
+        unsafe {
+            let _ = SetEvent(HANDLE(sta.wake as *mut core::ffi::c_void));
+        }
+    }
     rx.recv_timeout(Duration::from_secs(10)).ok()
 }
 
@@ -595,8 +633,17 @@ mod order_tests {
     }
 }
 
-static SHORTCUT_AUMID_CACHE: Lazy<Mutex<std::collections::HashMap<String, Option<String>>>> =
-    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static SHORTCUT_AUMID_CACHE: Lazy<Mutex<LruCache<(u64, Option<String>)>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(256)));
+
+fn path_mtime_secs(path: &str) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Read `PKEY_AppUserModel_ID` from a `.lnk` file via the Shell property store (how Windows' own
 /// taskbar matches File Explorer, PWAs, Store `.lnk` pins, and Electron/Squirrel shortcuts to windows).
@@ -617,7 +664,7 @@ fn shortcut_aumid_uncached(path: &str) -> Option<String> {
 }
 
 /// Effective AUMID of a pin target: either from `shell:AppsFolder\<AUMID>` or cached from a `.lnk`'s
-/// `PKEY_AppUserModel_ID` property store.
+/// `PKEY_AppUserModel_ID` property store (invalidated when the shortcut's mtime changes).
 pub fn pin_aumid_of(target: &str) -> Option<String> {
     if let Some(aumid) = target.strip_prefix(super::app_search::APPS_FOLDER_PREFIX) {
         return (!aumid.is_empty()).then(|| aumid.to_string());
@@ -626,12 +673,15 @@ pub fn pin_aumid_of(target: &str) -> Option<String> {
         return None;
     }
     let key = target.to_ascii_lowercase();
-    if let Some(cached) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
-        return cached.clone();
+    let mtime = path_mtime_secs(target);
+    if let Some((cached_mtime, cached)) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
+        if cached_mtime == mtime {
+            return cached;
+        }
     }
     let owned = target.to_string();
     let found = with_com(move || shortcut_aumid_uncached(&owned)).flatten();
-    SHORTCUT_AUMID_CACHE.lock().insert(key, found.clone());
+    SHORTCUT_AUMID_CACHE.lock().insert(key, (mtime, found.clone()));
     found
 }
 
@@ -740,16 +790,25 @@ pub fn list_apps() -> Vec<AppEntry> {
     let mut used = vec![false; raw.len()];
     let mut out = Vec::new();
 
-    let mut installs: Vec<String> = Vec::new();
+    let mut seen_exes: Vec<String> = Vec::new();
+    let mut seen_aumids: Vec<String> = Vec::new();
     for pin in pins() {
-        // Pinned again after an update moved it: one icon.
-        if let Some(exe) = pin.exe.as_deref().filter(|e| versioned_root(e).is_some()) {
-            if installs.iter().any(|seen| same_install(seen, exe)) {
+        let pin_aumid = pin_aumid_of(&pin.target);
+        // Legacy duplicate pins (root stub + app-1.0.x, or Store .lnk + shell:AppsFolder\<AUMID>): one icon.
+        if let Some(exe) = pin.exe.as_deref() {
+            if seen_exes.iter().any(|seen| same_app(seen, exe)) {
                 continue;
             }
-            installs.push(exe.to_string());
         }
-        let pin_aumid = pin_aumid_of(&pin.target);
+        if let Some(aumid) = pin_aumid.as_deref() {
+            if seen_aumids.iter().any(|seen| seen.eq_ignore_ascii_case(aumid)) {
+                continue;
+            }
+            seen_aumids.push(aumid.to_string());
+        }
+        if let Some(exe) = pin.exe.as_deref().filter(|e| !is_browser_proxy(e)) {
+            seen_exes.push(exe.to_string());
+        }
         let mut windows = Vec::new();
         let mut matched_exe: Option<String> = None;
         for (i, w) in raw.iter().enumerate() {
@@ -942,8 +1001,9 @@ fn icon_size(icon: HICON) -> i32 {
     }
 }
 
-/// Render an HICON into straight-alpha RGBA and encode as PNG.
-pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
+/// Render an HICON into straight-alpha RGBA + its FNV-1a pixel hash (so callers like `tray_host`
+/// can skip expensive PNG deflate + Base64 encoding when an app re-sends identical icon pixels).
+pub fn hicon_to_rgba(icon: HICON) -> Option<(u32, Vec<u8>, u64)> {
     let size = icon_size(icon).min(64).max(32);
     unsafe {
         let color = DibCanvas::new(size, size)?;
@@ -960,6 +1020,7 @@ pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
             Some(mask.pixels().to_vec())
         };
 
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (size as u64);
         for (i, p) in px.chunks_exact(4).enumerate() {
             let (b, g, r) = (p[0], p[1], p[2]);
             let a = match &mask_pixels {
@@ -967,20 +1028,31 @@ pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
                 // Mask: black = opaque, white = transparent.
                 Some(m) => if m[i * 4] == 0 { 255 } else { 0 },
             };
-            if has_alpha && a > 0 && a < 255 {
+            let pixel = if has_alpha && a > 0 && a < 255 {
                 // DIB from DrawIconEx is premultiplied; un-premultiply for PNG.
                 let un = |c: u8| ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                rgba.extend_from_slice(&[un(r), un(g), un(b), a]);
+                [un(r), un(g), un(b), a]
             } else {
-                rgba.extend_from_slice(&[r, g, b, a]);
-            }
+                [r, g, b, a]
+            };
+            hash = (hash ^ u32::from_le_bytes(pixel) as u64).wrapping_mul(0x0100_0000_01b3);
+            rgba.extend_from_slice(&pixel);
         }
-
-        let img = image::RgbaImage::from_raw(size as u32, size as u32, rgba)?;
-        let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-        Some(png)
+        Some((size as u32, rgba, hash))
     }
+}
+
+pub fn rgba_to_png(size: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
+    let img = image::RgbaImage::from_raw(size, size, rgba)?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
+
+/// Render an HICON into straight-alpha RGBA and encode as PNG.
+pub fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
+    let (size, rgba, _) = hicon_to_rgba(icon)?;
+    rgba_to_png(size, rgba)
 }
 
 fn file_icon(path: &str) -> Option<HICON> {
@@ -1150,12 +1222,22 @@ fn disk_icon_path(key: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{hash:016x}.png")))
 }
 
+/// 64x64 icon directly from an `.exe`'s embedded resource (avoids `IShellItemImageFactory`
+/// loading `thumbcache`/`windows.storage` threadpool workers for ordinary executables).
+fn exe_icon_64(path: &str) -> Option<HICON> {
+    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    let wpath = wide(path);
+    let mut icon = HICON::default();
+    let ok = unsafe { SHDefExtractIconW(PCWSTR(wpath.as_ptr()), 0, 0, Some(&mut icon), None, 64) };
+    (ok.is_ok() && !icon.is_invalid()).then_some(icon)
+}
+
 /// Data URL for an icon key (file path, or `hwnd:<n>`), served from the bounded LRU cache.
 pub fn icon_data_url(key: &str) -> Option<String> {
-    if let Some(hit) = ICON_CACHE.lock().get(key) {
+    let cache_key = key.to_ascii_lowercase();
+    if let Some(hit) = ICON_CACHE.lock().get(&cache_key) {
         return Some(hit);
     }
-    let asked = key;
     let key = current_exe(key);
     let key = key.as_str();
     let png = if let Some(raw) = key.strip_prefix("hwnd:") {
@@ -1163,40 +1245,45 @@ pub fn icon_data_url(key: &str) -> Option<String> {
             // Window icons are owned by the window; never destroy them.
             window_icon(HWND(h as isize as *mut core::ffi::c_void)).and_then(hicon_to_png)
         })
-    } else if let Some(bytes) = disk_icon_path(key).and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes)
     } else {
-        let path = key.to_string();
-        let png = with_com(move || {
-            let packaged = path.starts_with(super::app_search::APPS_FOLDER_PREFIX);
-            if packaged || path.to_ascii_lowercase().ends_with(".exe") {
-                if let Some(png) = shell_image_png(&path) {
-                    return Some(png);
+        let disk = disk_icon_path(key);
+        if let Some(bytes) = disk.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            Some(bytes)
+        } else {
+            let path = key.to_string();
+            let png = with_com(move || {
+                let packaged = path.starts_with(super::app_search::APPS_FOLDER_PREFIX);
+                if packaged {
+                    if let Some(png) = shell_image_png(&path) {
+                        return Some(png);
+                    }
                 }
-            }
-            let icon = if packaged {
-                shell_item_icon(&path)
-            } else if is_shortcut(&path) {
-                shortcut_target_icon(&path).or_else(|| file_icon(&path))
-            } else {
-                file_icon(&path)
-            };
-            icon.and_then(|icon| {
-                let png = hicon_to_png(icon);
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                png
+                let icon = if packaged {
+                    shell_item_icon(&path)
+                } else if is_shortcut(&path) {
+                    shortcut_target_icon(&path).or_else(|| file_icon(&path))
+                } else if path.to_ascii_lowercase().ends_with(".exe") {
+                    exe_icon_64(&path).or_else(|| file_icon(&path))
+                } else {
+                    file_icon(&path)
+                };
+                icon.and_then(|icon| {
+                    let png = hicon_to_png(icon);
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                    png
+                })
             })
-        })
-        .flatten();
-        if let (Some(bytes), Some(file)) = (&png, disk_icon_path(key)) {
-            let _ = std::fs::write(file, bytes);
+            .flatten();
+            if let (Some(bytes), Some(file)) = (&png, disk) {
+                let _ = std::fs::write(file, bytes);
+            }
+            png
         }
-        png
     };
     let url = png.map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)))?;
-    ICON_CACHE.lock().insert(asked.to_string(), url.clone());
+    ICON_CACHE.lock().insert(cache_key, url.clone());
     Some(url)
 }
 
@@ -1507,11 +1594,8 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
     std::thread::Builder::new()
         .name("lucent-launch".into())
         .spawn(move || {
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let _com = super::ComApartment::sta();
             let out = job();
-            if hr.is_ok() {
-                unsafe { CoUninitialize() };
-            }
             let _ = tx.send(out);
         })
         .map_err(|e| e.to_string())?;
@@ -1622,12 +1706,8 @@ pub fn shell_exec_sta(verb: &'static str, target: &'static str, args: Option<&'s
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            let out = shell_exec(verb, target, args, show);
-            if hr.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            out
+            let _com = super::ComApartment::sta();
+            shell_exec(verb, target, args, show)
         })
         .map_err(|e| e.to_string())?
         .join()

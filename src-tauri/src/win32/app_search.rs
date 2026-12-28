@@ -503,7 +503,6 @@ pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync 
 
 fn watch_loop() {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop, SHCNE_CREATE, SHCNE_DELETE,
@@ -516,8 +515,8 @@ fn watch_loop() {
         WINDOW_STYLE, WNDCLASSW,
     };
     use windows::core::w;
+    let _com = super::ComApartment::sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("LucentAppIndexWatch");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(watch_proc), hInstance: instance.into(), lpszClassName: class, ..Default::default() });

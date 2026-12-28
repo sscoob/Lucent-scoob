@@ -421,6 +421,8 @@ export const pt: Dictionary = {
   "metric.battery": "Bateria",
   "metric.storage": "Espaço livre",
   "metric.plugged": "Na tomada",
+  "metric.charging": "Carregando",
+  "metric.onBattery": "Na bateria",
   "storage.freeOf": "{free} livres de {total}",
   "apps.none": "Nenhum aplicativo",
   "apps.newWindow": "Nova janela",

@@ -127,6 +127,14 @@ const AppButton = memo(function AppButton(props: {
       .then((rect) => ipc.activateWindow(hwnd, getHub().settings?.macosWindowAnimation === false ? undefined : rect))
       .catch((e) => onError(errorMessage(e)));
 
+  const ctxSeq = useRef(0);
+  useEffect(() => {
+    if (!bouncing) return;
+    // Under prefers-reduced-motion: reduce, CSS animation:none suppresses onAnimationIteration.
+    const t = window.setTimeout(() => setBouncing(false), window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 300 : 10_500);
+    return () => window.clearTimeout(t);
+  }, [bouncing]);
+
   // The click minimizes when this window is in front: its genie snapshot starts on the press.
   const press = () => {
     if (app.windows.length === 1 && !app.windows[0].isMinimized && getHub().settings?.macosWindowAnimation !== false) {
@@ -272,11 +280,12 @@ const AppButton = memo(function AppButton(props: {
           e.preventDefault();
           e.stopPropagation();
           onDismissPreview();
+          const seq = ++ctxSeq.current;
           setCtx({ x: e.clientX, y: e.clientY });
           setRecent([]);
           setProfiles([]);
-          if (app.launchPath) void ipc.browserProfiles(app.launchPath).then(setProfiles).catch(() => undefined);
-          if (app.exePath) void ipc.appRecentFiles(app.exePath).then(setRecent).catch(() => undefined);
+          if (app.launchPath) void ipc.browserProfiles(app.launchPath).then((p) => ctxSeq.current === seq && setProfiles(p)).catch(() => undefined);
+          if (app.exePath) void ipc.appRecentFiles(app.exePath).then((r) => ctxSeq.current === seq && setRecent(r)).catch(() => undefined);
         }}
         onAuxClick={(e) => {
           if (e.button !== 1) return;
@@ -515,6 +524,9 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       window.clearTimeout(timer);
     };
   }, [preview]);
+  const appsSnapshotRef = useRef(apps);
+  appsSnapshotRef.current = apps;
+  const appHwndSig = apps.map((a) => `${a.id}:${a.windows.map((w) => w.hwnd).join(",")}`).join("|");
   useEffect(() => {
     if (preview || isExtraDock || slidAway) return;
     let alive = true;
@@ -523,9 +535,10 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       void screenOrigin()
         .then((origin) => {
           if (!alive) return;
+          const currentApps = appsSnapshotRef.current;
           const icons = !genie
             ? []
-            : apps.flatMap((a) => {
+            : currentApps.flatMap((a) => {
                 const el = document.querySelector(`[data-app-id="${CSS.escape(a.id)}"] [data-mag-icon]`);
                 if (!el) return [];
                 const rect = toScreen(el.getBoundingClientRect(), origin);
@@ -542,7 +555,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [apps, preview, genie, slidAway, edge, relaid]);
+  }, [appHwndSig, preview, genie, slidAway, edge, relaid]);
 
   // Files dragged from Explorer: Tauri's native drop handler gives real paths (HTML5 drop does not).
   const [dropId, setDropId] = useState<string | null>(null);
@@ -620,8 +633,16 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
         .then((list) => {
           if (!alive) return;
           const next = preview ? list.slice(0, 5) : list;
-          // Same apps, windows and titles: no re-render of every icon (and icon-rect pass) every 1.5 s.
-          setApps((prev) => samePayload(prev, next) ? prev : next);
+          // Preserve per-item object identity on unchanged entries so memo(AppButton) skips re-rendering
+          // all 15–20 dock icons whenever a single browser tab or Discord unread title updates.
+          setApps((prev) => {
+            if (samePayload(prev, next)) return prev;
+            const prevById = new Map(prev.map((a) => [a.id, a]));
+            return next.map((a) => {
+              const old = prevById.get(a.id);
+              return old && samePayload(old, a) ? old : a;
+            });
+          });
         })
         .catch((e) => alive && setError(errorMessage(e)))
         .finally(() => (pending = false));

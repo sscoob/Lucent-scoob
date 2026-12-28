@@ -92,13 +92,10 @@ pub fn domain_from_url(raw: &str) -> Option<String> {
     }
 }
 
-fn browser_url(automation: &IUIAutomation, hwnd: HWND) -> Option<String> {
+fn browser_url(automation: &IUIAutomation, condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition, hwnd: HWND) -> Option<String> {
     unsafe {
         let root = automation.ElementFromHandle(hwnd).ok()?;
-        let condition = automation
-            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0))
-            .ok()?;
-        let edit = root.FindFirst(TreeScope_Descendants, &condition).ok()?;
+        let edit = root.FindFirst(TreeScope_Descendants, condition).ok()?;
         let value = edit.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok()?;
         let text = windows::core::BSTR::try_from(&value).ok()?.to_string();
         if text.is_empty() { None } else { Some(text) }
@@ -120,10 +117,45 @@ fn credit_elapsed_ms(carry_ms: &mut u64, dt_ms: u64, active: bool) -> i64 {
     secs
 }
 
+/// Pure fullscreen check matching `window_manager`: a normal maximized window with a hidden taskbar
+/// covers the monitor but keeps its caption/resize frame (`zoomed && (has_caption || has_thick_frame)`).
+/// Only true borderless/video fullscreen windows keep counting past the 5-minute idle cutoff.
+fn is_true_fullscreen(rect: RECT, monitor: RECT, zoomed: bool, has_caption: bool, has_thick_frame: bool) -> bool {
+    if monitor.right <= monitor.left || monitor.bottom <= monitor.top {
+        return false;
+    }
+    let covers = rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom;
+    if !covers {
+        return false;
+    }
+    if zoomed {
+        return !has_caption && !has_thick_frame;
+    }
+    !has_caption
+}
+
 fn is_fullscreen_window(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, IsZoomed, WS_CAPTION, WS_THICKFRAME};
     unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+        let has_thick_frame = style & WS_THICKFRAME.0 != 0;
         let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
+        let ext_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top;
+        if !ext_ok && GetWindowRect(hwnd, &mut rect).is_err() {
             return false;
         }
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -137,13 +169,7 @@ fn is_fullscreen_window(hwnd: HWND) -> bool {
         if !GetMonitorInfoW(mon, &mut info).as_bool() {
             return false;
         }
-        let m = info.rcMonitor;
-        m.right > m.left
-            && m.bottom > m.top
-            && rect.left <= m.left
-            && rect.top <= m.top
-            && rect.right >= m.right
-            && rect.bottom >= m.bottom
+        is_true_fullscreen(rect, info.rcMonitor, zoomed, has_caption, has_thick_frame)
     }
 }
 
@@ -158,12 +184,14 @@ pub fn start(app: AppHandle) {
     std::thread::Builder::new()
         .name("lucent-screentime".into())
         .spawn(move || {
+            use chrono::Datelike;
             let _com = crate::win32::ComApartment::mta();
-            let mut automation: Option<IUIAutomation> = None;
+            let mut automation: Option<(IUIAutomation, windows::Win32::UI::Accessibility::IUIAutomationCondition)> = None;
             let mut automation_tried = false;
             let mut domain_cache: HashMap<(isize, String), Option<String>> = HashMap::new();
-            // Cache the last foreground HWND -> (pid, label, lower) so steady focus avoids OpenProcess every second.
-            let mut last_fg: Option<(isize, u32, String, String)> = None;
+            // Cache (raw_hwnd, raw_pid) -> (resolved_pid, label, lower) so steady focus avoids OpenProcess every 1s.
+            let mut last_fg: Option<(isize, u32, u32, String, String)> = None;
+            let mut last_day: (i32, u32, String) = (0, 0, String::new());
             let mut last_uia = Instant::now() - UIA_COOLDOWN;
             let mut last_flush = Instant::now();
             let mut last_prune = Instant::now() - Duration::from_secs(3600);
@@ -172,7 +200,8 @@ pub fn start(app: AppHandle) {
             let own_pid = std::process::id();
 
             loop {
-                std::thread::sleep(Duration::from_secs(1));
+                let awake_before = !sentinel::session_locked() && sentinel::display_on();
+                std::thread::sleep(Duration::from_secs(if awake_before { 1 } else { 5 }));
                 let now_mono = Instant::now();
                 let dt_ms = now_mono.saturating_duration_since(last_tick).as_millis() as u64;
                 last_tick = now_mono;
@@ -182,17 +211,22 @@ pub fn start(app: AppHandle) {
                 let mut credited = false;
                 if screen_awake && !fg.is_invalid() {
                     let raw = fg.0 as isize;
-                    let pid = resolve_window_pid(fg);
+                    let raw_pid = super::apps_enum::window_pid(fg);
                     let resolved = match &last_fg {
-                        Some((h, p, label, lower)) if *h == raw && *p == pid => Some((label.clone(), lower.clone())),
-                        _ => process_image_path(pid).map(|exe| {
-                            let label = app_label(&exe);
-                            let lower = label.to_ascii_lowercase();
-                            last_fg = Some((raw, pid, label.clone(), lower.clone()));
-                            (label, lower)
-                        }),
+                        Some((h, rp, pid, label, lower)) if *h == raw && *rp == raw_pid => {
+                            Some((*pid, label.clone(), lower.clone()))
+                        }
+                        _ => {
+                            let pid = resolve_window_pid(fg);
+                            process_image_path(pid).map(|exe| {
+                                let label = app_label(&exe);
+                                let lower = label.to_ascii_lowercase();
+                                last_fg = Some((raw, raw_pid, pid, label.clone(), lower.clone()));
+                                (pid, label, lower)
+                            })
+                        }
                     };
-                    if let Some((label, lower)) = resolved {
+                    if let Some((pid, label, lower)) = resolved {
                         // Lock screen, logon UI, and Lucent's own windows never count.
                         if lower != "lockapp" && lower != "logonui" && lower != "lucent" && pid != own_pid {
                             let user_active = idle_ms() < IDLE_CUTOFF_MS
@@ -206,9 +240,21 @@ pub fn start(app: AppHandle) {
                                 if BROWSERS.contains(&lower.as_str()) {
                                     if !automation_tried {
                                         automation_tried = true;
-                                        automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+                                        automation = unsafe {
+                                            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                                                .ok()
+                                                .and_then(|a| {
+                                                    let cond = a
+                                                        .CreatePropertyCondition(
+                                                            UIA_ControlTypePropertyId,
+                                                            &VARIANT::from(UIA_EditControlTypeId.0),
+                                                        )
+                                                        .ok()?;
+                                                    Some((a, cond))
+                                                })
+                                        };
                                     }
-                                    if let Some(automation) = &automation {
+                                    if let Some((automation, condition)) = &automation {
                                         let title = window_title(fg);
                                         let norm = normalize_browser_title(&title).to_string();
                                         let key = (raw, norm);
@@ -218,7 +264,7 @@ pub fn start(app: AppHandle) {
                                             }
                                         } else if last_uia.elapsed() >= UIA_COOLDOWN {
                                             last_uia = Instant::now();
-                                            let found = browser_url(automation, fg).and_then(|u| domain_from_url(&u));
+                                            let found = browser_url(automation, condition, fg).and_then(|u| domain_from_url(&u));
                                             if let Some(d) = &found {
                                                 domain = d.clone();
                                             }
@@ -230,8 +276,10 @@ pub fn start(app: AppHandle) {
                                     }
                                 }
                                 let now = Local::now();
-                                let day = now.format("%Y-%m-%d").to_string();
-                                *PENDING.lock().entry((day, now.hour(), label, domain)).or_insert(0) += secs;
+                                if last_day.0 != now.year() || last_day.1 != now.ordinal() {
+                                    last_day = (now.year(), now.ordinal(), now.format("%Y-%m-%d").to_string());
+                                }
+                                *PENDING.lock().entry((last_day.2.clone(), now.hour(), label, domain)).or_insert(0) += secs;
                             }
                         }
                     }
@@ -286,5 +334,19 @@ mod tests {
         assert_eq!(credit_elapsed_ms(&mut carry, 800, true), 0);
         assert_eq!(credit_elapsed_ms(&mut carry, 1000, false), 0);
         assert_eq!(carry, 0);
+    }
+
+    #[test]
+    fn is_true_fullscreen_excludes_normal_maximized_windows() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let maxed = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        // Normal maximized Chrome/VS Code with hidden taskbar keeps caption + thick frame -> NOT fullscreen video.
+        assert!(!is_true_fullscreen(maxed, mon, true, true, true));
+        assert!(!is_true_fullscreen(mon, mon, true, true, false));
+        // True borderless video / fullscreen browser (F11 / YouTube fullscreen) has no caption or thick frame.
+        assert!(is_true_fullscreen(mon, mon, false, false, false));
+        assert!(is_true_fullscreen(mon, mon, true, false, false));
+        // Partial window is never fullscreen.
+        assert!(!is_true_fullscreen(RECT { left: 0, top: 0, right: 1200, bottom: 800 }, mon, false, false, false));
     }
 }

@@ -16,7 +16,7 @@ use windows::Devices::Enumeration::{
 };
 use windows::Foundation::{IReference, TypedEventHandler};
 use windows::Win32::Devices::Bluetooth::{
-    BLUETOOTH_ADDRESS, BLUETOOTH_ADDRESS_0, BLUETOOTH_DEVICE_INFO, BLUETOOTH_SERVICE_DISABLE, BLUETOOTH_SERVICE_ENABLE,
+    BLUETOOTH_ADDRESS, BLUETOOTH_ADDRESS_0, BLUETOOTH_DEVICE_INFO, BLUETOOTH_SERVICE_ENABLE,
     BluetoothEnumerateInstalledServices, BluetoothRemoveDevice, BluetoothSetServiceState,
 };
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -25,7 +25,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET};
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR};
 use windows_collections::{IIterable, IMapView};
 
@@ -108,15 +108,18 @@ fn keys(keys: &[&str]) -> IIterable<HSTRING> {
     IIterable::<HSTRING>::from(keys.iter().map(|k| HSTRING::from(*k)).collect::<Vec<_>>())
 }
 
-/// Deduplicate dual-mode Classic + LE devices by name (keeping connected first, else known kind),
+/// Deduplicate dual-mode Classic + LE devices by name (keeping connected first, then known kind,
+/// then Classic `BTHENUM` ahead of LE `BTHLE` so dual-mode headsets keep their Classic MAC/audio link),
 /// then present connected devices first, alphabetical within each group.
 pub fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
+    let is_classic = |id: &str| id.to_ascii_uppercase().starts_with("BTHENUM\\");
     out.sort_by(|a, b| {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
             .then(b.connected.cmp(&a.connected))
             .then((a.kind == "other").cmp(&(b.kind == "other")))
+            .then(is_classic(&b.id).cmp(&is_classic(&a.id)))
     });
     out.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
     out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -124,12 +127,8 @@ pub fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
 }
 
 fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
-    let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let out = f().map_err(|e| e.message().to_string());
-    if init {
-        unsafe { CoUninitialize() };
-    }
-    out
+    let _com = super::ComApartment::mta();
+    f().map_err(|e| e.message().to_string())
 }
 
 /// Extract a 48-bit Bluetooth MAC from a Classic device ID (`BTHENUM\DEV_<12HEX>…`) or AEP ID.
@@ -262,8 +261,10 @@ fn toggle_bt_audio(container: GUID, connect: bool) -> Result<bool, String> {
     }
 }
 
-/// Classic Bluetooth fallback: toggle installed Classic service states (`BluetoothSetServiceState`).
-fn toggle_bt_classic_services(mac: u64, connect: bool) -> Result<(), String> {
+/// Classic Bluetooth connect fallback: re-enable installed Classic services (`BLUETOOTH_SERVICE_ENABLE`).
+/// Never calls `BLUETOOTH_SERVICE_DISABLE` on disconnect: disabling services unloads their PnP drivers
+/// and strands non-audio peripherals (mice, keyboards, controllers) unconnectable afterwards.
+fn enable_bt_classic_services(mac: u64) -> Result<(), String> {
     let mut info = BLUETOOTH_DEVICE_INFO {
         dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
         Address: BLUETOOTH_ADDRESS { Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: mac } },
@@ -280,10 +281,9 @@ fn toggle_bt_classic_services(mac: u64, connect: bool) -> Result<(), String> {
         return Err(format!("could not enumerate Bluetooth services ({code})"));
     }
     guids.truncate(count as usize);
-    let flag = if connect { BLUETOOTH_SERVICE_ENABLE } else { BLUETOOTH_SERVICE_DISABLE };
     let mut any_ok = false;
     for guid in &guids {
-        if unsafe { BluetoothSetServiceState(None, &mut info, guid, flag) } == 0 {
+        if unsafe { BluetoothSetServiceState(None, &mut info, guid, BLUETOOTH_SERVICE_ENABLE) } == 0 {
             any_ok = true;
         }
     }
@@ -302,14 +302,21 @@ pub fn connect(id: &str, want_connect: bool) -> Result<(), String> {
                 return Ok(());
             }
         }
-        if let Some(mac) = parse_bt_mac(id) {
-            toggle_bt_classic_services(mac, want_connect)
-                .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
-            return Ok(());
+        if want_connect {
+            if let Some(mac) = parse_bt_mac(id) {
+                enable_bt_classic_services(mac)
+                    .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
+                return Ok(());
+            }
+        } else {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Non-audio Bluetooth peripherals disconnect when powered off (or use Forget to unpair)",
+            ));
         }
         Err(windows::core::Error::new(
             windows::Win32::Foundation::E_FAIL,
-            "Couldn't toggle this Bluetooth device directly (make sure it is awake and in range)",
+            "Couldn't connect this Bluetooth device directly (make sure it is awake and in range)",
         ))
     })
 }
@@ -326,8 +333,8 @@ pub fn unpair(id: &str) -> Result<(), String> {
                 &HSTRING::from(aqs),
                 &keys(&[]),
                 DeviceInformationKind::AssociationEndpoint,
-            )?
-            .join()
+            )
+            .and_then(|op| op.join())
             {
                 let mut unpaired = false;
                 for info in found {
@@ -373,25 +380,29 @@ pub fn nearby() -> Result<Vec<BtDevice>, String> {
             DeviceInformationKind::AssociationEndpoint,
         )?;
         let sink = seen.clone();
-        watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
+        let added_tok = watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
             let Some(info) = info.as_ref() else { return Ok(()) };
             let name = info.Name()?.to_string();
             if !name.is_empty() {
                 let map = info.Properties()?;
                 let kind = kind_of(prop::<u16>(&map, COD_MAJOR), prop::<u16>(&map, LE_CATEGORY), &name);
-                sink.lock().unwrap().push(BtDevice { id: info.Id()?.to_string(), name, kind, connected: false, paired: false });
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(BtDevice { id: info.Id()?.to_string(), name, kind, connected: false, paired: false });
             }
             Ok(())
         }))?;
         let (done, wait) = mpsc::channel();
-        watcher.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
+        let done_tok = watcher.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
             let _ = done.send(());
             Ok(())
         }))?;
         watcher.Start()?;
         let _ = wait.recv_timeout(NEARBY_SCAN);
         let _ = watcher.Stop();
-        let out = std::mem::take(&mut *seen.lock().unwrap());
+        let _ = watcher.RemoveAdded(added_tok);
+        let _ = watcher.RemoveEnumerationCompleted(done_tok);
+        let out = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(tidy(out))
     })
 }
@@ -420,32 +431,45 @@ pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
             let kind = args.PairingKind()?;
             if kind == DevicePairingKinds::ConfirmOnly {
                 let _ = args.Accept();
-            } else if kind == DevicePairingKinds::DisplayPin {
-                let pin = args.Pin().ok().map(|p| p.to_string());
-                let _ = app_clone.emit("bt:pair-prompt", PairPromptPayload { kind: "displayPin", name: name.clone(), pin });
-                let _ = args.Accept();
-            } else if kind == DevicePairingKinds::ConfirmPinMatch || kind == DevicePairingKinds::ProvidePin {
+            } else if kind == DevicePairingKinds::DisplayPin
+                || kind == DevicePairingKinds::ConfirmPinMatch
+                || kind == DevicePairingKinds::ProvidePin
+            {
                 let deferral = args.GetDeferral()?;
-                let pin = if kind == DevicePairingKinds::ConfirmPinMatch { args.Pin().ok().map(|p| p.to_string()) } else { None };
+                let pin = if kind == DevicePairingKinds::ProvidePin { None } else { args.Pin().ok().map(|p| p.to_string()) };
                 let (tx, rx) = mpsc::channel();
                 *PAIR_REPLY.lock() = Some(tx);
                 let _ = app_clone.emit(
                     "bt:pair-prompt",
                     PairPromptPayload {
-                        kind: if kind == DevicePairingKinds::ConfirmPinMatch { "confirmPin" } else { "providePin" },
+                        kind: if kind == DevicePairingKinds::DisplayPin {
+                            "displayPin"
+                        } else if kind == DevicePairingKinds::ConfirmPinMatch {
+                            "confirmPin"
+                        } else {
+                            "providePin"
+                        },
                         name: name.clone(),
                         pin,
                     },
                 );
+                // DisplayPin must accept immediately so Windows advertises the PIN to the remote keyboard;
+                // keeping `deferral` open until cancel/timeout lets Cancel abort via drop without `Accept`?
+                // Actually calling `Accept()` starts the remote entry while completing deferral only on Done/Cancel.
+                if kind == DevicePairingKinds::DisplayPin {
+                    let _ = args.Accept();
+                }
                 let args_owned = args.clone();
                 let is_provide = kind == DevicePairingKinds::ProvidePin;
+                let is_display = kind == DevicePairingKinds::DisplayPin;
                 let _ = std::thread::Builder::new().name("lucent-bt-pair-wait".into()).spawn(move || {
+                    let _com = super::ComApartment::mta();
                     if let Ok((true, entered)) = rx.recv_timeout(Duration::from_secs(45)) {
                         if is_provide {
                             if let Some(p) = entered.filter(|s| !s.is_empty()) {
                                 let _ = args_owned.AcceptWithPin(&HSTRING::from(p));
                             }
-                        } else {
+                        } else if !is_display {
                             let _ = args_owned.Accept();
                         }
                     }
@@ -505,6 +529,14 @@ mod tests {
         assert!(out[1].connected);
         assert_eq!(out[1].kind, "audio");
         assert_eq!(out[2].name, "AirPods");
+
+        // Disconnected dual-mode headset: Classic BTHENUM wins over BTHLE so audio/MAC connect still works.
+        let tied = tidy(vec![
+            BtDevice { id: r"BTHLE\DEV_AABBCCDDEEFF\8&1".into(), name: "AirPods Pro".into(), kind: "audio", connected: false, paired: true },
+            BtDevice { id: r"BTHENUM\DEV_AABBCCDDEEFF\8&2".into(), name: "AirPods Pro".into(), kind: "audio", connected: false, paired: true },
+        ]);
+        assert_eq!(tied.len(), 1);
+        assert!(tied[0].id.starts_with("BTHENUM\\"));
     }
 
     #[test]

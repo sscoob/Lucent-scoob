@@ -93,7 +93,8 @@
   border-radius: 16px;
 }
 .lgs select option {
-  color: #0f172a;
+  background: #181a20;
+  color: #f8fafc;
 }
 .lgs ::placeholder {
   color: var(--lb-faint);

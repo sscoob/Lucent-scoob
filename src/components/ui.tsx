@@ -1,6 +1,6 @@
 // Shared visual primitives for widgets.
 
-import { Component, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Component, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Settings2 } from "lucide-react";
 import { useHitRegion } from "../lib/hitRegions";
@@ -35,6 +35,8 @@ export function WidgetCard(props: {
   span: Span;
   children: ReactNode;
   onClick?: () => void;
+  onAuxClick?: (e: React.MouseEvent) => void;
+  onMouseDown?: (e: React.MouseEvent) => void;
   onWheel?: (e: React.WheelEvent) => void;
   className?: string;
   title?: string;
@@ -45,13 +47,15 @@ export function WidgetCard(props: {
   /** 1x1 only: the capsule hugs its content (`icon` = 4px 7px, `value` = icon + value, 4px 8px) instead of a full unit. */
   fit?: "icon" | "value";
 }) {
-  const { span, children, onClick, onWheel, className = "", title, cardRef, padded = true, alert } = props;
+  const { span, children, onClick, onAuxClick, onMouseDown, onWheel, className = "", title, cardRef, padded = true, alert } = props;
   const fit = span === "1x1" ? props.fit : undefined;
   return (
     <div
       ref={cardRef}
       title={title}
       onClick={onClick}
+      onAuxClick={onAuxClick}
+      onMouseDown={onMouseDown}
       onWheel={onWheel}
       data-alert={alert ?? undefined}
       data-fit={fit}
@@ -127,6 +131,7 @@ export function usageColor(percent: number, base = "var(--lb-green)"): string {
 
 export function Sparkline(props: { values: number[]; width: number; height: number; color?: string; fill?: boolean; max?: number }) {
   const { values, width, height, color = "var(--lb-accent)", fill = true, max } = props;
+  const uid = useId();
   if (values.length < 2) return <svg width={width} height={height} aria-hidden />;
   const hi = max ?? Math.max(...values, 1e-9);
   const lo = max !== undefined ? 0 : Math.min(...values, 0);
@@ -135,7 +140,7 @@ export function Sparkline(props: { values: number[]; width: number; height: numb
   const pts = values.map((v, i) => [i * step, height - 1 - ((v - lo) / span) * (height - 2)] as const);
   const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const area = `${line} L${width},${height} L0,${height} Z`;
-  const gid = `spark-${Math.abs(values.length * 31 + Math.round(hi * 7))}-${width}`;
+  const gid = `spark-${uid}`;
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden style={{ overflow: "visible" }}>
       {fill && (
@@ -293,8 +298,10 @@ function restingAnchorRect(el: HTMLElement, position: "bottom" | "top" | "left" 
     const m = new DOMMatrixReadOnly(cs.transform);
     if (!m.isIdentity && Math.abs(m.b) <= 1e-4 && Math.abs(m.c) <= 1e-4 && Math.abs(m.a) >= 1e-4 && Math.abs(m.d) >= 1e-4) {
       const [oxRaw, oyRaw] = cs.transformOrigin.split(" ");
-      const ox = Number.parseFloat(oxRaw) || pill.offsetWidth / 2;
-      const oy = Number.parseFloat(oyRaw) || pill.offsetHeight / 2;
+      const oxParsed = Number.parseFloat(oxRaw);
+      const oyParsed = Number.parseFloat(oyRaw);
+      const ox = Number.isFinite(oxParsed) ? oxParsed : pill.offsetWidth / 2;
+      const oy = Number.isFinite(oyParsed) ? oyParsed : pill.offsetHeight / 2;
       pillLeft = pillRect.left - m.e - ox * (1 - m.a);
       pillTop = pillRect.top - m.f - oy * (1 - m.d);
       pillRight = pillLeft + pillRect.width / m.a;
@@ -322,7 +329,7 @@ function restingAnchorRect(el: HTMLElement, position: "bottom" | "top" | "left" 
 export function Popover(props: {
   anchor: RefObject<HTMLElement | null>;
   open: boolean;
-  onClose: () => void;
+  onClose: (reason?: "escape" | "outside" | "blur") => void;
   width: number;
   children: ReactNode;
   /** Custom surface: no default menu background / padding (the caller styles it). */
@@ -412,14 +419,14 @@ export function Popover(props: {
       const target = e.target as Node;
       // A context menu opened from inside the popover (portaled to <body>) belongs to it.
       if (ref.current?.contains(target) || (!dismissOnAnchorClick && anchor.current?.contains(target)) || (target as Element).closest?.('[role="menu"]')) return;
-      onClose();
+      onClose("outside");
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       e.preventDefault();
-      onClose();
+      onClose("escape");
     };
-    const onBlur = () => onClose();
+    const onBlur = () => onClose("blur");
     document.addEventListener("pointerdown", onDown, true);
     document.addEventListener("keydown", onKey);
     window.addEventListener("blur", onBlur);

@@ -29,8 +29,9 @@ use super::genie::{Rf, Shape, Style, layout, opacity};
 
 /// `PW_RENDERFULLCONTENT`: also captures DirectX / Chromium / UWP content (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
-/// Snapshots kept for a later restore (8 MB each at 1080p).
+/// Snapshots kept for a later restore (bounded by both count and ~24 MB RAM budget).
 const CACHE: usize = 4;
+const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 /// One mip level: BGRA, opaque, top-down.
 struct Level {
@@ -51,6 +52,11 @@ impl Snap {
             levels.push(next);
         }
         Snap { levels }
+    }
+
+    /// Approximate pixel memory held across all mip levels.
+    fn approx_bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.px.len() * std::mem::size_of::<u32>()).sum()
     }
 
     /// Same size (within 10 %) as the window frame `win`: a picture of a resized window is not reused.
@@ -131,7 +137,9 @@ pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
         unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }
     });
     cache.push((hwnd.0 as isize, snap));
-    if cache.len() > CACHE {
+    while cache.len() > CACHE
+        || (cache.len() > 1 && cache.iter().map(|(_, s)| s.approx_bytes()).sum::<usize>() > MAX_CACHE_BYTES)
+    {
         cache.remove(0);
     }
 }

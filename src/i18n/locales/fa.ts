@@ -421,6 +421,8 @@ export const fa: Dictionary = {
   "metric.battery": "باتری",
   "metric.storage": "فضای آزاد",
   "metric.plugged": "برق",
+  "metric.charging": "در حال شارژ",
+  "metric.onBattery": "روی باتری",
   "storage.freeOf": "{free} آزاد از {total}",
   "apps.none": "برنامه‌ای نیست",
   "apps.newWindow": "پنجره جدید",

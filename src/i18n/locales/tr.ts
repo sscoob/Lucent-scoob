@@ -421,6 +421,8 @@ export const tr: Dictionary = {
   "metric.battery": "Pil",
   "metric.storage": "Boş Alan",
   "metric.plugged": "Prizde",
+  "metric.charging": "Şarj oluyor",
+  "metric.onBattery": "Pilde",
   "storage.freeOf": "{total} içinde {free} boş",
   "apps.none": "Uygulama yok",
   "apps.newWindow": "Yeni pencere",

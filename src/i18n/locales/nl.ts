@@ -421,6 +421,8 @@ export const nl: Dictionary = {
   "metric.battery": "Batterij",
   "metric.storage": "Vrije opslag",
   "metric.plugged": "Net",
+  "metric.charging": "Opladen",
+  "metric.onBattery": "Op batterij",
   "storage.freeOf": "{free} vrij van {total}",
   "apps.none": "Geen apps",
   "apps.newWindow": "Nieuw venster",

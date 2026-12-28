@@ -49,54 +49,57 @@ pub fn start(paths: Vec<String>) -> Result<(), String> {
 
 /// Windows' open dialog limited to programs and shortcuts (its own STA thread). `None` when cancelled.
 pub fn pick_program() -> Result<Option<String>, String> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::w;
     std::thread::spawn(|| unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.to_string())?;
-        let result = (|| {
-            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-            let filter = [COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe;*.lnk") }];
-            dialog.SetFileTypes(&filter).map_err(|e| e.to_string())?;
-            // Keep a picked .lnk as the shortcut (its icon and arguments), not its target.
-            let options = dialog.GetOptions().map_err(|e| e.to_string())?;
-            dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS).map_err(|e| e.to_string())?;
-            if dialog.Show(None).is_err() {
-                return Ok(None); // cancelled
-            }
-            let item = dialog.GetResult().map_err(|e| e.to_string())?;
-            let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| e.to_string())?;
-            let path = raw.to_string().map_err(|e| e.to_string());
-            CoTaskMemFree(Some(raw.0 as _));
-            path.map(Some)
-        })();
-        CoUninitialize();
-        result
+        let com = super::ComApartment::sta();
+        if !com.is_ok() {
+            return Err("COM STA initialization failed".to_string());
+        }
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let filter = [COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe;*.lnk") }];
+        dialog.SetFileTypes(&filter).map_err(|e| e.to_string())?;
+        // Keep a picked .lnk as the shortcut (its icon and arguments), not its target.
+        let options = dialog.GetOptions().map_err(|e| e.to_string())?;
+        dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS).map_err(|e| e.to_string())?;
+        if dialog.Show(None).is_err() {
+            return Ok(None); // cancelled
+        }
+        let item = dialog.GetResult().map_err(|e| e.to_string())?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| e.to_string())?;
+        let path = raw.to_string().map_err(|e| e.to_string());
+        CoTaskMemFree(Some(raw.0 as _));
+        path.map(Some)
     })
     .join()
     .map_err(|_| "the file dialog crashed".to_string())?
 }
 
+struct OleApartment;
+impl Drop for OleApartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
+    }
+}
+
 fn run(paths: &[String]) -> Result<(), String> {
     unsafe {
         OleInitialize(None).map_err(|e| e.to_string())?;
-        let result = (|| {
-            let pidls: Vec<*const ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(&HSTRING::from(p.as_str())) as *const ITEMIDLIST).filter(|p| !p.is_null()).collect();
-            if pidls.is_empty() {
-                return Err("file not found".to_string());
-            }
-            let array: Result<IShellItemArray, String> = SHCreateShellItemArrayFromIDLists(&pidls).map_err(|e| e.to_string());
-            for pidl in &pidls {
-                ILFree(Some(*pidl));
-            }
-            let data: IDataObject = array?.BindToHandler(None, &BHID_DataObject).map_err(|e| e.to_string())?;
-            let source: IDropSource = DropSource.into();
-            let mut effect = DROPEFFECT::default();
-            let _ = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
-            Ok(())
-        })();
-        OleUninitialize();
-        result
+        let _ole = OleApartment;
+        let pidls: Vec<*const ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(&HSTRING::from(p.as_str())) as *const ITEMIDLIST).filter(|p| !p.is_null()).collect();
+        if pidls.is_empty() {
+            return Err("file not found".to_string());
+        }
+        let array: Result<IShellItemArray, String> = SHCreateShellItemArrayFromIDLists(&pidls).map_err(|e| e.to_string());
+        for pidl in &pidls {
+            ILFree(Some(*pidl));
+        }
+        let data: IDataObject = array?.BindToHandler(None, &BHID_DataObject).map_err(|e| e.to_string())?;
+        let source: IDropSource = DropSource.into();
+        let mut effect = DROPEFFECT::default();
+        let _ = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
+        Ok(())
     }
 }
