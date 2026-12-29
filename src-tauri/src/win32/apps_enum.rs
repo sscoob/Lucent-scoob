@@ -709,7 +709,10 @@ pub fn pin_aumid_of(target: &str) -> Option<String> {
     }
     let key = target.to_ascii_lowercase();
     let now = Instant::now();
-    if let Some((checked_at, cached_mtime, cached)) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
+    // Drop the MutexGuard before the `if let` block: Rust keeps temporaries in an `if let`
+    // condition alive for the entire block, so re-locking `SHORTCUT_AUMID_CACHE` inside would deadlock.
+    let cached_entry = SHORTCUT_AUMID_CACHE.lock().get(&key);
+    if let Some((checked_at, cached_mtime, cached)) = cached_entry {
         if now.duration_since(checked_at) < SHORTCUT_STAT_TTL {
             return cached;
         }
@@ -2022,6 +2025,18 @@ mod tests {
         assert_eq!(build_command_line(r"C:\Program Files\App\app.exe", None), r#""C:\Program Files\App\app.exe""#);
         assert_eq!(build_command_line(r"C:\App\app.exe", Some("  --new-window  ")), r#""C:\App\app.exe" --new-window"#);
         assert_eq!(build_command_line(r"C:\App\app.exe", Some("   ")), r#""C:\App\app.exe""#);
+    }
+
+    #[test]
+    fn pin_aumid_ttl_refresh_does_not_deadlock() {
+        // Regression test: an expired cache entry whose mtime is unchanged re-inserts into
+        // `SHORTCUT_AUMID_CACHE`. Previously `if let Some(...) = SHORTCUT_AUMID_CACHE.lock().get(...)`
+        // kept the guard alive across `.lock().insert(...)`, deadlocking `list_apps()` after 30 s.
+        let path = r"C:\nonexistent-lucent-ttl-test.lnk";
+        let key = path.to_ascii_lowercase();
+        let expired = Instant::now() - SHORTCUT_STAT_TTL - Duration::from_secs(1);
+        SHORTCUT_AUMID_CACHE.lock().insert(key, (expired, 0, Some("Test.App.Id".into())));
+        assert_eq!(pin_aumid_of(path).as_deref(), Some("Test.App.Id"));
     }
 
     #[test]
