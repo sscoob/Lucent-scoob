@@ -662,7 +662,18 @@ pub fn start(app: AppHandle) {
                         vram_used_gb: vram_used.map(|b| b / GIB),
                         vram_total_gb: if caps & CAP_GPU_TEMP != 0 { gpu.as_ref().map(|g| g.1 / GIB) } else { None },
                     };
-                    let _ = app.emit("telemetry:sample", &sample);
+                    // Deliver only to windows currently demanding telemetry (visible docks + open modals).
+                    let all_docks_hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst)
+                        && !super::window_manager::extra_dock_visible();
+                    let targets: Vec<String> = DEMAND
+                        .lock()
+                        .iter()
+                        .filter(|(label, mask)| **mask != 0 && !(all_docks_hidden && is_dock_window(label)))
+                        .map(|(label, _)| label.clone())
+                        .collect();
+                    for label in targets {
+                        let _ = app.emit_to(label.as_str(), "telemetry:sample", &sample);
+                    }
                 }
                 tick = tick.wrapping_add(1);
                 let interval = if battery_only {

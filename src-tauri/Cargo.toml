@@ -37,6 +37,8 @@ chrono-tz = "0.10.4"
 windows-core = "0.62.2"
 # Already pulled in by `windows` (not re-exported there): IIterable for WinRT queries.
 windows-collections = "0.3.2"
+# Already in Cargo.lock via wry: native WebView2 SetMemoryUsageTargetLevel / SetIsVisible.
+webview2-com = "0.39"
 tauri-plugin-notification = "2"
 
 

@@ -209,6 +209,13 @@ pub fn set_paused(paused: bool) {
         FORCE_FULL.store(true, Ordering::SeqCst);
         if !paused {
             rearm_snapshot();
+        } else if !crate::win32::sentinel::display_on()
+            || crate::win32::sentinel::session_locked()
+            || crate::win32::window_manager::overlays_hidden()
+        {
+            // Release 1–3 MB BGRA staging buffer while fullscreen/locked/display off.
+            let mut latest = LATEST.lock();
+            latest.bgra = Arc::new(Vec::new());
         }
         apply_affinity();
         wake();
@@ -1121,6 +1128,15 @@ pub fn start(app: AppHandle) {
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + textures and park indefinitely until woken.
                     capture = None;
+                    // Also release the cached ID3D11Device (~25-45 MB driver PM + 8 GPU worker threads)
+                    // whenever glass is disabled, locked/display off, or snapshot mode finished its capture.
+                    let drop_device = !ENABLED.load(Ordering::SeqCst)
+                        || !crate::win32::sentinel::display_on()
+                        || crate::win32::sentinel::session_locked()
+                        || (SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst));
+                    if drop_device {
+                        gpu = None;
+                    }
                     set_status(if !crate::win32::sentinel::display_on() || crate::win32::sentinel::session_locked() {
                         "paused (locked/display off)"
                     } else if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) {

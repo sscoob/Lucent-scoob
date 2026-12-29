@@ -109,9 +109,11 @@ let calendarTimer = 0;
 
 function syncCalendarTimer(): void {
   const data = state.providers.calendar?.data as CalendarData | null | undefined;
-  const need = calendarTicksAllowed && !!data?.events?.length;
+  const auto = state.settings?.automations;
+  const autoEnabled = !auto || auto.preMeetingPause.enabled || auto.renewalReminder.enabled;
+  const need = calendarTicksAllowed && autoEnabled && !!data?.events?.length;
   if (need && !calendarTimer) {
-    calendarTimer = window.setInterval(emitCalendarTick, 5000);
+    calendarTimer = window.setInterval(emitCalendarTick, 30_000);
   } else if (!need && calendarTimer) {
     window.clearInterval(calendarTimer);
     calendarTimer = 0;
@@ -149,8 +151,13 @@ function emitCalendarTick(): void {
   bus.emit("calendar:tick", { now, upcoming: upcomingEvents(now) });
 }
 
-/** Wire this window to the backend. `calendarTicks` drives automations (dock window only). */
-export function startHub(options: { calendarTicks?: boolean } = {}): () => void {
+/** Wire this window to the backend. Auxiliary windows opt out of unused providers/media/telemetry. */
+export function startHub(
+  options: { calendarTicks?: boolean; providers?: boolean; media?: boolean; telemetry?: boolean } = {},
+): () => void {
+  const wantProviders = options.providers !== false;
+  const wantMedia = options.media !== false;
+  const wantTelemetry = options.telemetry !== false;
   const cleanups: Array<() => void> = [];
   let disposed = false;
   cleanups.push(() => {
@@ -159,7 +166,10 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
 
   // Register listeners first so initial snapshots fetched in `ready` never overwrite newer pushed events.
   let settingsArrived = false;
-  const acceptSettings = (settings: Settings) => setHub({ settings, position: settings.position });
+  const acceptSettings = (settings: Settings) => {
+    setHub({ settings, position: settings.position });
+    syncCalendarTimer();
+  };
   cleanups.push(
     subscribe(
       "settings:changed",
@@ -179,103 +189,107 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
     ),
   );
 
-  const providersArrived = new Set<ProviderId>();
-  let providersRequested = false;
-  const loadProviders = () => {
-    if (disposed || providersRequested) return;
-    providersRequested = true;
-    void ipc
-      .getProviders()
-      .then((list) => {
-        if (disposed) return;
-        for (const result of list) {
-          if (!providersArrived.has(result.id)) acceptProvider(result);
-        }
-      })
-      .catch(() => {
-        providersRequested = false;
-      });
-  };
-  fetchProvidersOnce = loadProviders;
-  cleanups.push(() => {
-    if (fetchProvidersOnce === loadProviders) fetchProvidersOnce = null;
-  });
-  cleanups.push(
-    subscribe(
-      "provider:update",
-      (result) => {
-        providersArrived.add(result.id);
-        acceptProvider(result);
-      },
-      () => {
-        if (!isExtraDock) loadProviders();
-      },
-    ),
-  );
+  if (wantProviders) {
+    const providersArrived = new Set<ProviderId>();
+    let providersRequested = false;
+    const loadProviders = () => {
+      if (disposed || providersRequested) return;
+      providersRequested = true;
+      void ipc
+        .getProviders()
+        .then((list) => {
+          if (disposed) return;
+          for (const result of list) {
+            if (!providersArrived.has(result.id)) acceptProvider(result);
+          }
+        })
+        .catch(() => {
+          providersRequested = false;
+        });
+    };
+    fetchProvidersOnce = loadProviders;
+    cleanups.push(() => {
+      if (fetchProvidersOnce === loadProviders) fetchProvidersOnce = null;
+    });
+    cleanups.push(
+      subscribe(
+        "provider:update",
+        (result) => {
+          providersArrived.add(result.id);
+          acceptProvider(result);
+        },
+        () => {
+          if (!isExtraDock) loadProviders();
+        },
+      ),
+    );
+  }
 
-  cleanups.push(
-    subscribe("telemetry:sample", (sample) => {
-      // Hidden behind a fullscreen app: keep the bus fed but skip the 1 Hz widget re-render.
-      if (state.fullscreen) {
-        state = { ...state, telemetry: [...state.telemetry, sample].slice(-TELEMETRY_HISTORY) };
-        bus.emit("telemetry:sample", sample);
+  if (wantTelemetry) {
+    cleanups.push(
+      subscribe("telemetry:sample", (sample) => {
+        // Hidden behind a fullscreen app: keep history warm without re-rendering widgets.
+        if (state.fullscreen) {
+          state = { ...state, telemetry: [...state.telemetry, sample].slice(-TELEMETRY_HISTORY) };
+          return;
+        }
+        const telemetry = [...state.telemetry, sample].slice(-TELEMETRY_HISTORY);
+        setHub({ telemetry });
+      }),
+    );
+  }
+
+  if (wantMedia) {
+    let mediaArrived = false;
+    let mediaEpoch = 0;
+    const acceptMedia = (media: MediaState) => {
+      const prev = state.media;
+      if (
+        prev.available === media.available &&
+        prev.status === media.status &&
+        prev.title === media.title &&
+        prev.artist === media.artist &&
+        prev.album === media.album &&
+        prev.sourceApp === media.sourceApp &&
+        prev.positionMs === media.positionMs &&
+        prev.positionAt === media.positionAt &&
+        prev.durationMs === media.durationMs &&
+        prev.canNext === media.canNext &&
+        prev.canPrevious === media.canPrevious &&
+        prev.canSeek === media.canSeek &&
+        prev.thumbnail === media.thumbnail
+      ) {
         return;
       }
-      const telemetry = [...state.telemetry, sample].slice(-TELEMETRY_HISTORY);
-      setHub({ telemetry });
-      bus.emit("telemetry:sample", sample);
-    }),
-  );
-
-  let mediaArrived = false;
-  let mediaEpoch = 0;
-  const acceptMedia = (media: MediaState) => {
-    const prev = state.media;
-    if (
-      prev.available === media.available &&
-      prev.status === media.status &&
-      prev.title === media.title &&
-      prev.artist === media.artist &&
-      prev.album === media.album &&
-      prev.sourceApp === media.sourceApp &&
-      prev.positionMs === media.positionMs &&
-      prev.positionAt === media.positionAt &&
-      prev.durationMs === media.durationMs &&
-      prev.canNext === media.canNext &&
-      prev.canPrevious === media.canPrevious &&
-      prev.canSeek === media.canSeek &&
-      prev.thumbnail === media.thumbnail
-    ) {
-      return;
-    }
-    setHub({ media });
-    bus.emit("media:state", media);
-  };
-  const refreshMedia = () => {
-    const at = mediaEpoch;
-    void ipc
-      .mediaState()
-      .then((media) => {
-        if (!disposed && mediaEpoch === at) acceptMedia(media);
-      })
-      .catch(() => undefined);
-  };
-  cleanups.push(
-    subscribe(
-      "media:state",
-      (incoming) => {
-        mediaArrived = true;
-        mediaEpoch++;
-        const media = mergeCoverKept(incoming, state.media);
-        acceptMedia(media);
-        // A new webview or a missed track change can leave us without the omitted cover.
-        if (incoming.coverKept && !media.thumbnail) refreshMedia();
-      },
-      () => {
-        if (!mediaArrived) refreshMedia();
-      },
-    ),
-  );
+      setHub({ media });
+      bus.emit("media:state", media);
+    };
+    const refreshMedia = () => {
+      const at = mediaEpoch;
+      void ipc
+        .mediaState()
+        .then((media) => {
+          if (!disposed && mediaEpoch === at) acceptMedia(media);
+        })
+        .catch(() => undefined);
+    };
+    cleanups.push(
+      subscribe(
+        "media:state",
+        (incoming) => {
+          mediaArrived = true;
+          mediaEpoch++;
+          const media = mergeCoverKept(incoming, state.media);
+          acceptMedia(media);
+          // A new webview or a missed track change can leave us without the omitted cover.
+          if (incoming.coverKept && !media.thumbnail) refreshMedia();
+        },
+        () => {
+          if (!mediaArrived) refreshMedia();
+        },
+      ),
+    );
+  }
   cleanups.push(
     subscribe("dock:position-changed", (position) => {
       setHub({ position });

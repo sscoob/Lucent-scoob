@@ -22,6 +22,7 @@ use win32::sentinel::{self, SentinelEvent};
 use win32::taskbar;
 use win32::window_manager;
 
+pub use win32::apps_enum::EXEC_FLAG;
 pub use win32::guardian::GUARDIAN_FLAG;
 pub use win32::win_key::WINKEY_FLAG;
 
@@ -35,6 +36,12 @@ pub fn run_guardian(pid: u32) {
 /// Entry point of the Windows key helper process (see win32/win_key.rs).
 pub fn run_win_key_helper(args: &[String]) {
     win32::win_key::run_helper(args);
+}
+
+/// Short-lived helper for ShellExecuteExW verbs so windows.storage.dll's CAssocArray registry
+/// handle leaks are reclaimed immediately by the OS when the helper exits.
+pub fn run_exec_helper(args: &[String]) {
+    win32::apps_enum::run_exec_helper(args);
 }
 
 pub struct AppState {
@@ -156,7 +163,8 @@ pub fn run() {
     // are plenty, and far cheaper than Tokio's default of one thread (and stack) per logical core.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(24)
+        .max_blocking_threads(8)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .thread_name("lucent-async")
         .enable_all()
         .build()
@@ -367,13 +375,13 @@ pub fn run() {
             }
             // Fallback: never leave the user without a dock if the frontend fails to report. The taskbar stays as it is then.
             let ready_handle = handle.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(30));
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 if !window_manager::dock_reported() {
                     win32::exit_log("the dock page did not come up within 30 s: the taskbar is left as it is");
+                    let h = ready_handle.clone();
+                    let _ = ready_handle.run_on_main_thread(move || window_manager::mark_overlay_ready(&h, "dock"));
                 }
-                let h = ready_handle.clone();
-                let _ = ready_handle.run_on_main_thread(move || window_manager::mark_overlay_ready(&h, "dock"));
             });
 
             let sentinel_handle = handle.clone();
@@ -405,12 +413,14 @@ pub fn run() {
                     let _ = window_manager::emit_to_docks(&sentinel_handle, "usb:changed", ());
                 }
                 SentinelEvent::BrightnessChanged(percent) => {
-                    let _ = sentinel_handle.emit("brightness:changed", percent);
+                    window_manager::emit_to_docks(&sentinel_handle, "brightness:changed", percent);
                 }
                 SentinelEvent::ForegroundChanged(hwnd) => {
                     // Alt+Tab / Win key out of a fullscreen game: re-evaluate the dock right now.
+                    // Also release any cached minimize snapshot for the newly restored foreground window.
+                    win32::genie_funnel::forget(hwnd);
                     window_manager::notify_foreground_changed();
-                    let _ = window_manager::emit_to_docks(&sentinel_handle, "apps:foreground", hwnd as i64);
+                    window_manager::emit_to_docks(&sentinel_handle, "apps:foreground", hwnd as i64);
                 }
             }));
 
@@ -438,7 +448,7 @@ pub fn run() {
                 if let Ok(json) = serde_json::to_string(hits) {
                     let _ = index_handle.state::<AppState>().db.kv_set("app_index", &json);
                 }
-                let _ = index_handle.emit("apps-index-updated", hits.len());
+                window_manager::emit_to_docks(&index_handle, "apps-index-updated", hits.len());
             });
             win32::screen_time::start(handle.clone());
             win32::telemetry::start(handle.clone());

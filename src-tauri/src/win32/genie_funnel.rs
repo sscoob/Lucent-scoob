@@ -126,6 +126,18 @@ pub fn prune_stale() {
     });
 }
 
+/// Drop the cached snapshot for a specific window immediately once it comes back to foreground.
+pub fn forget(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let mut cache = SNAPS.lock();
+    if cache.is_empty() {
+        return;
+    }
+    cache.retain(|(h, _)| *h != raw_hwnd);
+}
+
 pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
     let mut cache = SNAPS.lock();

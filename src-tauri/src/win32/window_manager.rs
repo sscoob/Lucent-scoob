@@ -263,6 +263,70 @@ pub fn emit_to_visible_docks<S: serde::Serialize + Clone>(app: &AppHandle, event
     }
 }
 
+/// Cached dock HWNDs (`"dock"`, `"dock-1"`, ...) populated on creation/ready/hit-region updates so
+/// background watcher loops never block on main-thread `window.hwnd()` round-trips.
+static DOCK_HWNDS: Lazy<parking_lot::RwLock<HashMap<String, isize>>> = Lazy::new(|| parking_lot::RwLock::new(HashMap::new()));
+
+fn register_dock_hwnd(label: &str, hwnd: isize) {
+    if hwnd == 0 || !is_dock_label(label) {
+        return;
+    }
+    let mut map = DOCK_HWNDS.write();
+    if map.get(label).copied() != Some(hwnd) {
+        map.insert(label.to_string(), hwnd);
+    }
+}
+
+fn cached_dock_hwnd(label: &str) -> Option<HWND> {
+    let raw = DOCK_HWNDS.read().get(label).copied()?;
+    if raw == 0 {
+        return None;
+    }
+    let h = HWND(raw as *mut core::ffi::c_void);
+    unsafe { IsWindow(Some(h)) }.as_bool().then_some(h)
+}
+
+fn cached_extra_dock_hwnds() -> Vec<(String, HWND)> {
+    DOCK_HWNDS
+        .read()
+        .iter()
+        .filter(|(l, h)| l.starts_with("dock-") && **h != 0)
+        .filter_map(|(l, &h)| {
+            let hwnd = HWND(h as *mut core::ffi::c_void);
+            unsafe { IsWindow(Some(hwnd)) }.as_bool().then(|| (l.clone(), hwnd))
+        })
+        .collect()
+}
+
+/// Non-blocking WebView2 memory tier + visibility hint on hide/reveal transitions.
+/// `low = true` uses WebView2's `COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW` (keeps JS/timers/IPC
+/// running while releasing Blink/Skia/V8 caches); `visible` toggles `SetIsVisible` on fullscreen hide.
+fn set_webview_memory_tier(app: &AppHandle, label: &str, low: bool, visible: Option<bool>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+    };
+    use windows::core::Interface;
+    let Some(window) = app.get_webview_window(label) else { return };
+    let _ = app.run_on_main_thread(move || {
+        let _ = window.with_webview(move |wv| unsafe {
+            let ctrl = wv.controller();
+            if let Some(vis) = visible {
+                let _ = ctrl.SetIsVisible(vis);
+            }
+            if let Ok(core) = ctrl.CoreWebView2() {
+                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                    let level = if low {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    };
+                    let _ = wv19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        });
+    });
+}
+
 static EXTRA_BUILDING: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 fn extra_dock_index(label: &str) -> Option<usize> {
@@ -299,6 +363,7 @@ fn cleanup_extra_dock_state(label: &str) {
     super::telemetry::set_demand(label, false, None);
     graphics::dxgi_capture::drop_extra(label);
     HIT_REGIONS.lock().remove(label);
+    DOCK_HWNDS.write().remove(label);
     OVERLAY_READY.lock().retain(|l| l != label);
     VISIBLE_DOCKS.write().retain(|l| l != label);
 }
@@ -421,6 +486,7 @@ fn place(window: &WebviewWindow, g: MonitorRect) {
     let app = window.app_handle().clone();
     let _ = app.run_on_main_thread(move || {
         let Ok(raw) = w.hwnd() else { return };
+        register_dock_hwnd(w.label(), raw.0 as isize);
         let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
         if let Some(cur) = hwnd_rect(raw.0 as isize) {
             if !rect_drifted(cur, g) {
@@ -453,7 +519,7 @@ pub fn reserved_thickness(dock_height: f64, margin: f64, edge: DockEdge) -> f64 
 pub fn relayout_and_broadcast(app: &AppHandle) {
     if let Some(layout) = layout_windows(app) {
         let _ = app.emit("dock:position-changed", layout.position);
-        let _ = app.emit("dock:layout", &layout);
+        emit_to_docks(app, "dock:layout", &layout);
     }
 }
 
@@ -680,7 +746,7 @@ pub fn push_toast(app: &AppHandle, spec: serde_json::Value) {
     {
         let mut slot = TOAST.lock();
         if slot.live {
-            let _ = app.emit("toast:push", spec);
+            let _ = app.emit_to("toast", "toast:push", spec);
             return;
         }
         slot.pending.push(spec);
@@ -824,15 +890,46 @@ struct HitEntry {
     held_at: Option<Instant>,
     /// The window region last applied (`dock_shape`): `Some(None)` = whole window, `None` = never set.
     shape: Option<Option<RECT>>,
+    /// Auto-hidden and finished sliding away: clip window region to 0x0 so DWM composites 0 pixels.
+    tucked: bool,
 }
 
 static HIT_REGIONS: Lazy<Mutex<HashMap<String, HitEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static HIT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static HIT_DIRTY: AtomicBool = AtomicBool::new(true);
 
+fn set_dock_tucked(label: &str, tucked: bool) {
+    let mut apply: Option<(isize, Option<RECT>)> = None;
+    {
+        let mut map = HIT_REGIONS.lock();
+        if let Some(entry) = map.get_mut(label) {
+            if entry.tucked != tucked {
+                entry.tucked = tucked;
+                if tucked && !entry.hold && !entry.capture_all {
+                    let empty = Some(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+                    entry.shape = Some(empty);
+                    if entry.hwnd != 0 {
+                        apply = Some((entry.hwnd, empty));
+                    }
+                } else if !tucked {
+                    entry.shape = None;
+                    if entry.hwnd != 0 {
+                        apply = Some((entry.hwnd, None));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((raw, shape)) = apply {
+        set_window_shape(HWND(raw as *mut core::ffi::c_void), shape);
+    }
+    HIT_DIRTY.store(true, Ordering::Release);
+}
+
 pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: bool, hold: bool, css_width: f64) {
     let label = window.label().to_string();
     let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    register_dock_hwnd(&label, hwnd);
     // A flyout / menu just opened: give it the whole window now, not on the next hit-test tick (up to 100 ms of
     // a clipped card).
     let mut unshape = 0;
@@ -850,6 +947,7 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
                     entry.hwnd = hwnd;
                 }
                 if hold || capture_all {
+                    entry.tucked = false;
                     if !was_held {
                         wake_auto = true;
                     }
@@ -863,7 +961,10 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
             None => {
                 let held_at = (hold || capture_all).then(Instant::now);
                 wake_auto = hold || capture_all;
-                map.insert(label, HitEntry { hwnd, rects, capture_all, css_width, hold, interactive: None, held_at, shape: None });
+                map.insert(
+                    label,
+                    HitEntry { hwnd, rects, capture_all, css_width, hold, interactive: None, held_at, shape: None, tucked: false },
+                );
             }
         }
     }
@@ -960,7 +1061,8 @@ fn hit_test_tick(state: &mut HitTestState) -> bool {
     let moved = state.last_cursor != Some(cursor);
     let reassert = now.duration_since(state.last_assert) >= HIT_STYLE_REASSERT_EVERY;
     if !moved && !dirty && !state.lingering && !reassert {
-        return state.last_near;
+        // Stationary cursor cannot cross an edge: drop from 30 Hz down to idle cadence.
+        return false;
     }
     state.last_cursor = Some(cursor);
     if reassert {
@@ -996,9 +1098,13 @@ fn hit_test_tick(state: &mut HitTestState) -> bool {
                 }
                 let open = entry.held_at.is_some_and(|t| now.duration_since(t) < SHAPE_LINGER);
                 lingering |= open && !entry.hold && !entry.capture_all;
-                let wanted = match (open, mapping, hwnd_rect(entry.hwnd)) {
-                    (false, Some((_, scale)), Some(window)) => dock_shape(&state.rects, window, (SHAPE_MARGIN * scale).round() as i32),
-                    _ => None,
+                let wanted = if entry.tucked && !open {
+                    Some(RECT { left: 0, top: 0, right: 0, bottom: 0 })
+                } else {
+                    match (open, mapping, hwnd_rect(entry.hwnd)) {
+                        (false, Some((_, scale)), Some(window)) => dock_shape(&state.rects, window, (SHAPE_MARGIN * scale).round() as i32),
+                        _ => None,
+                    }
                 };
                 if entry.shape != Some(wanted) {
                     entry.shape = Some(wanted);
@@ -1283,22 +1389,40 @@ pub fn show_no_activate(window: &WebviewWindow) {
     if !OVERLAY_READY.lock().iter().any(|l| l == window.label()) {
         return;
     }
-    if let Ok(raw) = window.hwnd() {
-        let hwnd = HWND(raw.0 as *mut core::ffi::c_void);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        if window.label().starts_with("dock-") { graphics::dxgi_capture::wake(); }
+    let hwnd = cached_dock_hwnd(window.label()).or_else(|| {
+        let raw = window.hwnd().ok()?.0 as isize;
+        register_dock_hwnd(window.label(), raw);
+        Some(HWND(raw as *mut core::ffi::c_void))
+    });
+    if let Some(hwnd) = hwnd {
+        show_hwnd_no_activate(hwnd, window.label());
+    }
+}
+
+fn show_hwnd_no_activate(hwnd: HWND, label: &str) {
+    if !OVERLAY_READY.lock().iter().any(|l| l == label) {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if label.starts_with("dock-") {
+        graphics::dxgi_capture::wake();
     }
 }
 
 /// Hide an overlay window (fullscreen app in front). The only code path that hides the dock.
 fn hide_overlay(window: &WebviewWindow) {
-    if let Ok(raw) = window.hwnd() {
-        unsafe {
-            let _ = ShowWindow(HWND(raw.0 as *mut core::ffi::c_void), SW_HIDE);
-        }
+    let hwnd = cached_dock_hwnd(window.label()).or_else(|| window.hwnd().ok().map(|h| HWND(h.0 as *mut core::ffi::c_void)));
+    if let Some(hwnd) = hwnd {
+        hide_hwnd(hwnd);
+    }
+}
+
+fn hide_hwnd(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
@@ -1557,27 +1681,49 @@ pub fn topology_changed(prev: Option<&[MonitorSnapshotEntry]>, curr: &[MonitorSn
     prev != curr
 }
 
-fn app_topology_snapshot(app: &AppHandle) -> Vec<MonitorSnapshotEntry> {
-    let monitors = app.available_monitors().unwrap_or_default();
-    monitor_topology_snapshot(monitors.into_iter().map(|m| {
-        (
-            m.name().cloned(),
-            m.position().x,
-            m.position().y,
-            m.size().width,
-            m.size().height,
-            (m.scale_factor() * 1000.0).round() as u64,
-        )
-    }))
+/// Raw Win32 monitor topology snapshot directly on the watcher thread (zero main-thread round-trips).
+fn win32_topology_snapshot() -> Vec<MonitorSnapshotEntry> {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    unsafe extern "system" fn collect(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Vec<(Option<String>, i32, i32, u32, u32, u64)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
+            let r = info.monitorInfo.rcMonitor;
+            let name = from_wide(&info.szDevice);
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            let scale_milli = ((dpi_x.max(96) as f64 / 96.0) * 1000.0).round() as u64;
+            out.push((
+                (!name.is_empty()).then_some(name),
+                r.left,
+                r.top,
+                (r.right - r.left).max(0) as u32,
+                (r.bottom - r.top).max(0) as u32,
+                scale_milli,
+            ));
+        }
+        BOOL(1)
+    }
+
+    let mut raw: Vec<(Option<String>, i32, i32, u32, u32, u64)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut raw as *mut _ as isize));
+    }
+    monitor_topology_snapshot(raw)
 }
 
 /// Fallback poll when no foreground event arrives (exclusive-fullscreen transitions do not
 /// always raise one). Foreground changes still wake instantaneously via `EVENT_SYSTEM_FOREGROUND`.
-const FULLSCREEN_POLL: Duration = Duration::from_millis(500);
+const FULLSCREEN_POLL: Duration = Duration::from_millis(1000);
 /// Taskbar enforcement / affinity / DWM checks keep a 1 s cadence.
 const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(1000);
 /// Monitor topology safety check (`WM_DISPLAYCHANGE` still reacts immediately).
-const TOPOLOGY_SAFETY_EVERY: Duration = Duration::from_secs(5);
+const TOPOLOGY_SAFETY_EVERY: Duration = Duration::from_secs(30);
 /// Slide-out animation length before the dock is truly hidden.
 const SLIDE_OUT: Duration = Duration::from_millis(300);
 
@@ -1589,6 +1735,8 @@ const SLIDE_OUT: Duration = Duration::from_millis(300);
 pub const AUTO_HIDE_POLL: Duration = Duration::from_millis(35);
 /// Auto-hide poll while the cursor is far from the dock and its edge (`POLL_NEAR_PX`).
 const AUTO_HIDE_IDLE_POLL: Duration = Duration::from_millis(100);
+/// Auto-hide poll while cursor is stationary and every dock state machine is settled.
+const AUTO_HIDE_STATIONARY_POLL: Duration = Duration::from_millis(250);
 /// How long the cursor must stay away before the dock slides out.
 pub const AUTO_HIDE_GRACE: Duration = Duration::from_millis(400);
 /// Hysteresis around the dock's interactive rects, logical px.
@@ -1596,13 +1744,15 @@ pub const AUTO_HIDE_MARGIN: f64 = 24.0;
 /// Reveal band: distance in px from the docked edge's last pixel row.
 pub const EDGE_REVEAL_PX: i32 = 3;
 
-/// Is the cursor within `margin` px of the docked edge of `monitor` (any monitor: the dock may move there)?
+/// Is the cursor within `margin` px of the docked edge of `monitor` AND within its cross-axis span?
+/// Without the cross-axis check, resting on another monitor below `monitor.bottom - margin` pinned
+/// the auto-hide watcher at 28.5 Hz indefinitely on multi-monitor setups.
 fn near_edge(cursor: POINT, monitor: RECT, edge: DockEdge, margin: i32) -> bool {
     match edge {
-        DockEdge::Bottom => cursor.y >= monitor.bottom - margin,
-        DockEdge::Top => cursor.y < monitor.top + margin,
-        DockEdge::Left => cursor.x < monitor.left + margin,
-        DockEdge::Right => cursor.x >= monitor.right - margin,
+        DockEdge::Bottom => cursor.x >= monitor.left && cursor.x < monitor.right && cursor.y >= monitor.bottom - margin && cursor.y <= monitor.bottom,
+        DockEdge::Top => cursor.x >= monitor.left && cursor.x < monitor.right && cursor.y >= monitor.top && cursor.y < monitor.top + margin,
+        DockEdge::Left => cursor.y >= monitor.top && cursor.y < monitor.bottom && cursor.x >= monitor.left && cursor.x < monitor.left + margin,
+        DockEdge::Right => cursor.y >= monitor.top && cursor.y < monitor.bottom && cursor.x >= monitor.right - margin && cursor.x <= monitor.right,
     }
 }
 
@@ -1686,6 +1836,10 @@ pub struct AutoHide {
 impl AutoHide {
     pub fn is_hidden(&self) -> bool {
         self.phase != AutoHidePhase::Shown
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.phase == AutoHidePhase::Hidden || (self.phase == AutoHidePhase::Shown && self.away_since.is_none())
     }
 
     /// A fullscreen hide took over mid-slide: the window is hidden now, so a slide is finished.
@@ -1873,14 +2027,11 @@ fn sample_auto_hide(app: &AppHandle, dock_hwnd: HWND, edge: DockEdge) -> Option<
     Some((sample, move_to, near))
 }
 
-/// Same sample for an extra dock: its own rects and its own monitor's edge (it never moves).
-fn sample_extra(window: &WebviewWindow, edge: DockEdge) -> Option<(AutoHideSample, bool)> {
-    let hwnd = HWND(window.hwnd().ok()?.0);
-    let mut cursor = POINT::default();
-    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+/// Same sample for an extra dock using its cached HWND (zero main-thread round-trips).
+fn sample_extra(label: &str, hwnd: HWND, cursor: POINT, edge: DockEdge) -> Option<(AutoHideSample, bool)> {
     let monitor = monitor_rect_of(hwnd)?;
     let rect = hwnd_rect(hwnd.0 as isize)?;
-    let (rects, held) = hit_state_of(window.label());
+    let (rects, held) = hit_state_of(label);
     let scale = super::os::dpi_for_window(hwnd).max(96) as f64 / 96.0;
     let margin = (AUTO_HIDE_MARGIN * scale).round() as i32;
     let span = if edge.vertical() { (rect.top, rect.bottom) } else { (rect.left, rect.right) };
@@ -1904,6 +2055,8 @@ pub fn reveal_for_summon(app: &AppHandle, label: &str) {
             return;
         }
         FORCE_REVEAL_MAIN.store(true, Ordering::SeqCst);
+        set_dock_tucked("dock", false);
+        set_webview_memory_tier(app, "dock", false, None);
         if let Some(dock) = app.get_webview_window("dock") {
             show_no_activate(&dock);
         }
@@ -1913,11 +2066,13 @@ pub fn reveal_for_summon(app: &AppHandle, label: &str) {
         }
     } else {
         FORCE_REVEAL_EXTRA.lock().insert(label.to_string());
+        set_dock_tucked(label, false);
+        set_webview_memory_tier(app, label, false, None);
         if let Some(win) = app.get_webview_window(label) {
             show_no_activate(&win);
         }
         graphics::dxgi_capture::extra_tucked(label, false);
-        let _ = app.emit("dock:autohide-extra", (label.to_string(), false));
+        let _ = app.emit_to(label, "dock:autohide-extra", (label.to_string(), false));
     }
     notify_foreground_changed();
 }
@@ -1964,7 +2119,7 @@ pub fn summon_search(app: &AppHandle) {
     }
     reveal_for_summon(app, label);
     super::win_key::take_foreground(*hwnd);
-    let _ = app.emit("search:summon", label.clone());
+    let _ = app.emit_to(label.as_str(), "search:summon", label.clone());
 }
 
 /// Put the dock on another monitor (same edge) and remember it, like a drag-snap does. A move already asked
@@ -1999,8 +2154,7 @@ pub fn dock_reported() -> bool {
 /// A fullscreen app has the main dock hidden (Alt+Space then leaves it alone).
 static MAIN_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
-/// Tell the webviews whether to slide away. Global events: the JS `listen()` used by DataHub does
-/// not receive `emit_to` events. Only the dock applies `dock:autohide`; toasts keep showing.
+/// Tell the dock whether to slide away (targeted to `"dock"` now that `ipc.ts` binds listener targets).
 fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     let fullscreen_changed = MAIN_FULLSCREEN.swap(fullscreen, Ordering::SeqCst) != fullscreen;
     if fullscreen_changed {
@@ -2010,8 +2164,8 @@ fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     if auto_changed {
         crate::diagnostics::action("system", if auto_hidden { "auto-hide: dock slid away" } else { "auto-hide: dock revealed" });
     }
-    let _ = app.emit("dock:autohide", auto_hidden);
-    let _ = app.emit("dock:fullscreen", fullscreen);
+    let _ = app.emit_to("dock", "dock:autohide", auto_hidden);
+    let _ = app.emit_to("dock", "dock:fullscreen", fullscreen);
     if fullscreen_changed || auto_changed {
         let main_hidden = fullscreen || auto_hidden;
         super::telemetry::set_dock_hidden(main_hidden);
@@ -2022,14 +2176,7 @@ fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     }
 }
 
-fn show_overlays(dock: &WebviewWindow, toast: Option<&WebviewWindow>) {
-    show_no_activate(dock);
-    if let Some(t) = toast {
-        show_no_activate(t);
-    }
-}
-
-/// Fullscreen watcher: event-driven foreground rule (+150 ms fallback poll), hidden-taskbar
+/// Fullscreen watcher: event-driven foreground rule (+1000 ms fallback poll), hidden-taskbar
 /// enforcement and display-change relayout.
 pub fn start_fullscreen_watch(app: AppHandle) {
     std::thread::Builder::new()
@@ -2052,6 +2199,8 @@ pub fn start_fullscreen_watch(app: AppHandle) {
             let mut extra_auto: HashMap<String, AutoHide> = HashMap::new();
             let mut stale: HashMap<String, StaleHold> = HashMap::new();
             let mut dwm = super::compositor::RestartWatch::default();
+            let mut last_cursor: Option<POINT> = None;
+            let mut last_fg_sig: Option<(isize, u32, RECT)> = None;
             loop {
                 let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
                 let auto_on = app.state::<AppState>().settings.read().auto_hide_dock;
@@ -2068,11 +2217,18 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     continue;
                 }
 
-                let Some(dock) = app.get_webview_window("dock") else { continue };
                 if cached_hwnd == 0 {
-                    match dock.hwnd() {
-                        Ok(raw) => cached_hwnd = raw.0 as isize,
-                        Err(_) => continue,
+                    if let Some(h) = cached_dock_hwnd("dock") {
+                        cached_hwnd = h.0 as isize;
+                    } else if let Some(dock) = app.get_webview_window("dock") {
+                        if let Ok(raw) = dock.hwnd() {
+                            cached_hwnd = raw.0 as isize;
+                            register_dock_hwnd("dock", cached_hwnd);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
                     }
                 }
                 let dock_hwnd = HWND(cached_hwnd as *mut core::ffi::c_void);
@@ -2087,10 +2243,11 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     taskbar::enforce_hidden();
                     graphics::dxgi_capture::verify_affinity();
                 }
-                // Display changes arrive instantly via WM_DISPLAYCHANGE; run topology safety check every 5 s.
+                // Display changes arrive instantly via WM_DISPLAYCHANGE; run raw Win32 topology safety check every 30 s
+                // (zero main-thread `available_monitors()` round-trips).
                 if display_changed || last_topology.is_none() || last_topo_check.elapsed() >= TOPOLOGY_SAFETY_EVERY {
                     last_topo_check = Instant::now();
-                    let snap = app_topology_snapshot(&app);
+                    let snap = win32_topology_snapshot();
                     let topo_diff = topology_changed(last_topology.as_deref(), &snap);
                     if !snap.is_empty() {
                         last_topology = Some(snap);
@@ -2106,7 +2263,7 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     }
                 }
 
-                let (enabled, auto_on, edge, dwell_on, desktop_only, dock_all) = {
+                let (enabled, auto_on, edge, dwell_on, desktop_only, dock_all, stays) = {
                     let s = app.state::<AppState>();
                     let s = s.settings.read();
                     (
@@ -2116,73 +2273,94 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                         s.fullscreen_dwell_reveal,
                         s.desktop_only,
                         s.dock_all_monitors,
+                        s.dock_all_monitors || s.monitor_pinned,
                     )
                 };
-                // Skip cloning `webview_windows()` on single-monitor setups when extra docks are disabled.
-                let docks = if dock_all { extra_docks(&app) } else { Vec::new() };
+                // Cached extra-dock HWNDs: zero `webview_windows()` clones and zero main-thread `window.hwnd()` round-trips!
+                let mut extra_hwnds = if dock_all { cached_extra_dock_hwnds() } else { Vec::new() };
+                if dock_all && extra_hwnds.is_empty() && do_housekeeping {
+                    for w in extra_docks(&app) {
+                        if let Ok(raw) = w.hwnd() {
+                            register_dock_hwnd(w.label(), raw.0 as isize);
+                            extra_hwnds.push((w.label().to_string(), HWND(raw.0 as *mut core::ffi::c_void)));
+                        }
+                    }
+                }
                 // The fullscreen rule keeps its own cadence even while auto-hide polls at 35 ms.
-                if foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
+                if foreground_changed || display_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
                     last_fullscreen_check = Instant::now();
-                    // Query foreground window info once; only call `SHQueryUserNotificationState()` when
-                    // the foreground window is actually a live captioned non-zoomed window covering a monitor.
-                    let fg = foreground_info(unsafe { GetForegroundWindow() });
-                    let needs_signal = enabled
-                        && fg.as_ref().is_some_and(|f| {
-                            f.visible
-                                && !f.iconic
-                                && !f.cloaked
-                                && !f.own_process
-                                && !SHELL_CLASSES.contains(&f.class.as_str())
-                                && !f.zoomed
-                                && f.has_caption
-                                && f.rect.left <= f.monitor.left
-                                && f.rect.top <= f.monitor.top
-                                && f.rect.right >= f.monitor.right
-                                && f.rect.bottom >= f.monitor.bottom
-                        });
-                    let signal = if needs_signal { fullscreen_signal() } else { FullscreenSignal::None };
-                    let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
-                    fullscreen = app_in_front || (enabled && monitor_rect_of(dock_hwnd).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
-                    // Each extra dock hides only for a fullscreen app on its own monitor.
-                    let mut visible_extras: Vec<String> = Vec::new();
-                    let mut extra_changed = false;
-                    extra_hidden.retain(|label, _| docks.iter().any(|w| w.label() == label));
-                    for window in &docks {
-                        let Ok(raw) = window.hwnd() else { continue };
-                        let hide = app_in_front || (enabled && monitor_rect_of(HWND(raw.0)).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
-                        let label = window.label().to_string();
-                        let was = extra_hidden.insert(label.clone(), hide).unwrap_or(false);
-                        let tucked = extra_auto.get(&label).is_some_and(AutoHide::is_hidden);
-                        if !hide && !tucked {
-                            visible_extras.push(label.clone());
+                    let fg_hwnd = unsafe { GetForegroundWindow() };
+                    let fg_style = unsafe { GetWindowLongPtrW(fg_hwnd, GWL_STYLE) as u32 };
+                    let mut fg_rect = RECT::default();
+                    let _ = unsafe { GetWindowRect(fg_hwnd, &mut fg_rect) };
+                    let fg_sig = (fg_hwnd.0 as isize, fg_style, fg_rect);
+                    let fg_unchanged = !foreground_changed && !display_changed && last_fg_sig == Some(fg_sig);
+                    if !fg_unchanged {
+                        last_fg_sig = Some(fg_sig);
+                        // Query foreground window info once; only call `SHQueryUserNotificationState()` when
+                        // the foreground window is actually a live captioned non-zoomed window covering a monitor.
+                        let fg = foreground_info(fg_hwnd);
+                        let needs_signal = enabled
+                            && fg.as_ref().is_some_and(|f| {
+                                f.visible
+                                    && !f.iconic
+                                    && !f.cloaked
+                                    && !f.own_process
+                                    && !SHELL_CLASSES.contains(&f.class.as_str())
+                                    && !f.zoomed
+                                    && f.has_caption
+                                    && f.rect.left <= f.monitor.left
+                                    && f.rect.top <= f.monitor.top
+                                    && f.rect.right >= f.monitor.right
+                                    && f.rect.bottom >= f.monitor.bottom
+                            });
+                        let signal = if needs_signal { fullscreen_signal() } else { FullscreenSignal::None };
+                        let app_in_front = desktop_only && !desktop_in_front(fg.as_ref());
+                        fullscreen = app_in_front || (enabled && monitor_rect_of(dock_hwnd).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
+                        // Each extra dock hides only for a fullscreen app on its own monitor.
+                        let mut visible_extras: Vec<String> = Vec::new();
+                        let mut extra_changed = false;
+                        extra_hidden.retain(|label, _| extra_hwnds.iter().any(|(l, _)| l == label));
+                        for (label, eh) in &extra_hwnds {
+                            let hide = app_in_front || (enabled && monitor_rect_of(*eh).is_some_and(|m| should_hide_window(fg.as_ref(), m, signal)));
+                            let was = extra_hidden.insert(label.clone(), hide).unwrap_or(false);
+                            let tucked = extra_auto.get(label).is_some_and(AutoHide::is_hidden);
+                            if !hide && !tucked {
+                                visible_extras.push(label.clone());
+                            }
+                            if hide != was {
+                                extra_changed = true;
+                                let _ = app.emit_to(label.as_str(), "dock:autohide-extra", (label.clone(), hide || tucked));
+                            }
+                            if hide && !was {
+                                hide_hwnd(*eh);
+                                set_webview_memory_tier(&app, label, true, Some(false));
+                            } else if !hide && (was || foreground_changed) {
+                                if was {
+                                    set_webview_memory_tier(&app, label, tucked, Some(true));
+                                }
+                                show_hwnd_no_activate(*eh, label);
+                            }
                         }
-                        if hide != was {
-                            extra_changed = true;
-                            let _ = app.emit("dock:autohide-extra", (label, hide || tucked));
+                        if extra_changed {
+                            graphics::dxgi_capture::wake();
                         }
-                        if hide && !was {
-                            hide_overlay(window);
-                        } else if !hide && (was || foreground_changed) {
-                            show_no_activate(window);
-                        }
-                    }
-                    if extra_changed {
-                        graphics::dxgi_capture::wake();
-                    }
-                    let any_visible = !visible_extras.is_empty();
-                    update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
-                    if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
-                        super::audio::refresh_music();
-                        if any_visible {
-                            super::telemetry::notify_wake();
-                            super::media_smtc::wake();
+                        let any_visible = !visible_extras.is_empty();
+                        update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
+                        if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
+                            super::audio::refresh_music();
+                            if any_visible {
+                                super::telemetry::notify_wake();
+                                super::media_smtc::wake();
+                            }
                         }
                     }
                 }
                 // Edge hover never reveals the dock over a fullscreen app (aim flicks); only the opt-in
                 // long dwell peeks it, until the cursor leaves the dock again.
                 let mut cursor = POINT::default();
-                if !fullscreen || !dwell_on || unsafe { GetCursorPos(&mut cursor) }.is_err() {
+                let cursor_ok = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+                if !fullscreen || !dwell_on || !cursor_ok {
                     peek = false;
                     peek_away = None;
                     dwell.reset();
@@ -2219,116 +2397,151 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                 let hide_now = fullscreen && !peek;
 
                 if hide_now == hidden {
+                    let cursor_moved = cursor_ok && last_cursor != Some(cursor);
+                    if cursor_ok {
+                        last_cursor = Some(cursor);
+                    }
+                    let force_main = FORCE_REVEAL_MAIN.load(Ordering::SeqCst);
+                    let has_force_extra = !FORCE_REVEAL_EXTRA.lock().is_empty();
+                    let genie = super::genie::busy();
+                    let all_settled = (hidden || auto.is_settled())
+                        && extra_hwnds.iter().all(|(l, _)| {
+                            extra_hidden.get(l).copied().unwrap_or(false)
+                                || extra_auto.get(l).is_none_or(AutoHide::is_settled)
+                        });
+                    let stationary_skip = auto_on
+                        && !cursor_moved
+                        && !foreground_changed
+                        && !display_changed
+                        && !force_main
+                        && !has_force_extra
+                        && !genie
+                        && all_settled
+                        && !do_housekeeping;
+
+                    if stationary_skip {
+                        auto_poll = AUTO_HIDE_STATIONARY_POLL;
+                        continue;
+                    }
+
+                    let mut vis_changed = false;
+                    auto_poll = if cursor_moved { AUTO_HIDE_IDLE_POLL } else { AUTO_HIDE_STATIONARY_POLL };
+
                     if !hidden {
-                        // Auto-hide only runs while no fullscreen app already has the dock hidden.
+                        // Auto-hide only runs for the main dock while no fullscreen app already hides it.
                         let sample = if auto_on { sample_auto_hide(&app, dock_hwnd, edge) } else { Some((AutoHideSample::default(), None, true)) };
-                        let stays = {
-                            let s = app.state::<AppState>();
-                            let s = s.settings.read();
-                            s.dock_all_monitors || s.monitor_pinned
-                        };
-                        let genie = super::genie::busy();
                         let sample = sample.map(|(mut s, move_to, near)| {
-                            // Mid-slide the state machine needs its fine steps; otherwise poll by distance.
-                            auto_poll = if near || matches!(auto.phase, AutoHidePhase::Leaving(_)) { AUTO_HIDE_POLL } else { AUTO_HIDE_IDLE_POLL };
-                            // Second screen: the dock follows the cursor to the edge it touches. Never with a dock on
-                            // every screen, even while those are still being built (the main dock jumped screens then),
-                            // nor once a screen was picked in Settings (#9).
+                            if near || matches!(auto.phase, AutoHidePhase::Leaving(_)) || auto.away_since.is_some() {
+                                auto_poll = AUTO_HIDE_POLL;
+                            }
                             if let Some(name) = move_to.filter(|_| !stays) {
                                 move_dock_to(&app, name);
                             }
-                            // A genie keeps a shown dock up but never reveals a hidden one (it woke every screen's dock).
                             s.hold |= (genie && !auto.is_hidden()) || FORCE_REVEAL_MAIN.swap(false, Ordering::SeqCst);
                             s
                         });
-                        let mut vis_changed = false;
                         match sample.and_then(|s| auto.step(auto_on, s, Instant::now())) {
                             Some(AutoHideEffect::StartHide) => {
                                 vis_changed = true;
                                 emit_hidden(&app, false, true);
                             }
                             Some(AutoHideEffect::FinishHide) => {
-                                // The window stays shown but empty: no hit rect is registered, so it is
-                                // fully click-through, and nothing is captured. Not SW_HIDE: WebView2
-                                // needs a moment to present again after it, which swallowed the slide-in.
+                                // Window stays WS_VISIBLE for zero-flash reveal, but clipped to 0x0
+                                // (0 DWM composition) + WebView2 Low memory target level.
                                 graphics::set_paused(true);
+                                set_dock_tucked("dock", true);
+                                set_webview_memory_tier(&app, "dock", true, None);
                             }
                             Some(AutoHideEffect::Reveal) => {
                                 vis_changed = true;
-                                show_no_activate(&dock);
+                                set_dock_tucked("dock", false);
+                                set_webview_memory_tier(&app, "dock", false, None);
+                                show_hwnd_no_activate(dock_hwnd, "dock");
                                 graphics::set_paused(false);
                                 emit_hidden(&app, false, false);
                             }
                             None => {}
                         }
-                        // Every extra dock slides away on its own, from its own rects and screen edge.
-                        extra_auto.retain(|label, _| docks.iter().any(|w| w.label() == label));
-                        for window in &docks {
-                            let label = window.label().to_string();
-                            if extra_hidden.get(&label).copied().unwrap_or(false) {
-                                continue;
+                    }
+
+                    // Extra docks auto-hide independently of the primary monitor's fullscreen state
+                    // (fixes dock-1 freezing visible for hours while gaming/watching video on Monitor 1).
+                    extra_auto.retain(|label, _| extra_hwnds.iter().any(|(l, _)| l == label));
+                    for (label, eh) in &extra_hwnds {
+                        if extra_hidden.get(label).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let machine = extra_auto.entry(label.clone()).or_default();
+                        let sample = if auto_on {
+                            if cursor_ok { sample_extra(label, *eh, cursor, edge) } else { None }
+                        } else {
+                            Some((AutoHideSample::default(), true))
+                        };
+                        let Some((mut s, near)) = sample else { continue };
+                        let force_extra = FORCE_REVEAL_EXTRA.lock().remove(label);
+                        s.hold |= (genie && !machine.is_hidden()) || force_extra;
+                        if near || matches!(machine.phase, AutoHidePhase::Leaving(_)) || machine.away_since.is_some() {
+                            auto_poll = AUTO_HIDE_POLL;
+                        }
+                        match machine.step(auto_on, s, Instant::now()) {
+                            Some(AutoHideEffect::StartHide) => {
+                                vis_changed = true;
+                                let _ = app.emit_to(label.as_str(), "dock:autohide-extra", (label.clone(), true));
                             }
-                            let machine = extra_auto.entry(label.clone()).or_default();
-                            let sample = if auto_on { sample_extra(window, edge) } else { Some((AutoHideSample::default(), true)) };
-                            let Some((mut s, near)) = sample else { continue };
-                            let force_extra = FORCE_REVEAL_EXTRA.lock().remove(&label);
-                            s.hold |= (genie && !machine.is_hidden()) || force_extra;
-                            if near || matches!(machine.phase, AutoHidePhase::Leaving(_)) {
-                                auto_poll = AUTO_HIDE_POLL;
+                            Some(AutoHideEffect::FinishHide) => {
+                                graphics::dxgi_capture::extra_tucked(label, true);
+                                set_dock_tucked(label, true);
+                                set_webview_memory_tier(&app, label, true, None);
                             }
-                            match machine.step(auto_on, s, Instant::now()) {
-                                Some(AutoHideEffect::StartHide) => {
-                                    vis_changed = true;
-                                    let _ = app.emit("dock:autohide-extra", (label, true));
-                                }
-                                Some(AutoHideEffect::FinishHide) => {
-                                    graphics::dxgi_capture::extra_tucked(&label, true);
-                                }
-                                Some(AutoHideEffect::Reveal) => {
-                                    vis_changed = true;
-                                    show_no_activate(window);
-                                    graphics::dxgi_capture::extra_tucked(&label, false);
-                                    let _ = app.emit("dock:autohide-extra", (label, false));
-                                }
-                                None => {}
+                            Some(AutoHideEffect::Reveal) => {
+                                vis_changed = true;
+                                set_dock_tucked(label, false);
+                                set_webview_memory_tier(&app, label, false, None);
+                                show_hwnd_no_activate(*eh, label);
+                                graphics::dxgi_capture::extra_tucked(label, false);
+                                let _ = app.emit_to(label.as_str(), "dock:autohide-extra", (label.clone(), false));
+                            }
+                            None => {}
+                        }
+                    }
+
+                    if vis_changed {
+                        let visible_extras: Vec<String> = extra_hwnds
+                            .iter()
+                            .map(|(l, _)| l.clone())
+                            .filter(|l| !extra_hidden.get(l).copied().unwrap_or(false) && !extra_auto.get(l).is_some_and(AutoHide::is_hidden))
+                            .collect();
+                        let any_visible = !visible_extras.is_empty();
+                        update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
+                        if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
+                            super::audio::refresh_music();
+                            if any_visible {
+                                super::telemetry::notify_wake();
+                                super::media_smtc::wake();
                             }
                         }
-                        if vis_changed {
-                            let visible_extras: Vec<String> = docks
-                                .iter()
-                                .map(|w| w.label().to_string())
-                                .filter(|l| !extra_hidden.get(l).copied().unwrap_or(false) && !extra_auto.get(l).is_some_and(AutoHide::is_hidden))
-                                .collect();
-                            let any_visible = !visible_extras.is_empty();
-                            update_visible_docks(!hidden && !auto.is_hidden(), &visible_extras);
-                            if EXTRA_VISIBLE.swap(any_visible, Ordering::Relaxed) != any_visible {
-                                super::audio::refresh_music();
-                                if any_visible {
-                                    super::telemetry::notify_wake();
-                                    super::media_smtc::wake();
-                                }
+                    }
+                    // Watchdog runs on the 1 Hz housekeeping cadence (`STALE_HOLD` is 10 s), not at 28 Hz.
+                    if do_housekeeping {
+                        let now = Instant::now();
+                        let mut dock_hwnds: Vec<(String, HWND)> = Vec::with_capacity(1 + extra_hwnds.len());
+                        dock_hwnds.push(("dock".to_string(), dock_hwnd));
+                        dock_hwnds.extend(extra_hwnds.iter().cloned());
+                        stale.retain(|label, _| dock_hwnds.iter().any(|(l, _)| l == label));
+                        for (label, hwnd) in dock_hwnds {
+                            let idle = hold_is_idle(&label, hwnd);
+                            if stale.entry(label.clone()).or_default().step(idle, now) {
+                                eprintln!("[lucent] released a stale hold in {label}");
+                                let _ = app.emit_to(label.as_str(), "dock:release-holds", label.clone());
                             }
                         }
-                        // Watchdog runs on the 1 Hz housekeeping cadence (`STALE_HOLD` is 10 s), not at 28 Hz.
-                        if do_housekeeping {
-                            let now = Instant::now();
-                            let mut dock_hwnds: Vec<(String, HWND)> = Vec::with_capacity(1 + docks.len());
-                            dock_hwnds.push(("dock".to_string(), dock_hwnd));
-                            dock_hwnds.extend(docks.iter().filter_map(|w| Some((w.label().to_string(), HWND(w.hwnd().ok()?.0)))));
-                            stale.retain(|label, _| dock_hwnds.iter().any(|(l, _)| l == label));
-                            for (label, hwnd) in dock_hwnds {
-                                let idle = hold_is_idle(&label, hwnd);
-                                if stale.entry(label.clone()).or_default().step(idle, now) {
-                                    eprintln!("[lucent] released a stale hold in {label}");
-                                    let _ = app.emit("dock:release-holds", label);
-                                }
-                            }
-                        }
-                        if foreground_changed {
-                            // The app that just lost the foreground may have been topmost: keep the
-                            // overlays above whatever took over (raw Win32, never activates).
-                            let toast = app.get_webview_window("toast");
-                            show_overlays(&dock, toast.as_ref());
+                    }
+                    if !hidden && foreground_changed {
+                        // The app that just lost the foreground may have been topmost: keep the
+                        // overlays above whatever took over (raw Win32, never activates).
+                        show_hwnd_no_activate(dock_hwnd, "dock");
+                        if let Some(t) = app.get_webview_window("toast") {
+                            show_no_activate(&t);
                         }
                     }
                     continue;
@@ -2360,11 +2573,19 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     }
                     hidden = true;
                     OVERLAYS_HIDDEN.store(true, Ordering::SeqCst);
+                    // Update VISIBLE_DOCKS immediately on fullscreen hide (not up to 1 s later).
+                    let visible_extras: Vec<String> = extra_hwnds
+                        .iter()
+                        .map(|(l, _)| l.clone())
+                        .filter(|l| !extra_hidden.get(l).copied().unwrap_or(false) && !extra_auto.get(l).is_some_and(AutoHide::is_hidden))
+                        .collect();
+                    update_visible_docks(false, &visible_extras);
                     // Nothing is composited while the dock is hidden: stop the desktop capture.
                     graphics::set_paused(true);
                     // Truly hide so the topmost transparent windows never interfere with
-                    // exclusive fullscreen.
-                    hide_overlay(&dock);
+                    // exclusive fullscreen, and release WebView2 renderer/GPU caches.
+                    hide_hwnd(dock_hwnd);
+                    set_webview_memory_tier(&app, "dock", true, Some(false));
                     if let Some(t) = &toast {
                         hide_overlay(t);
                     }
@@ -2375,10 +2596,21 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     OVERLAYS_HIDDEN.store(false, Ordering::SeqCst);
                     // An auto-hidden dock stays tucked away; the fullscreen hide finished its slide.
                     auto.settle();
+                    let visible_extras: Vec<String> = extra_hwnds
+                        .iter()
+                        .map(|(l, _)| l.clone())
+                        .filter(|l| !extra_hidden.get(l).copied().unwrap_or(false) && !extra_auto.get(l).is_some_and(AutoHide::is_hidden))
+                        .collect();
+                    update_visible_docks(!auto.is_hidden(), &visible_extras);
                     // Instant wake: Alt+Tab, Win key, desktop, any windowed app. An auto-hidden dock
                     // comes back slid out (invisible, click-through) with the capture still paused.
-                    show_overlays(&dock, toast.as_ref());
+                    set_webview_memory_tier(&app, "dock", auto.is_hidden(), Some(true));
+                    show_hwnd_no_activate(dock_hwnd, "dock");
+                    if let Some(t) = &toast {
+                        show_no_activate(t);
+                    }
                     if !auto.is_hidden() {
+                        set_dock_tucked("dock", false);
                         graphics::set_paused(false);
                     }
                     emit_hidden(&app, false, auto.is_hidden());
@@ -3121,6 +3353,20 @@ mod tests {
         assert_eq!(extra_dock_index("dock-0"), None);
         assert_eq!(extra_dock_index("dock"), None);
         assert_eq!(extra_dock_index("dock-abc"), None);
+    }
+
+    #[test]
+    fn near_edge_checks_cross_axis_monitor_bounds() {
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Inside primary bottom margin -> true
+        assert!(near_edge(POINT { x: 960, y: 1000 }, primary, DockEdge::Bottom, 240));
+        // On a second monitor to the right (x=2500) at y=1000 -> must be false for primary!
+        assert!(!near_edge(POINT { x: 2500, y: 1000 }, primary, DockEdge::Bottom, 240));
+        // Far above bottom edge -> false
+        assert!(!near_edge(POINT { x: 960, y: 400 }, primary, DockEdge::Bottom, 240));
+        // Left edge cross-axis y check
+        assert!(near_edge(POINT { x: 50, y: 500 }, primary, DockEdge::Left, 240));
+        assert!(!near_edge(POINT { x: 50, y: 1200 }, primary, DockEdge::Left, 240));
     }
 }
 

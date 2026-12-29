@@ -211,7 +211,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         crate::graphics::dxgi_capture::wake();
                         super::telemetry::notify_wake();
                         super::window_manager::notify_foreground_changed();
-                        if !on {
+                        if on {
+                            super::media_smtc::wake();
+                        } else {
                             super::memory::request_trim(std::time::Duration::from_secs(2));
                         }
                     }
@@ -234,6 +236,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         crate::graphics::dxgi_capture::wake();
                         super::telemetry::notify_wake();
                         super::window_manager::notify_foreground_changed();
+                        super::media_smtc::wake();
                     }
                 }
                 _ => {}

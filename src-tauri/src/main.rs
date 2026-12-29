@@ -13,5 +13,9 @@ fn main() {
         lucent_lib::run_win_key_helper(&args[pos + 1..]);
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == lucent_lib::EXEC_FLAG) {
+        lucent_lib::run_exec_helper(&args[pos + 1..]);
+        return;
+    }
     lucent_lib::run()
 }

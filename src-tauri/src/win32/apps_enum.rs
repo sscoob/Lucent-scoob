@@ -91,9 +91,16 @@ pub struct Pin {
 static PINS: Lazy<Mutex<Option<Vec<Pin>>>> = Lazy::new(|| Mutex::new(None));
 /// Unpinned app keys in the order they first appeared, so focus (EnumWindows z-order) never reorders the dock.
 static LAUNCH_ORDER: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// Short coalesced cache so multi-monitor docks (`dock` + `dock-1`) share one `EnumWindows` pass.
+static LIST_APPS_CACHE: Lazy<Mutex<Option<(Instant, isize, Vec<AppEntry>)>>> = Lazy::new(|| Mutex::new(None));
+
+pub fn invalidate_list_cache() {
+    *LIST_APPS_CACHE.lock() = None;
+}
 
 pub fn set_pins(pins: Vec<Pin>) {
     *PINS.lock() = Some(pins);
+    invalidate_list_cache();
 }
 
 pub fn pins() -> Vec<Pin> {
@@ -399,9 +406,25 @@ fn may_host_web_app(exe: &str) -> bool {
     )
 }
 
+/// A window's `PKEY_AppUserModel_ID` never changes after creation; cache per `(hwnd, pid)`
+/// and prune dead windows on every `enumerate_windows()` pass so steady polling avoids 10–30 COM calls.
+static WINDOW_AUMID_CACHE: Lazy<Mutex<std::collections::HashMap<(isize, u32), Option<String>>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn cached_window_aumid(hwnd: HWND, pid: u32) -> Option<String> {
+    let key = (hwnd.0 as isize, pid);
+    if let Some(hit) = WINDOW_AUMID_CACHE.lock().get(&key) {
+        return hit.clone();
+    }
+    let val = window_aumid(hwnd);
+    WINDOW_AUMID_CACHE.lock().insert(key, val.clone());
+    val
+}
+
 struct EnumCtx {
     own_pid: u32,
     pids: std::collections::HashMap<u32, (String, Option<String>)>,
+    live_keys: Vec<(isize, u32)>,
     out: Vec<RawWindow>,
 }
 
@@ -424,7 +447,8 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             }
         }
     }
-    let win_aumid = window_aumid(hwnd);
+    ctx.live_keys.push((hwnd.0 as isize, pid));
+    let win_aumid = cached_window_aumid(hwnd, pid);
     let app_id = if may_host_web_app(&exe) { own_app_id(win_aumid.clone(), aumid.as_deref()) } else { None };
     ctx.out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid, win_aumid, app_id });
     BOOL(1)
@@ -435,10 +459,17 @@ pub(crate) fn enumerate_windows() -> Vec<RawWindow> {
     let mut ctx = EnumCtx {
         own_pid: unsafe { GetCurrentProcessId() },
         pids: std::collections::HashMap::with_capacity(32),
+        live_keys: Vec::with_capacity(32),
         out: Vec::with_capacity(32),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+    {
+        let mut cache = WINDOW_AUMID_CACHE.lock();
+        if cache.len() > ctx.live_keys.len() {
+            cache.retain(|k, _| ctx.live_keys.contains(k));
+        }
     }
     ctx.out
 }
@@ -633,8 +664,9 @@ mod order_tests {
     }
 }
 
-static SHORTCUT_AUMID_CACHE: Lazy<Mutex<LruCache<(u64, Option<String>)>>> =
+static SHORTCUT_AUMID_CACHE: Lazy<Mutex<LruCache<(Instant, u64, Option<String>)>>> =
     Lazy::new(|| Mutex::new(LruCache::new(256)));
+const SHORTCUT_STAT_TTL: Duration = Duration::from_secs(30);
 
 fn path_mtime_secs(path: &str) -> u64 {
     std::fs::metadata(path)
@@ -645,15 +677,18 @@ fn path_mtime_secs(path: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Read `PKEY_AppUserModel_ID` from a `.lnk` file via the Shell property store (how Windows' own
-/// taskbar matches File Explorer, PWAs, Store `.lnk` pins, and Electron/Squirrel shortcuts to windows).
+/// Read `PKEY_AppUserModel_ID` from a `.lnk` file directly via `IShellLinkW` + `IPropertyStore`
+/// (avoids `SHGetPropertyStoreFromParsingName`'s Shell association parsing overhead).
 fn shortcut_aumid_uncached(path: &str) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-    use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     let wpath = wide(path);
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(PCWSTR(wpath.as_ptr()), None, GPS_DEFAULT).ok()?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+        let store: IPropertyStore = windows::core::Interface::cast(&link).ok()?;
         let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
         let text = PropVariantToStringAlloc(&value).ok()?;
         let id = text.to_string().unwrap_or_default();
@@ -664,7 +699,7 @@ fn shortcut_aumid_uncached(path: &str) -> Option<String> {
 }
 
 /// Effective AUMID of a pin target: either from `shell:AppsFolder\<AUMID>` or cached from a `.lnk`'s
-/// `PKEY_AppUserModel_ID` property store (invalidated when the shortcut's mtime changes).
+/// `PKEY_AppUserModel_ID` property store (mtime re-checked at most every 30 s).
 pub fn pin_aumid_of(target: &str) -> Option<String> {
     if let Some(aumid) = target.strip_prefix(super::app_search::APPS_FOLDER_PREFIX) {
         return (!aumid.is_empty()).then(|| aumid.to_string());
@@ -673,15 +708,21 @@ pub fn pin_aumid_of(target: &str) -> Option<String> {
         return None;
     }
     let key = target.to_ascii_lowercase();
-    let mtime = path_mtime_secs(target);
-    if let Some((cached_mtime, cached)) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
+    let now = Instant::now();
+    if let Some((checked_at, cached_mtime, cached)) = SHORTCUT_AUMID_CACHE.lock().get(&key) {
+        if now.duration_since(checked_at) < SHORTCUT_STAT_TTL {
+            return cached;
+        }
+        let mtime = path_mtime_secs(target);
         if cached_mtime == mtime {
+            SHORTCUT_AUMID_CACHE.lock().insert(key, (now, mtime, cached.clone()));
             return cached;
         }
     }
+    let mtime = path_mtime_secs(target);
     let owned = target.to_string();
     let found = with_com(move || shortcut_aumid_uncached(&owned)).flatten();
-    SHORTCUT_AUMID_CACHE.lock().insert(key, (mtime, found.clone()));
+    SHORTCUT_AUMID_CACHE.lock().insert(key, (now, mtime, found.clone()));
     found
 }
 
@@ -775,10 +816,18 @@ fn current_exe(path: &str) -> String {
 }
 
 pub fn list_apps() -> Vec<AppEntry> {
-    let raw = enumerate_windows();
     let tracked = sentinel::last_external_foreground();
     let foreground = unsafe { GetForegroundWindow() };
     let fg_raw = if window_pid(foreground) == unsafe { GetCurrentProcessId() } { tracked } else { foreground.0 as isize };
+    {
+        let cache = LIST_APPS_CACHE.lock();
+        if let Some((at, cached_fg, items)) = cache.as_ref() {
+            if *cached_fg == fg_raw && at.elapsed() < Duration::from_millis(300) {
+                return items.clone();
+            }
+        }
+    }
+    let raw = enumerate_windows();
 
     let to_window = |w: &RawWindow| AppWindow {
         hwnd: w.hwnd.0 as i64,
@@ -873,6 +922,7 @@ pub fn list_apps() -> Vec<AppEntry> {
         };
         out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
     }
+    *LIST_APPS_CACHE.lock() = Some((Instant::now(), fg_raw, out.clone()));
     out
 }
 
@@ -1724,7 +1774,183 @@ pub fn working_dir(target: &str) -> Option<String> {
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned())
 }
 
-fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
+/// Out-of-process helper flag for `ShellExecuteExW` calls so Windows' `windows.storage.dll`
+/// `CInvokeCreateProcessVerb` / `CAssocArray` registry key handle leaks (~56 HKEYs per launch)
+/// are reclaimed immediately by the OS when the short-lived helper exits.
+pub const EXEC_FLAG: &str = "--lucent-exec";
+
+/// Entry point of `lucent.exe --lucent-exec <verb> <show> <target> [--args <params>]`.
+pub fn run_exec_helper(args: &[String]) {
+    let Some(verb) = args.first().map(String::as_str) else {
+        std::process::exit(2);
+    };
+    let show = args.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(SW_SHOWNORMAL.0);
+    let Some(target) = args.get(2).map(String::as_str) else {
+        std::process::exit(2);
+    };
+    let params = match (args.get(3).map(String::as_str), args.get(4).map(String::as_str)) {
+        (Some("--args"), Some(p)) => Some(p),
+        _ => None,
+    };
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let _com = super::ComApartment::sta();
+    match raw_shell_exec(verb, target, params, SHOW_WINDOW_CMD(show)) {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Build a properly quoted Win32 command line for `CreateProcessW`.
+fn build_command_line(exe: &str, args: Option<&str>) -> String {
+    let quoted = if exe.starts_with('"') { exe.to_string() } else { format!("\"{exe}\"") };
+    match args.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => format!("{quoted} {a}"),
+        None => quoted,
+    }
+}
+
+struct ShortcutLaunch {
+    exe: String,
+    args: String,
+    cwd: Option<String>,
+    show: i32,
+}
+
+/// Resolve a `.lnk` to a direct `.exe` launch if it is a plain un-elevated desktop app shortcut.
+/// Returns `None` for Store/IDList shortcuts, non-exe targets, or shortcuts marked Run as Administrator.
+fn resolve_shortcut_launch(path: &str) -> Option<ShortcutLaunch> {
+    use windows::Win32::UI::Shell::IShellLinkDataList;
+    const SLDF_RUNAS_USER: u32 = 0x0000_2000;
+    let owned = path.to_string();
+    with_com(move || unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        let wpath = wide(&owned);
+        persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+        if let Ok(dl) = windows::core::Interface::cast::<IShellLinkDataList>(&link) {
+            if let Ok(flags) = dl.GetFlags() {
+                if flags & SLDF_RUNAS_USER != 0 {
+                    return None;
+                }
+            }
+        }
+        let mut target_buf = vec![0u16; 1024];
+        link.GetPath(&mut target_buf, std::ptr::null_mut(), 0).ok()?;
+        let exe = from_wide(&target_buf);
+        let p = Path::new(&exe);
+        if exe.is_empty() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || !p.is_file() {
+            return None;
+        }
+        let mut args_buf = vec![0u16; 2048];
+        let _ = link.GetArguments(&mut args_buf);
+        let args = from_wide(&args_buf);
+        let mut dir_buf = vec![0u16; 1024];
+        let _ = link.GetWorkingDirectory(&mut dir_buf);
+        let raw_dir = from_wide(&dir_buf);
+        let cwd = if !raw_dir.is_empty() && Path::new(&raw_dir).is_dir() {
+            Some(raw_dir)
+        } else {
+            working_dir(&exe)
+        };
+        let show = link.GetShowCmd().map(|s| s.0).unwrap_or(SW_SHOWNORMAL.0);
+        let show = if show == 0 { SW_SHOWNORMAL.0 } else { show };
+        Some(ShortcutLaunch { exe, args, cwd, show })
+    })
+    .flatten()
+}
+
+/// Launch a direct `.exe` via `CreateProcessW` (zero `windows.storage.dll` / Registry key overhead).
+/// Returns `Err(win32_error)` so `ERROR_ELEVATION_REQUIRED` (740) falls back to `--lucent-exec`.
+fn create_process_launch(exe: &str, args: Option<&str>, cwd: Option<&str>, show: i32) -> Result<(), u32> {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Threading::{
+        CREATE_DEFAULT_ERROR_MODE, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    };
+    let wexe = wide(exe);
+    let mut wcmd = wide(&build_command_line(exe, args));
+    let wcwd = cwd.map(wide);
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: show as u16,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let ok = unsafe {
+        CreateProcessW(
+            PCWSTR(wexe.as_ptr()),
+            Some(windows::core::PWSTR(wcmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_DEFAULT_ERROR_MODE,
+            None,
+            wcwd.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
+            &si,
+            &mut pi,
+        )
+    };
+    match ok {
+        Ok(()) => {
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            Ok(())
+        }
+        Err(_) => Err(unsafe { GetLastError().0 }),
+    }
+}
+
+fn spawn_exec_helper(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let Ok(self_exe) = std::env::current_exe() else {
+        return raw_shell_exec(verb, target, args, show);
+    };
+    let mut cmd = Command::new(self_exe);
+    cmd.arg(EXEC_FLAG).arg(verb).arg(show.0.to_string()).arg(target);
+    if let Some(a) = args.filter(|a| !a.is_empty()) {
+        cmd.arg("--args").arg(a);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("exec helper spawn failed ({e})"))?;
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut msg = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err.read_to_string(&mut msg);
+                }
+                let msg = msg.trim();
+                return Err(if msg.is_empty() {
+                    format!("ShellExecuteExW helper exited with {status}")
+                } else {
+                    msg.to_string()
+                });
+            }
+            Ok(None) => {
+                // Still waiting (e.g. UAC consent dialog): detach cleanly and let the helper finish.
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("exec helper wait failed ({e})")),
+        }
+    }
+}
+
+fn raw_shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
     let wverb = wide(verb);
     let wtarget = wide(target);
     let wargs = args.map(wide);
@@ -1746,6 +1972,38 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
     unsafe { ShellExecuteExW(&mut info) }.map_err(|e| format!("ShellExecuteExW failed ({e})"))
 }
 
+fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if verb.eq_ignore_ascii_case("open") {
+        // Fast path 1: direct existing `.exe` launched via `CreateProcessW` (0 leaked Shell HKEYs).
+        let p = Path::new(target);
+        if p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && p.is_file() {
+            let cwd = working_dir(target);
+            if create_process_launch(target, args, cwd.as_deref(), show.0).is_ok() {
+                return Ok(());
+            }
+        }
+        // Fast path 2: plain desktop `.lnk` resolved via `IShellLinkW` and launched via `CreateProcessW`.
+        if is_shortcut(target) && p.is_file() {
+            if let Some(info) = resolve_shortcut_launch(target) {
+                let combined = match (info.args.trim(), args.map(str::trim).unwrap_or("")) {
+                    ("", "") => None,
+                    (a, "") => Some(a.to_string()),
+                    ("", b) => Some(b.to_string()),
+                    (a, b) => Some(format!("{a} {b}")),
+                };
+                if create_process_launch(&info.exe, combined.as_deref(), info.cwd.as_deref(), info.show).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // Elevation, URLs, `ms-settings:`, `shell:`, Store shortcuts, documents: isolate in `--lucent-exec`.
+    spawn_exec_helper(verb, target, args, show)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,6 +2015,13 @@ mod tests {
         assert_eq!(working_dir("explorer.exe"), None);
         assert_eq!(working_dir(r"C:\Users\me\Desktop\Steam.lnk"), None);
         assert_eq!(working_dir("ms-settings:network-wifi"), None);
+    }
+
+    #[test]
+    fn command_line_quotes_exe_and_appends_args() {
+        assert_eq!(build_command_line(r"C:\Program Files\App\app.exe", None), r#""C:\Program Files\App\app.exe""#);
+        assert_eq!(build_command_line(r"C:\App\app.exe", Some("  --new-window  ")), r#""C:\App\app.exe" --new-window"#);
+        assert_eq!(build_command_line(r"C:\App\app.exe", Some("   ")), r#""C:\App\app.exe""#);
     }
 
     #[test]

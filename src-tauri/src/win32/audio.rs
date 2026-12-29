@@ -22,7 +22,7 @@ mod spectrum;
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl, IAudioMeterInformation,
@@ -198,7 +198,7 @@ fn publish(state: AudioState) {
         *latest = state.clone();
     }
     if let Some(app) = APP.get() {
-        let _ = app.emit("audio:state", &state);
+        super::window_manager::emit_to_docks(app, "audio:state", &state);
     }
 }
 
@@ -672,6 +672,7 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
 
     let mut music: Option<Music> = None;
     let mut silent = false;
+    let mut last_sent = [0u8; spectrum::BANDS];
     loop {
         let (command, reply) = if let (Some(active), Some(device)) = (&mut music, &bound) {
             // Commands must neither starve frames nor wait behind a capture sleep.
@@ -679,8 +680,10 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
                 let bands = active.frame(device);
                 let zero = bands == [0; spectrum::BANDS];
                 crate::graphics::dxgi_capture::MUSIC.store(!zero, std::sync::atomic::Ordering::Relaxed);
-                if !(zero && silent) && let Some(app) = APP.get() {
+                let changed = if zero { !silent } else { bands != last_sent };
+                if changed && let Some(app) = APP.get() {
                     super::window_manager::emit_to_visible_docks(app, "media:spectrum", bands);
+                    last_sent = bands;
                 }
                 silent = zero;
             }

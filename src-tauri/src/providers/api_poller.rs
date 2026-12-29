@@ -1253,7 +1253,10 @@ pub async fn refresh(app: &AppHandle, id: &str) -> ProviderResult {
         changed
     };
     if changed {
-        let _ = app.emit("provider:update", &result);
+        crate::win32::window_manager::emit_to_docks(app, "provider:update", &result);
+        if app.get_webview_window("settings").is_some() {
+            let _ = app.emit_to("settings", "provider:update", &result);
+        }
     }
     result
 }

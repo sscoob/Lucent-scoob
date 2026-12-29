@@ -207,17 +207,26 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   }, (e) => setError(errorMessage(e))), []);
   const load = useCallback(() => getHub().fullscreen ? Promise.resolve() : poll.load(), [poll]);
 
-  // Warm once so the first open is instant, then refresh only while the card is open.
+  // Warm on mount ONLY when pinned tray icons need to render on the bar; otherwise defer heavy
+  // CreateToolhelp32Snapshot / registry / icon enumeration until the chevron popover actually opens.
+  const hasPinned = pinnedKeys.length > 0;
   useEffect(() => {
-    if (preview) return;
+    if (preview || !hasPinned) return;
     void load();
-  }, [preview, load]);
+  }, [preview, hasPinned, load]);
   useEffect(() => {
-    if (preview || !open) return;
+    if (preview || !open || hidden) return;
     void load();
     const timer = window.setInterval(() => void load(), REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [preview, open, load]);
+  }, [preview, open, hidden, load]);
+  // Release unpinned tray base64 PNG strings once the popover closes and no pins live on the bar.
+  useEffect(() => {
+    if (!open && !hasPinned && lastIcons.length > 0) {
+      lastIcons = [];
+      setIcons([]);
+    }
+  }, [open, hasPinned]);
 
   // Live icons (UniKey's V / E): the new picture is drawn at once while visible; when hidden, mark dirty
   // and refresh on reveal/open instead of churning React state off-screen.

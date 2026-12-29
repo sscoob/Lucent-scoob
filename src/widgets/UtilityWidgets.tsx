@@ -23,7 +23,7 @@ import { bus } from "../engine/EventBus";
 import { useHub } from "../engine/DataHub";
 import { useI18n, type TranslationKey } from "../i18n";
 import { clamp, clockSweepDelaySeconds, formatClock, formatDateTime, formatFullDate, formatMediumDate, formatNumericDate, formatTime, formatTimeSeconds } from "../lib/format";
-import { errorMessage, ipc } from "../lib/ipc";
+import { errorMessage, ipc, isExtraDock } from "../lib/ipc";
 import { useLocalState, useNow, useSettings } from "../lib/hooks";
 import type { Todo, WidgetProps } from "../types/lucent";
 
@@ -39,6 +39,7 @@ interface PomodoroState {
 
 export function PomodoroWidget({ span, instance, preview }: WidgetProps) {
   const settings = useSettings();
+  const hidden = useHub((s) => s.fullscreen);
   const { t } = useI18n();
   const focusMs = (settings?.pomodoroFocusMinutes ?? 25) * 60_000;
   const breakMs = (settings?.pomodoroBreakMinutes ?? 5) * 60_000;
@@ -49,25 +50,36 @@ export function PomodoroWidget({ span, instance, preview }: WidgetProps) {
     endsAt: null,
     remainingMs: focusMs,
   });
-  // Frozen while stopped (nothing moves); essential while running: the deadline must be noticed even behind a fullscreen app.
-  const now = useNow(state.running ? 250 : 0, true);
-  const remaining = state.running && state.endsAt ? Math.max(0, state.endsAt - now) : state.remainingMs;
+  // While visible, update smoothly at 4 Hz; while hidden behind auto-hide or fullscreen, stop
+  // re-rendering and arm a single exact deadline timeout so completion still fires on time.
+  const now = useNow(state.running && !hidden ? 250 : 0);
+  const [deadlineTick, setDeadlineTick] = useState(0);
+  useEffect(() => {
+    if (!state.running || !state.endsAt || !hidden || preview) return;
+    const wait = Math.max(0, state.endsAt - Date.now()) + 20;
+    const t = window.setTimeout(() => setDeadlineTick((n) => n + 1), wait);
+    return () => window.clearTimeout(t);
+  }, [state.running, state.endsAt, hidden, preview]);
+  const effectiveNow = hidden ? Date.now() : now;
+  const remaining = state.running && state.endsAt ? Math.max(0, state.endsAt - effectiveNow) : state.remainingMs;
 
   useEffect(() => {
-    if (!state.running || !state.endsAt || now < state.endsAt || preview) return;
+    if (!state.running || !state.endsAt || effectiveNow < state.endsAt || preview) return;
     const finishedFocus = state.phase === "focus";
     const nextPhase = finishedFocus ? "break" : "focus";
     const nextRound = finishedFocus ? state.round : state.round >= 4 ? 1 : state.round + 1;
     const duration = nextPhase === "focus" ? focusMs : breakMs;
     setState({ phase: nextPhase, round: nextRound, running: false, endsAt: null, remainingMs: duration });
     bus.emit("pomodoro:phase", { phase: nextPhase, round: nextRound });
-    void ipc.pushToast({
-      id: `pomodoro-${Date.now()}`,
-      kind: "system",
-      title: finishedFocus ? t("pomodoro.focusDone", { round: state.round }) : t("pomodoro.breakDone"),
-      subtitle: finishedFocus ? t("pomodoro.takeBreak", { minutes: settings?.pomodoroBreakMinutes ?? 5 }) : t("pomodoro.ready", { round: nextRound }),
-    });
-  }, [now, state, focusMs, breakMs, setState, settings, preview, t]);
+    if (!isExtraDock) {
+      void ipc.pushToast({
+        id: `pomodoro-${Date.now()}`,
+        kind: "system",
+        title: finishedFocus ? t("pomodoro.focusDone", { round: state.round }) : t("pomodoro.breakDone"),
+        subtitle: finishedFocus ? t("pomodoro.takeBreak", { minutes: settings?.pomodoroBreakMinutes ?? 5 }) : t("pomodoro.ready", { round: nextRound }),
+      });
+    }
+  }, [effectiveNow, deadlineTick, state, focusMs, breakMs, setState, settings, preview, t]);
 
   const toggle = () => {
     if (preview) return;

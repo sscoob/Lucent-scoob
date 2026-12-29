@@ -17,7 +17,7 @@ import { clamp, formatClock } from "../lib/format";
 import { broadcast, errorMessage, ipc, subscribe } from "../lib/ipc";
 import { pushDragCapture } from "../lib/hitRegions";
 import { POSITION_KEY, isMiniPlayerDetached, useDetached } from "../lib/miniPlayer";
-import { useAmbientColors } from "../lib/useAmbient";
+import { coverKey, useAmbientColors } from "../lib/useAmbient";
 import { useMedia, usePreview } from "../lib/hooks";
 import type { AppAudio, MediaState, WidgetProps } from "../types/lucent";
 import { wheelStep } from "./VolumeWidget";
@@ -151,7 +151,7 @@ export function MiniPlayer() {
     >
       {media.thumbnail && (
         <img
-          key={media.thumbnail}
+          key={coverKey(media.thumbnail)}
           src={media.thumbnail}
           alt=""
           aria-hidden
@@ -241,26 +241,30 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
       : livePosition(media, now);
   };
 
-  // Drive the fill bar and ARIA attributes directly on DOM refs so playback triggers 0 React renders/sec.
+  // Drive the fill bar directly on its GPU-composited DOM ref (0 React renders/sec).
+  // Only push ARIA value updates while focused/dragging so background playback never churns Chromium's AXTree/UIA.
   useEffect(() => {
     let lastAriaSec = -1;
-    const paint = () => {
+    const paint = (forceAria = false) => {
       const pos = drag ?? currentPos();
       const ratio = media.durationMs > 0 ? clamp(pos / media.durationMs, 0, 1) : 0;
       if (fillRef.current) fillRef.current.style.transform = `scaleX(${ratio})`;
-      const sec = Math.round(pos / 1000);
-      if (sliderRef.current && sec !== lastAriaSec) {
-        lastAriaSec = sec;
-        sliderRef.current.setAttribute("aria-valuenow", String(sec));
-        sliderRef.current.setAttribute("aria-valuetext", `${formatClock(pos / 1000)} / ${formatClock(media.durationMs / 1000)}`);
+      const el = sliderRef.current;
+      if (el && (forceAria || drag !== null || document.activeElement === el)) {
+        const sec = Math.round(pos / 1000);
+        if (sec !== lastAriaSec) {
+          lastAriaSec = sec;
+          el.setAttribute("aria-valuenow", String(sec));
+          el.setAttribute("aria-valuetext", `${formatClock(pos / 1000)} / ${formatClock(media.durationMs / 1000)}`);
+        }
       }
     };
-    paint();
+    paint(true);
     if (!playing || preview || hidden || drag !== null) return;
     // Floor to 500 ms (1000 ms in eco) so the transparent dock window isn't re-composited at 10 Hz for shorts.
     const minEvery = getHub().settings?.ecoMode ? 1000 : 500;
     const everyMs = clamp(Math.round(media.durationMs / 400), minEvery, 1000);
-    const timer = window.setInterval(paint, everyMs);
+    const timer = window.setInterval(() => paint(false), everyMs);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `currentPos` reads media/held/playing
   }, [media, held, playing, preview, hidden, drag]);
@@ -344,7 +348,7 @@ function SeekBar({ media, onError }: { media: MediaState; onError: (message: str
         <div
           ref={fillRef}
           className="lb-seek-fill"
-          style={{ transform: `scaleX(${media.durationMs > 0 ? clamp(initialPos / media.durationMs, 0, 1) : 0})` }}
+          style={{ willChange: "transform", transform: `scaleX(${media.durationMs > 0 ? clamp(initialPos / media.durationMs, 0, 1) : 0})` }}
         />
       </div>
     </div>
@@ -419,15 +423,18 @@ function LinerPill() {
   );
 }
 
-/** Full-bleed artwork: each new cover crossfades in over the previous one, which is then dropped. */
+/** Full-bleed artwork: each new cover crossfades in over the previous one, which is then dropped.
+ *  When hidden (CSS animations paused), swap straight to the new cover so the old bitmap isn't retained. */
 function CoverArt({ src }: { src: string }) {
+  const hidden = useHub((s) => s.fullscreen);
   const [layers, setLayers] = useState([{ src, key: 0 }]);
   useEffect(() => {
     setLayers((l) => {
       const top = l[l.length - 1];
-      return top.src === src ? l : [top, { src, key: top.key + 1 }];
+      if (top.src === src) return l.length > 1 && hidden ? [top] : l;
+      return hidden ? [{ src, key: top.key + 1 }] : [top, { src, key: top.key + 1 }];
     });
-  }, [src]);
+  }, [src, hidden]);
   return layers.map((layer, i) => (
     <img
       key={layer.key}

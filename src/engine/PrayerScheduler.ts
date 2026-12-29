@@ -75,7 +75,8 @@ export function startPrayerScheduler(toast: (spec: ToastSpec) => void, once: (ke
     const active = !!data?.days?.length;
     if (active && !timer) {
       tick();
-      timer = window.setInterval(tick, 1000);
+      // WINDOW_MS is 60 s: polling every 30 s catches every reminder and adhan with 30x fewer wakeups.
+      timer = window.setInterval(tick, 30_000);
     } else if (!active && timer) {
       window.clearInterval(timer);
       timer = 0;

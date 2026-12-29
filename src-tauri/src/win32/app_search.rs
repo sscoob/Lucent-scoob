@@ -482,7 +482,8 @@ fn reconcile() {
 /// installs and removals), debounced 800 ms. `on_change` gets the new list only when it changed.
 pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync + 'static) {
     let _ = LISTENER.set(Box::new(on_change));
-    if !snapshot.is_empty() {
+    let has_snapshot = !snapshot.is_empty();
+    if has_snapshot {
         let mut apps_folder_targets = HashSet::new();
         let entries = snapshot
             .into_iter()
@@ -495,13 +496,17 @@ pub fn start(snapshot: Vec<AppHit>, on_change: impl Fn(&[AppHit]) + Send + Sync 
             .collect();
         *INDEX.lock() = Some((Instant::now(), Arc::new(IndexData { entries, apps_folder_targets })));
     }
-    let _ = std::thread::Builder::new().name("lucent-app-watch".into()).spawn(|| {
-        reconcile();
-        watch_loop();
+    let _ = std::thread::Builder::new().name("lucent-app-watch".into()).spawn(move || {
+        // When a cached SQLite snapshot already populated the index, defer the first full shell
+        // reconcile by 25 s so startup does not contend with pinned-app icon extraction on `lucent-shell-sta`.
+        watch_loop(has_snapshot);
     });
 }
 
-fn watch_loop() {
+const STARTUP_RECONCILE_TIMER: usize = 2;
+const STARTUP_RECONCILE_DELAY_MS: u32 = 25_000;
+
+fn watch_loop(defer_initial: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
@@ -566,11 +571,42 @@ fn watch_loop() {
             return;
         }
         WATCHER_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        if defer_initial {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), STARTUP_RECONCILE_TIMER, STARTUP_RECONCILE_DELAY_MS, None);
+        } else {
+            reconcile();
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Ignore non-shortcut Desktop file churn (screenshots, downloads, temp files) so dropping random
+/// files on the Desktop doesn't trigger a full Start Menu + AppsFolder + SQLite reconcile.
+fn is_ignorable_desktop_file(pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST) -> bool {
+    use windows::Win32::UI::Shell::SHGetPathFromIDListW;
+    if pidl.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 260];
+    if !unsafe { SHGetPathFromIDListW(pidl, &mut buf) }.as_bool() {
+        return false;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..end]);
+    let lower = path.to_ascii_lowercase();
+    if !(lower.contains("\\desktop\\")) {
+        return false;
+    }
+    // Keep directories (no extension or folder) and shortcut files; ignore plain non-shortcut files.
+    let p = std::path::Path::new(&path);
+    match p.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url") || ext.eq_ignore_ascii_case("appref-ms") => false,
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -590,16 +626,26 @@ unsafe extern "system" fn watch_proc(
                 // New delivery: the event sits in shared memory until it is unlocked.
                 let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
                 let mut event = 0i32;
+                let mut skip = false;
                 let lock = SHChangeNotification_Lock(HANDLE(wparam.0 as *mut _), lparam.0 as u32, Some(&mut pidls), Some(&mut event));
                 if !lock.is_invalid() {
+                    if !pidls.is_null() {
+                        let first = *pidls;
+                        let second = *pidls.add(1);
+                        if !first.is_null() && is_ignorable_desktop_file(first) && (second.is_null() || is_ignorable_desktop_file(second)) {
+                            skip = true;
+                        }
+                    }
                     let _ = SHChangeNotification_Unlock(lock);
                 }
-                // An installer writes many shortcuts in a burst: rescan once it settles.
-                SetTimer(Some(hwnd), DEBOUNCE_TIMER, DEBOUNCE_MS, None);
+                if !skip {
+                    // An installer writes many shortcuts in a burst: rescan once it settles.
+                    SetTimer(Some(hwnd), DEBOUNCE_TIMER, DEBOUNCE_MS, None);
+                }
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == DEBOUNCE_TIMER => {
-                let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER);
+            WM_TIMER if wparam.0 == DEBOUNCE_TIMER || wparam.0 == STARTUP_RECONCILE_TIMER => {
+                let _ = KillTimer(Some(hwnd), wparam.0);
                 reconcile();
                 LRESULT(0)
             }

@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -92,6 +92,7 @@ struct Live {
     hidden: bool,
     png: Option<String>,
     pixel_hash: Option<u64>,
+    last_checked: Instant,
     changed: Instant,
 }
 
@@ -129,8 +130,15 @@ fn announce_change(exe: &str, png: Option<&str>, gone: bool) {
     if !super::sentinel::display_on() || super::sentinel::session_locked() {
         return;
     }
+    if super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible() {
+        return;
+    }
     if let Some(app) = APP.get() {
-        let _ = app.emit("tray:icon", serde_json::json!({ "exe": exe, "iconPng": png, "gone": gone }));
+        super::window_manager::emit_to_visible_docks(
+            app,
+            "tray:icon",
+            serde_json::json!({ "exe": exe, "iconPng": png, "gone": gone }),
+        );
     }
 }
 
@@ -149,26 +157,31 @@ fn record(n: &Notify) {
         return;
     }
     let now = Instant::now();
-    // Snapshot prior hash/throttle state before rendering the HICON: skip PNG deflate entirely
-    // when pixels haven't changed or an animated meter icon is spamming NIM_MODIFY every tick.
-    let (known, prev_hash, throttled) = {
+    let docks_hidden = !super::sentinel::display_on()
+        || super::sentinel::session_locked()
+        || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
+    // Snapshot prior hash/throttle state before rendering the HICON: skip GDI/PNG entirely
+    // when all docks are auto-hidden/locked, or when checked within ICON_UPDATE_MIN_INTERVAL.
+    let (known, prev_hash, skip_render) = {
         let live = LIVE.lock();
         match live.iter().find(|l| l.is(n)) {
             Some(l) => (
                 true,
                 l.pixel_hash,
-                l.png.is_some() && now.duration_since(l.changed) < ICON_UPDATE_MIN_INTERVAL,
+                l.png.is_some()
+                    && (docks_hidden || now.duration_since(l.last_checked) < ICON_UPDATE_MIN_INTERVAL),
             ),
             None => (false, None, false),
         }
     };
-    let rendered = if throttled {
+    let rendered = if skip_render {
         None
     } else {
         n.icon
             .filter(|h| *h != 0)
             .and_then(|h| apps_enum::hicon_to_rgba(HICON(h as usize as *mut c_void)))
     };
+    let checked_hicon = rendered.is_some();
     let png_and_hash = rendered.and_then(|(size, rgba, hash)| {
         if prev_hash == Some(hash) {
             return None;
@@ -200,10 +213,15 @@ fn record(n: &Notify) {
                 hidden: false,
                 png: None,
                 pixel_hash: None,
+                last_checked: now,
                 changed: now,
             });
         }
         let Some(l) = live.iter_mut().find(|l| l.is(n)) else { return };
+        // Record every HICON check even when pixels matched so NIM_MODIFY spam respects the throttle.
+        if checked_hicon {
+            l.last_checked = now;
+        }
         // An icon added again by GUID may come from a new window.
         if n.hwnd != 0 {
             l.hwnd = n.hwnd as isize;
@@ -438,6 +456,9 @@ fn raise(host: HWND, real: HWND) {
 }
 
 fn tick() {
+    if !super::sentinel::display_on() || super::sentinel::session_locked() {
+        return;
+    }
     let host = HWND(HOST.load(Ordering::SeqCst) as *mut c_void);
     let alive = !host.is_invalid() && unsafe { IsWindow(Some(host)) }.as_bool();
     let real = cached_primary().filter(|_| taskbar::replaced());

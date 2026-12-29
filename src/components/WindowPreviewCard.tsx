@@ -30,12 +30,16 @@ const ITEM_PAD = 6;
 /** Space between the icon and the card: clears the magnified icon. */
 const LIFT = MAG_HEADROOM + 6;
 const REFRESH_MS = 1500;
+const IDLE_EVICT_MS = 30_000;
 
 /** Last previews per app, so reopening / sliding back shows thumbnails at once (capped to keep heap small). */
 const cache = new Map<string, WindowPreview[]>();
 const PREVIEW_CACHE_LIMIT = 6;
+let idleEvictTimer = 0;
 
 export function clearWindowPreviewCache(): void {
+  window.clearTimeout(idleEvictTimer);
+  idleEvictTimer = 0;
   cache.clear();
 }
 
@@ -51,15 +55,18 @@ export function WindowPreviewCard(props: {
   const position = useHub((s) => s.position);
   const hidden = useHub((s) => s.fullscreen);
   useEffect(() => {
-    if (hidden) cache.clear();
+    if (hidden) clearWindowPreviewCache();
   }, [hidden]);
   const ref = useRef<HTMLDivElement | null>(null);
   const [items, setItems] = useState<WindowPreview[]>(() => cache.get(app.id) ?? app.windows.map((w) => ({ ...w, thumbnail: null })));
   const [left, setLeft] = useState<number | null>(null);
   useHitRegion(ref, true, true);
 
-  // Fresh thumbnails now and while the card stays open.
+  // Capture fallback PNGs once on hover open; skip repeating heavy PrintWindow + PNG encoding every
+  // 1.5 s when every open window is already covered by a live GPU-composited DWM thumbnail.
   useEffect(() => {
+    window.clearTimeout(idleEvictTimer);
+    idleEvictTimer = 0;
     setItems(cache.get(app.id) ?? app.windows.map((w) => ({ ...w, thumbnail: null })));
     let alive = true;
     let timer = 0;
@@ -73,16 +80,20 @@ export function WindowPreviewCard(props: {
           while (cache.size > PREVIEW_CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
           setItems(list);
           if (list.length === 0) onDone();
+          // Only keep polling if at least one window is minimized (no live DWM thumbnail) or missing art.
+          const needsRefresh = list.some((w) => w.isMinimized || !w.thumbnail);
+          if (alive && needsRefresh) timer = window.setTimeout(load, REFRESH_MS * 2);
         })
-        .catch(() => undefined)
-        .finally(() => {
-          if (alive) timer = window.setTimeout(load, REFRESH_MS);
-        });
+        .catch(() => undefined);
     };
     load();
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      idleEvictTimer = window.setTimeout(() => {
+        idleEvictTimer = 0;
+        cache.clear();
+      }, IDLE_EVICT_MS);
     };
     // onDone is stable for the card's lifetime; app.windows only seeds the first paint.
     // eslint-disable-next-line react-hooks/exhaustive-deps

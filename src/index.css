@@ -760,7 +760,7 @@ html[data-hidden="true"] *::after {
 .lb-pill[data-glass-ambient="shader"] .lb-ambient {
   display: none;
 }
-.lb-pill[data-glass="live"] svg {
+.lb-pill[data-glass="live"][data-glass-bright="true"] svg {
   filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.65));
 }
 .lb-pill[data-glass="live"][data-glass-ink="dark"] svg {

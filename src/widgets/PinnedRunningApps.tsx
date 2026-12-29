@@ -649,7 +649,8 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
     };
     load();
     if (preview) return () => { alive = false; };
-    const timer = window.setInterval(load, 1500);
+    // `apps:foreground` triggers a 60 ms immediate refresh on every focus change; 3 s catches background closes/titles.
+    const timer = window.setInterval(load, 3000);
     let foreground = 0;
     const off = subscribe("apps:foreground", () => {
       window.clearTimeout(foreground);

@@ -263,8 +263,15 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
     }
   };
 
+  let paceTimer = 0;
+  let nextFrame = 0;
+
   const stop = () => {
     running = false;
+    if (paceTimer) {
+      window.clearTimeout(paceTimer);
+      paceTimer = 0;
+    }
     for (const s of strips) {
       for (const t of s.items) {
         for (const v of ["--mag-shift-x", "--mag-shift-y"]) t.el.style.removeProperty(v);
@@ -281,8 +288,28 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
     opts.onActiveChange?.(false);
   };
 
+  const scheduleNext = () => {
+    const remain = nextFrame - performance.now();
+    if (remain > 2) {
+      if (!paceTimer && !raf) {
+        paceTimer = window.setTimeout(() => {
+          paceTimer = 0;
+          if (running && !raf) raf = requestAnimationFrame(frame);
+        }, Math.floor(remain - 1));
+      }
+      return;
+    }
+    if (!raf) raf = requestAnimationFrame(frame);
+  };
+
   const frame = (now: number) => {
     raf = 0;
+    // Pace dock magnification to 60 Hz (matches LiquidGlassCanvas hover; cuts 165 Hz Mojo IPC 2.75x).
+    if (now + 0.5 < nextFrame) {
+      scheduleNext();
+      return;
+    }
+    nextFrame = (now - nextFrame < 16 ? nextFrame : now) + 1000 / 60;
     const dt = Math.min(0.05, last ? (now - last) / 1000 : 1 / 60);
     last = now;
     const k = 1 - Math.exp(-dt * SPRING);
@@ -290,12 +317,10 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
     const liftDir = edge === "bottom" || edge === "right" ? -1 : 1;
     if (vertical !== (edge === "left" || edge === "right")) measure();
     const pr = pill.getBoundingClientRect();
-    // The pill may still be sliding / scaling in (auto-hide reveal): geometry measured mid-slide
-    // put the icons off the capsule, so maxIconScale capped them at 1×. Re-measure until it rests.
+    // Skip re-measuring every frame while the pill itself is mid-slide CSS transition (transitionend re-measures once).
+    const sliding = !new DOMMatrixReadOnly(getComputedStyle(pill).transform).isIdentity;
     const m = measuredPill;
-    // `settled`: everything back at rest (the loop stops). `moving`: something still heads for its target;
-    // with the cursor resting on the dock and nothing moving, the loop idles until the next pointer event.
-    let moving = !m || Math.abs(pr.top - m.top) > 0.5 || Math.abs(pr.left - m.left) > 0.5 || Math.abs(pr.width - m.width) > 0.5;
+    let moving = !sliding && (!m || Math.abs(pr.top - m.top) > 0.5 || Math.abs(pr.left - m.left) > 0.5 || Math.abs(pr.width - m.width) > 0.5);
     if (moving) measure();
     const bulge = opts.bulge();
     let settled = true;
@@ -373,17 +398,18 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
       last = 0;
       return;
     }
-    raf = requestAnimationFrame(frame);
+    scheduleNext();
   };
 
   const start = () => {
     if (!running) {
       running = true;
       last = 0;
+      nextFrame = 0;
       measure();
       opts.onActiveChange?.(true);
     }
-    if (!raf) raf = requestAnimationFrame(frame);
+    if (!raf && !paceTimer) raf = requestAnimationFrame(frame);
   };
 
   // Tracked on the document: the headroom extends beyond the pill.

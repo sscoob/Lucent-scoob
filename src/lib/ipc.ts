@@ -2,6 +2,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   UsbDrive,
   AccountStatus,
@@ -315,8 +316,21 @@ export interface AppEvents {
   "bt:pair-prompt": { kind: "confirmPin" | "providePin" | "displayPin"; name: string; pin?: string | null };
 }
 
+let cachedLabel: string | null = null;
+function currentWindowLabel(): string {
+  if (cachedLabel !== null) return cachedLabel;
+  try {
+    cachedLabel = getCurrentWindow().label;
+  } catch {
+    cachedLabel = "dock";
+  }
+  return cachedLabel;
+}
+
 export function on<K extends keyof AppEvents>(event: K, handler: (payload: AppEvents[K]) => void): Promise<UnlistenFn> {
-  return listen<AppEvents[K]>(event, (e) => handler(e.payload));
+  // Bind to this window's label so Tauri `app.emit_to(label, ...)` delivers ONLY to `label`
+  // (global `app.emit(...)` and JS `broadcast()` still deliver to every window).
+  return listen<AppEvents[K]>(event, (e) => handler(e.payload), { target: currentWindowLabel() });
 }
 
 export function broadcast<K extends keyof AppEvents>(event: K, payload: AppEvents[K]): Promise<void> {

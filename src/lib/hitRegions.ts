@@ -77,8 +77,8 @@ const LAYOUT_TRANSITION_PROPS = new Set(["transform", "width", "height", "top", 
 function ensureStarted(): void {
   if (started) return;
   started = true;
-  // Event-driven updates + 5 s safety net while visible (down from 1 s forever).
-  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 5000);
+  // Event-driven updates + 15 s safety net while visible (ResizeObserver/transitionend/dock:layout handle live updates).
+  window.setInterval(() => document.documentElement.dataset.hidden !== "true" && scheduleHitFlush(), 15_000);
   window.addEventListener("resize", scheduleHitFlush);
   window.addEventListener("transitionend", (e) => {
     if (LAYOUT_TRANSITION_PROPS.has(e.propertyName)) scheduleHitFlush();

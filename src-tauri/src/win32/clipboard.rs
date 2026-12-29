@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD;
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -256,7 +256,7 @@ fn pinned_signature(entries: &[Entry]) -> Vec<u64> {
 
 fn broadcast(views: &[ClipView]) {
     if let Some(app) = APP.get() {
-        let _ = app.emit("clipboard:changed", views);
+        super::window_manager::emit_to_visible_docks(app, "clipboard:changed", views);
     }
 }
 

@@ -509,20 +509,23 @@ fn check_target(path: &str) -> Result<(), String> {
 
 /// Quick folders, https links and a small allow-list of Windows URI schemes.
 #[tauri::command]
-pub fn open_target(target: String) -> Result<(), String> {
-    let shell = |arg: &str| apps_enum::shell_open("explorer.exe", Some(arg));
-    match target.as_str() {
-        "downloads" => shell("shell:Downloads"),
-        "screenshots" => shell("shell:Screenshots"),
-        "recent" => shell("shell:Recent"),
-        "recycle-bin" => shell("shell:RecycleBinFolder"),
-        "documents" => shell("shell:Personal"),
-        "desktop" => shell("shell:Desktop"),
-        "calendar-app" => apps_enum::shell_open("outlookcal:", None),
-        t if t.starts_with("https://") || t.starts_with("http://") => apps_enum::shell_open(t, None),
-        t if t.starts_with("ms-settings:") => apps_enum::shell_open(t, None),
-        _ => Err(format!("target '{target}' is not allowed")),
-    }
+pub async fn open_target(target: String) -> Result<(), String> {
+    blocking(move || {
+        let shell = |arg: &str| apps_enum::shell_open("explorer.exe", Some(arg));
+        match target.as_str() {
+            "downloads" => shell("shell:Downloads"),
+            "screenshots" => shell("shell:Screenshots"),
+            "recent" => shell("shell:Recent"),
+            "recycle-bin" => shell("shell:RecycleBinFolder"),
+            "documents" => shell("shell:Personal"),
+            "desktop" => shell("shell:Desktop"),
+            "calendar-app" => apps_enum::shell_open("outlookcal:", None),
+            t if t.starts_with("https://") || t.starts_with("http://") => apps_enum::shell_open(t, None),
+            t if t.starts_with("ms-settings:") => apps_enum::shell_open(t, None),
+            _ => Err(format!("target '{target}' is not allowed")),
+        }
+    })
+    .await
 }
 
 /// Integrated launcher: fuzzy/prefix search over Start Menu, Desktop and App Paths.
@@ -671,10 +674,15 @@ pub async fn media_open_source() -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_screen_time(state: State<'_, AppState>, day: Option<String>) -> Result<ScreenTimeDay, String> {
-    crate::win32::screen_time::flush_now(&state.db);
-    let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-    state.db.screen_time_day(&day).map_err(|e| e.to_string())
+pub async fn get_screen_time(app: AppHandle, day: Option<String>) -> Result<ScreenTimeDay, String> {
+    blocking(move || {
+        let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        let mut out = app.state::<AppState>().db.screen_time_day(&day).map_err(|e| e.to_string())?;
+        // Merge in-memory buffered seconds so 15 s widget polls stay 100% live without forcing SQLite WAL writes.
+        crate::win32::screen_time::merge_pending(&day, &mut out);
+        Ok(out)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1019,8 +1027,8 @@ pub fn save_layout(app: AppHandle, window: WebviewWindow, state: State<'_, AppSt
     }
     let json = serde_json::to_string(&layout).map_err(|e| e.to_string())?;
     state.db.kv_set("layout", &json).map_err(|e| e.to_string())?;
-    app.emit("layout:changed", serde_json::json!({ "source": window.label(), "layout": layout }))
-        .map_err(|e| e.to_string())
+    window_manager::emit_to_docks(&app, "layout:changed", serde_json::json!({ "source": window.label(), "layout": layout }));
+    Ok(())
 }
 
 #[tauri::command]

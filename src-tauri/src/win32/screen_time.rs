@@ -15,10 +15,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_ValueValuePropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
@@ -26,16 +25,19 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect
 use super::apps_enum::{process_image_path, resolve_window_pid, window_title};
 use super::sentinel;
 use crate::AppState;
-use crate::storage::db::Db;
+use crate::lru::LruCache;
+use crate::storage::db::{Db, ScreenTimeApp, ScreenTimeDay};
 
 const IDLE_CUTOFF_MS: u32 = 5 * 60 * 1000;
 /// Single tick gaps beyond 5 s indicate sleep/hibernate or system stall: never credit them.
 const MAX_TICK_GAP_MS: u64 = 5_000;
-/// Batched disk write cadence: 4x fewer SQLite WAL transactions than 15 s; `flush_now()` still
-/// drains immediately before UI reads (`get_screen_time`) and on app exit.
+/// Batched disk write cadence: 4x fewer SQLite WAL transactions than 15 s; UI queries merge
+/// `PENDING` in memory without forcing WAL writes, and `flush_now()` runs on shutdown.
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
 /// Minimum spacing between cross-process UIA address-bar walks when rapidly switching browser tabs.
 const UIA_COOLDOWN: Duration = Duration::from_secs(3);
+/// Longer cooldown after a UIA miss on the same HWND (prevents 3 s UIA loops on dynamic titles).
+const UIA_MISS_COOLDOWN: Duration = Duration::from_secs(10);
 const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf"];
 
 type PendingMap = HashMap<(String, u32, String, String), i64>;
@@ -55,7 +57,7 @@ fn normalize_browser_title(title: &str) -> &str {
     trimmed
 }
 
-/// Persist any buffered screen-time seconds right away (used before UI queries and on shutdown).
+/// Persist any buffered screen-time seconds right away (used on periodic flush and shutdown).
 pub fn flush_now(db: &Db) {
     let entries: Vec<(String, u32, String, String, i64)> = {
         let mut pending = PENDING.lock();
@@ -67,6 +69,37 @@ pub fn flush_now(db: &Db) {
     if let Err(err) = db.add_screen_time(&entries) {
         eprintln!("[lucent] screen time flush failed: {err}");
     }
+}
+
+/// Fold unflushed in-memory seconds for `day` into a SQLite query result so 15 s widget polls
+/// show live totals without triggering SQLite WAL writes on every poll.
+pub fn merge_pending(day: &str, out: &mut ScreenTimeDay) {
+    let pending = PENDING.lock();
+    let mut added_apps: HashMap<(String, Option<String>), i64> = HashMap::new();
+    for ((d, hour, app, domain), &secs) in pending.iter() {
+        if d != day || secs <= 0 {
+            continue;
+        }
+        if (*hour as usize) < out.hourly.len() {
+            out.hourly[*hour as usize] += secs;
+        }
+        out.total_seconds += secs;
+        let dom = if domain.is_empty() { None } else { Some(domain.clone()) };
+        *added_apps.entry((app.clone(), dom)).or_insert(0) += secs;
+    }
+    if added_apps.is_empty() {
+        return;
+    }
+    for existing in &mut out.top_apps {
+        if let Some(extra) = added_apps.remove(&(existing.app.clone(), existing.domain.clone())) {
+            existing.seconds += extra;
+        }
+    }
+    for ((app, domain), seconds) in added_apps {
+        out.top_apps.push(ScreenTimeApp { app, domain, seconds });
+    }
+    out.top_apps.sort_by(|a, b| b.seconds.cmp(&a.seconds));
+    out.top_apps.truncate(8);
 }
 
 fn idle_ms() -> u32 {
@@ -92,14 +125,47 @@ pub fn domain_from_url(raw: &str) -> Option<String> {
     }
 }
 
-fn browser_url(automation: &IUIAutomation, condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition, hwnd: HWND) -> Option<String> {
-    unsafe {
-        let root = automation.ElementFromHandle(hwnd).ok()?;
-        let edit = root.FindFirst(TreeScope_Descendants, condition).ok()?;
-        let value = edit.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok()?;
-        let text = windows::core::BSTR::try_from(&value).ok()?.to_string();
-        if text.is_empty() { None } else { Some(text) }
+/// Shallow bounded walk of browser chrome (max depth 6, max 120 nodes, never descending into
+/// `UIA_DocumentControlTypeId` web page DOMs!) to read the address bar URL without triggering
+/// 15–60 ms full-DOM Chromium accessibility tree crawls.
+fn find_address_bar_shallow(
+    walker: &IUIAutomationTreeWalker,
+    node: &IUIAutomationElement,
+    depth: u8,
+    budget: &mut u16,
+) -> Option<String> {
+    if depth > 6 || *budget == 0 {
+        return None;
     }
+    let mut child = unsafe { walker.GetFirstChildElement(node) }.ok();
+    while let Some(el) = child {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let ctrl = unsafe { el.CurrentControlType() }.ok();
+        if ctrl == Some(UIA_EditControlTypeId) {
+            if let Ok(value) = unsafe { el.GetCurrentPropertyValue(UIA_ValueValuePropertyId) } {
+                if let Ok(text) = windows::core::BSTR::try_from(&value).map(|b| b.to_string()) {
+                    if !text.is_empty() && domain_from_url(&text).is_some() {
+                        return Some(text);
+                    }
+                }
+            }
+        } else if ctrl != Some(UIA_DocumentControlTypeId) {
+            if let Some(found) = find_address_bar_shallow(walker, &el, depth + 1, budget) {
+                return Some(found);
+            }
+        }
+        child = unsafe { walker.GetNextSiblingElement(&el) }.ok();
+    }
+    None
+}
+
+fn browser_url(automation: &IUIAutomation, walker: &IUIAutomationTreeWalker, hwnd: HWND) -> Option<String> {
+    let root = unsafe { automation.ElementFromHandle(hwnd) }.ok()?;
+    let mut budget: u16 = 120;
+    find_address_bar_shallow(walker, &root, 0, &mut budget)
 }
 
 /// Convert monotonic elapsed milliseconds since the previous tick into whole seconds to credit.
@@ -186,22 +252,25 @@ pub fn start(app: AppHandle) {
         .spawn(move || {
             use chrono::Datelike;
             let _com = crate::win32::ComApartment::mta();
-            let mut automation: Option<(IUIAutomation, windows::Win32::UI::Accessibility::IUIAutomationCondition)> = None;
+            let mut automation: Option<(IUIAutomation, IUIAutomationTreeWalker)> = None;
             let mut automation_tried = false;
-            let mut domain_cache: HashMap<(isize, String), Option<String>> = HashMap::new();
+            let mut domain_cache: LruCache<Option<String>> = LruCache::new(256);
+            let mut miss_until: HashMap<isize, Instant> = HashMap::new();
             // Cache (raw_hwnd, raw_pid) -> (resolved_pid, label, lower) so steady focus avoids OpenProcess every 1s.
             let mut last_fg: Option<(isize, u32, u32, String, String)> = None;
             let mut last_day: (i32, u32, String) = (0, 0, String::new());
             let mut last_uia = Instant::now() - UIA_COOLDOWN;
             let mut last_flush = Instant::now();
-            let mut last_prune = Instant::now() - Duration::from_secs(3600);
+            // Defer first startup prune by 5 min (not 1 s after boot).
+            let mut last_prune = Instant::now() - Duration::from_secs(3300);
             let mut last_tick = Instant::now();
             let mut carry_ms: u64 = 0;
             let own_pid = std::process::id();
 
             loop {
                 let awake_before = !sentinel::session_locked() && sentinel::display_on();
-                std::thread::sleep(Duration::from_secs(if awake_before { 1 } else { 5 }));
+                let idle_sleep = !awake_before || (idle_ms() >= IDLE_CUTOFF_MS && !super::media_smtc::is_playing());
+                std::thread::sleep(Duration::from_secs(if idle_sleep { 5 } else { 1 }));
                 let now_mono = Instant::now();
                 let dt_ms = now_mono.saturating_duration_since(last_tick).as_millis() as u64;
                 last_tick = now_mono;
@@ -229,10 +298,12 @@ pub fn start(app: AppHandle) {
                     if let Some((pid, label, lower)) = resolved {
                         // Lock screen, logon UI, and Lucent's own windows never count.
                         if lower != "lockapp" && lower != "logonui" && lower != "lucent" && pid != own_pid {
+                            // Short-circuit lock-free `is_playing()` BEFORE `is_fullscreen_window(fg)` so idle ticks
+                            // with no media playing never incur cross-process DWM RPCs.
                             let user_active = idle_ms() < IDLE_CUTOFF_MS
                                 || (lower != "explorer"
-                                    && is_fullscreen_window(fg)
-                                    && super::media_smtc::latest().status == "Playing");
+                                    && super::media_smtc::is_playing()
+                                    && is_fullscreen_window(fg));
                             let secs = credit_elapsed_ms(&mut carry_ms, dt_ms, user_active);
                             credited = user_active;
                             if secs > 0 {
@@ -244,34 +315,35 @@ pub fn start(app: AppHandle) {
                                             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                                                 .ok()
                                                 .and_then(|a| {
-                                                    let cond = a
-                                                        .CreatePropertyCondition(
-                                                            UIA_ControlTypePropertyId,
-                                                            &VARIANT::from(UIA_EditControlTypeId.0),
-                                                        )
-                                                        .ok()?;
-                                                    Some((a, cond))
+                                                    let walker = a.ControlViewWalker().ok()?;
+                                                    Some((a, walker))
                                                 })
                                         };
                                     }
-                                    if let Some((automation, condition)) = &automation {
+                                    if let Some((automation, walker)) = &automation {
                                         let title = window_title(fg);
-                                        let norm = normalize_browser_title(&title).to_string();
-                                        let key = (raw, norm);
+                                        let norm = normalize_browser_title(&title);
+                                        let key = format!("{raw}:{norm}");
                                         if let Some(cached) = domain_cache.get(&key) {
                                             if let Some(d) = cached {
-                                                domain = d.clone();
+                                                domain = d;
                                             }
-                                        } else if last_uia.elapsed() >= UIA_COOLDOWN {
-                                            last_uia = Instant::now();
-                                            let found = browser_url(automation, condition, fg).and_then(|u| domain_from_url(&u));
-                                            if let Some(d) = &found {
-                                                domain = d.clone();
+                                        } else {
+                                            let miss_ok = miss_until.get(&raw).is_none_or(|until| now_mono >= *until);
+                                            if miss_ok && last_uia.elapsed() >= UIA_COOLDOWN {
+                                                last_uia = Instant::now();
+                                                let found = browser_url(automation, walker, fg).and_then(|u| domain_from_url(&u));
+                                                if let Some(d) = &found {
+                                                    domain = d.clone();
+                                                    miss_until.remove(&raw);
+                                                } else {
+                                                    if miss_until.len() >= 32 {
+                                                        miss_until.retain(|_, until| now_mono < *until);
+                                                    }
+                                                    miss_until.insert(raw, Instant::now() + UIA_MISS_COOLDOWN);
+                                                }
+                                                domain_cache.insert(key, found);
                                             }
-                                            if domain_cache.len() >= 256 {
-                                                domain_cache.clear();
-                                            }
-                                            domain_cache.insert(key, found);
                                         }
                                     }
                                 }

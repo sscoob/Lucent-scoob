@@ -2283,6 +2283,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tokio",
+ "webview2-com",
  "windows",
  "windows-collections",
  "windows-core",

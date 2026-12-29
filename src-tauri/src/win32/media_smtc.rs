@@ -360,11 +360,11 @@ fn read_thumbnail(props: &MediaProperties) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    // Downscale huge covers (>32 KB & >256 px) so 2-8 MB album art never bloats WebView2 RAM or JSON IPC.
-    if bytes.len() > 32 * 1024 {
+    // Downscale huge covers (>20 KB & >160 px) so 2-8 MB album art never bloats WebView2 RAM or JSON IPC.
+    if bytes.len() > 20 * 1024 {
         if let Ok(img) = image::load_from_memory(&bytes) {
-            if img.width() > 256 || img.height() > 256 {
-                let small = img.thumbnail(256, 256);
+            if img.width() > 160 || img.height() > 160 {
+                let small = img.thumbnail(160, 160);
                 let mut png = Vec::new();
                 if small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok() && png.len() < bytes.len() {
                     return Some(format!("data:image/png;base64,{}", STANDARD.encode(png)));
@@ -547,10 +547,10 @@ impl Poller {
         state.can_seek &= state.duration_ms > 0;
 
         let sig = (state.source_app.clone(), state.status.clone(), state.position_ms, state.position_at);
-        let cache_ttl = if hidden { Duration::from_secs(15) } else { Duration::from_secs(5) };
-        let has_cover = self.cover.as_ref().is_some_and(|c| c.data.is_some());
+        let cache_ttl = if hidden { Duration::from_secs(30) } else { Duration::from_secs(10) };
+        let cover_settled = self.cover.as_ref().is_some_and(|c| c.data.is_some() || c.misses >= 4);
         let reuse_props = state.status != "Playing"
-            && has_cover
+            && cover_settled
             && self.cached_sig.as_ref() == Some(&sig)
             && self.cached_meta_at.is_some_and(|t| t.elapsed() < cache_ttl);
 
@@ -726,9 +726,75 @@ pub(super) fn wave_source(app: &AppHandle) -> Option<String> {
         .then(|| media.source_app.clone())
 }
 
+/// Lock-free playback flag for 1 Hz `screen_time` idle checks (avoids locking `LATEST`).
+static IS_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_playing() -> bool {
+    IS_PLAYING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Event subscription handle for the currently tracked SMTC session.
+struct SessionWatch {
+    session: GlobalSystemMediaTransportControlsSession,
+    aumid: String,
+    playback_tok: Option<i64>,
+    media_tok: Option<i64>,
+    timeline_tok: Option<i64>,
+}
+
+impl SessionWatch {
+    fn attach(session: GlobalSystemMediaTransportControlsSession, aumid: String) -> Self {
+        use windows::Foundation::TypedEventHandler;
+        let playback_tok = session
+            .PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+                wake();
+                Ok(())
+            }))
+            .ok();
+        let media_tok = session
+            .MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+                wake();
+                Ok(())
+            }))
+            .ok();
+        let timeline_tok = session
+            .TimelinePropertiesChanged(&TypedEventHandler::new(|_, _| {
+                wake();
+                Ok(())
+            }))
+            .ok();
+        Self { session, aumid, playback_tok, media_tok, timeline_tok }
+    }
+}
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        if let Some(t) = self.playback_tok.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(t);
+        }
+        if let Some(t) = self.media_tok.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(t);
+        }
+        if let Some(t) = self.timeline_tok.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(t);
+        }
+    }
+}
+
+fn emit_media_state(app: &AppHandle, payload: &MediaEvent<'_>) {
+    // Deliver to main dock, visible extra docks, and floating mini-player (never toast/settings/picker).
+    super::window_manager::emit_to_docks(app, "media:state", payload.clone());
+    if app.get_webview_window("mini-player").is_some() {
+        let _ = app.emit_to("mini-player", "media:state", payload.clone());
+    }
+}
+
 fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
+    use windows::Foundation::TypedEventHandler;
     let _com = crate::win32::ComApartment::mta();
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut mgr_tokens: Option<(i64, i64)> = None;
+    let mut session_watch: Option<SessionWatch> = None;
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
     let mut follow_up_wake: Option<Instant> = None;
@@ -736,10 +802,36 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
     loop {
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
+            if let Some(m) = &manager {
+                let t1 = m
+                    .SessionsChanged(&TypedEventHandler::new(|_, _| {
+                        wake();
+                        Ok(())
+                    }))
+                    .ok();
+                let t2 = m
+                    .CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
+                        wake();
+                        Ok(())
+                    }))
+                    .ok();
+                if let (Some(a), Some(b)) = (t1, t2) {
+                    mgr_tokens = Some((a, b));
+                }
+            }
         }
         let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
         let hidden = !awake || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
-        let base_timeout = if hidden { Duration::from_secs(5) } else { Duration::from_secs(1) };
+        let currently_playing = IS_PLAYING.load(std::sync::atomic::Ordering::Relaxed);
+        // Native WinRT SMTC events wake us instantaneously; fallback polling only catches stale
+        // Chromium timelines (5 s while playing & visible, 30 s while paused/hidden, 60 s locked/off).
+        let base_timeout = if !awake {
+            Duration::from_secs(60)
+        } else if hidden || !currently_playing {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
         let timeout = match follow_up_wake {
             Some(at) => at.saturating_duration_since(Instant::now()).min(base_timeout),
             None => base_timeout,
@@ -761,15 +853,37 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
                     follow_up_wake = None;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                drop(session_watch);
+                if let (Some(m), Some((a, b))) = (&manager, mgr_tokens) {
+                    let _ = m.RemoveSessionsChanged(a);
+                    let _ = m.RemoveCurrentSessionChanged(b);
+                }
+                return;
+            }
         }
         let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
-        let hidden = !awake || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
+        if !awake {
+            continue;
+        }
+        let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
+        if let Some(m) = &manager {
+            match choose_session(m) {
+                Some((sess, aumid, _)) => {
+                    let same = session_watch.as_ref().is_some_and(|w| w.aumid == aumid && w.session == sess);
+                    if !same {
+                        session_watch = Some(SessionWatch::attach(sess, aumid));
+                    }
+                }
+                None => session_watch = None,
+            }
+        }
         let state = match &manager {
             Some(m) => poller.snapshot(m, hidden),
             None => MediaState::default(),
         };
         let playing = state.status == "Playing";
+        IS_PLAYING.store(playing, std::sync::atomic::Ordering::Relaxed);
         let was_playing = last_sent.as_ref().is_some_and(|prev| prev.status == "Playing");
         if let Some(latest) = LATEST.get() {
             *latest.lock() = state.clone();
@@ -780,18 +894,18 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
             // update re-sent it to each webview, which parsed it on its main thread. `coverKept`: keep the one you have.
             let cover_kept = state.thumbnail.is_some() && last_sent.as_ref().is_some_and(|l| l.thumbnail == state.thumbnail);
             let cover = if cover_kept { state.thumbnail.take() } else { None };
-            let _ = app.emit("media:state", MediaEvent { state: &state, cover_kept });
+            emit_media_state(&app, &MediaEvent { state: &state, cover_kept });
             state.thumbnail = state.thumbnail.take().or(cover);
             last_sent = Some(state);
         }
-        // Only wake audio on playback transitions or every 5th active tick (for loopback recovery),
+        // Only wake audio on playback transitions or every 3rd active tick (for loopback recovery),
         // instead of poking the audio thread every second while loopback is already healthy.
         if playing {
             playing_ticks = playing_ticks.wrapping_add(1);
         } else {
             playing_ticks = 0;
         }
-        if playing != was_playing || (playing && awake && playing_ticks % 5 == 0) {
+        if playing != was_playing || (playing && playing_ticks % 3 == 0) {
             super::audio::refresh_music();
         }
     }

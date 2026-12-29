@@ -410,7 +410,7 @@ fn open_search() {
     }
     let press = PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
     crate::diagnostics::action("winkey", "Win key: Lucent menu toggled");
-    let _ = app.emit("winkey:press", press);
+    let _ = app.emit_to("dock", "winkey:press", press);
     std::thread::sleep(ANSWER_WAIT);
     if ANSWERED.load(Ordering::SeqCst) < press {
         // Nothing on screen takes the key (with the taskbar hidden, the PC had no Start at all): Windows gets it back

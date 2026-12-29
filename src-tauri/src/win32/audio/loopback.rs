@@ -135,6 +135,7 @@ impl Loopback {
     pub(super) fn read(&mut self) -> windows::core::Result<[f32; BANDS]> {
         let f = &self.format;
         let mut received = false;
+        let mut had_audio = false;
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
@@ -145,6 +146,7 @@ impl Loopback {
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     self.analyzer.silence(count as usize);
                 } else {
+                    had_audio = true;
                     // GetBuffer owns count complete frames until the matching ReleaseBuffer.
                     let bytes = std::slice::from_raw_parts(data, count as usize * f.stride);
                     for frame in bytes.chunks_exact(f.stride) {
@@ -155,10 +157,13 @@ impl Loopback {
                 received = true;
             }
         }
-        // An idle render endpoint may stop delivering packets altogether.
+        // An idle render endpoint may stop delivering packets altogether. Skip FFT on purely silent
+        // packets once `last_power` has already drained to zero.
         if received {
             self.last_packet = Instant::now();
-            self.last_power = self.analyzer.power();
+            if had_audio || self.last_power != [0.; BANDS] {
+                self.last_power = self.analyzer.power();
+            }
         } else if self.last_packet.elapsed() > Duration::from_millis(45) {
             self.last_power = [0.; BANDS];
         }

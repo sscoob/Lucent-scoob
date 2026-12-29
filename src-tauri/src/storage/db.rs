@@ -121,7 +121,8 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 100;
 PRAGMA journal_size_limit = 262144;
-PRAGMA cache_size = -2000;
+PRAGMA cache_size = -512;
+PRAGMA mmap_size = 0;
 PRAGMA temp_store = MEMORY;
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
@@ -253,7 +254,10 @@ impl Db {
 
     pub fn get_note(&self, note_id: &str) -> String {
         let conn = self.conn.lock();
-        conn.query_row("SELECT content FROM notes WHERE note_id = ?1", params![note_id], |r| r.get(0))
+        let Ok(mut stmt) = conn.prepare_cached("SELECT content FROM notes WHERE note_id = ?1") else {
+            return String::new();
+        };
+        stmt.query_row(params![note_id], |r| r.get(0))
             .optional()
             .ok()
             .flatten()
@@ -262,11 +266,11 @@ impl Db {
 
     pub fn save_note(&self, note_id: &str, content: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO notes(note_id, content, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(note_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
-            params![note_id, content, now_ts()],
         )?;
+        stmt.execute(params![note_id, content, now_ts()])?;
         Ok(())
     }
 
@@ -274,7 +278,7 @@ impl Db {
 
     pub fn list_todos(&self, list_id: &str) -> rusqlite::Result<Vec<Todo>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, list_id, text, done, position, created_at FROM todos
              WHERE list_id = ?1 ORDER BY done ASC, position ASC, id ASC",
         )?;
@@ -345,7 +349,7 @@ impl Db {
         let mut hourly = vec![0i64; 24];
         {
             let mut stmt =
-                conn.prepare("SELECT hour, SUM(seconds) FROM screen_time WHERE day = ?1 GROUP BY hour")?;
+                conn.prepare_cached("SELECT hour, SUM(seconds) FROM screen_time WHERE day = ?1 GROUP BY hour")?;
             let rows = stmt.query_map(params![day], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
             for row in rows {
                 let (hour, secs) = row?;
@@ -354,7 +358,7 @@ impl Db {
                 }
             }
         }
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT app, domain, SUM(seconds) AS s FROM screen_time WHERE day = ?1
              GROUP BY app, domain ORDER BY s DESC LIMIT 8",
         )?;

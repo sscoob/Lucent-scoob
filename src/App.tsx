@@ -95,40 +95,46 @@ function DockWindow() {
   return <DockContainer />;
 }
 
-function PlainWindow(props: { children: React.ReactNode }) {
-  useEffect(() => startHub(), []);
-  return <>{props.children}</>;
+function PlainWindow(props: {
+  children: React.ReactNode;
+  providers?: boolean;
+  media?: boolean;
+  telemetry?: boolean;
+}) {
+  const { providers, media, telemetry, children } = props;
+  useEffect(() => startHub({ providers, media, telemetry }), [providers, media, telemetry]);
+  return <>{children}</>;
 }
 
 function WindowContent({ kind }: { kind: WindowKind }) {
   switch (kind) {
     case "toast":
       return (
-        <PlainWindow>
+        <PlainWindow providers={false} media={false} telemetry={false}>
           <ToastOverlay />
         </PlainWindow>
       );
     case "picker":
       return (
-        <PlainWindow>
+        <PlainWindow providers={false} media={false} telemetry={false}>
           <WidgetPickerModal />
         </PlainWindow>
       );
     case "settings":
       return (
-        <PlainWindow>
+        <PlainWindow telemetry={false}>
           <SettingsModal />
         </PlainWindow>
       );
     case "setup":
       return (
-        <PlainWindow>
+        <PlainWindow providers={false} media={false} telemetry={false}>
           <SetupWizard />
         </PlainWindow>
       );
     case "mini-player":
       return (
-        <PlainWindow>
+        <PlainWindow providers={false} telemetry={false}>
           <MiniPlayer />
         </PlainWindow>
       );

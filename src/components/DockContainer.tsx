@@ -318,11 +318,14 @@ export function DockContainer() {
 
   // ------------------------------------------------------------ liquid glass capture rect
 
+  const sentGlassRectRef = useRef<number[] | null>(null);
+  useEffect(() => {
+    sentGlassRectRef.current = null;
+  }, [theme.usesGlassShader, clear, liveHere, position, settings?.size]);
   useEffect(() => {
     if (!theme.usesGlassShader || clear || !liveHere || fullscreen) return;
     const pill = pillRef.current;
     if (!pill) return;
-    let sent: number[] | null = null;
     let moved = 0;
     const report = (force = false) => {
       // Nothing is captured while hidden behind a fullscreen app.
@@ -333,12 +336,12 @@ export function DockContainer() {
       const dpr = window.devicePixelRatio || 1;
       const r = pill.getBoundingClientRect();
       const next: HitRect = [r.left * dpr, r.top * dpr, r.width * dpr, r.height * dpr];
-      // Each new rect forces a full re-capture: sub-4 px jitter is not worth one, the 2 s tick still lands it exactly.
-      const last = sent;
+      // Each new rect forces a full re-capture: sub-4 px jitter is not worth one, the 10 s tick still lands it exactly.
+      const last = sentGlassRectRef.current;
       const signature = [...next, window.screenX, window.screenY, dpr];
       if (last && signature.every((v, i) => v === last[i] || (!force && i < 4 && Math.abs(v - last[i]) < 4))) return;
-      sent = signature;
-      void ipc.setGlassRect(next).catch(() => { if (sent === signature) sent = null; });
+      sentGlassRectRef.current = signature;
+      void ipc.setGlassRect(next).catch(() => { if (sentGlassRectRef.current === signature) sentGlassRectRef.current = null; });
     };
     const settled = (e: TransitionEvent) => {
       if (e.target === pill && e.propertyName === "transform") report();
@@ -348,7 +351,7 @@ export function DockContainer() {
     report();
     pill.addEventListener("transitionend", settled);
     const off = subscribe("dock:layout", () => {
-      sent = null;
+      sentGlassRectRef.current = null;
       window.clearTimeout(moved);
       moved = window.setTimeout(() => report(), 50);
     });

@@ -10,7 +10,7 @@ const FALLBACK = musicPalette([]);
 const SAMPLE = 32;
 const PAUSE_GRACE_MS = 30_000;
 /** Lightweight fingerprint so we never pin a 300 KB base64 cover string in module memory. */
-function coverKey(src: string): string {
+export function coverKey(src: string): string {
   return `${src.length}:${src.slice(0, 64)}:${src.slice(-32)}`;
 }
 let cached: { key: string; colors: string[] } | null = null;
@@ -46,6 +46,7 @@ function sample(src: string): Promise<string[]> {
 }
 
 export function useAmbientColors(enabled: boolean): string[] {
+  const hidden = useHub((s) => s.fullscreen);
   const status = useHub((s) => (enabled ? s.media.status : ""));
   const available = useHub((s) => (enabled ? s.media.available : false));
   const title = useHub((s) => (enabled ? s.media.title : ""));
@@ -69,12 +70,13 @@ export function useAmbientColors(enabled: boolean): string[] {
       setSampled(null);
       return;
     }
+    if (hidden) return;
     let alive = true;
     void sample(cover).then((colors) => alive && setSampled({ key, colors }));
     return () => {
       alive = false;
     };
-  }, [cover, key]);
+  }, [cover, key, hidden]);
 
   if (!enabled || !available || (!playing && (!paused || pausedLong))) return EMPTY_COLORS;
   if (key && sampled?.key === key) return sampled.colors;
