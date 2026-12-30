@@ -89,7 +89,8 @@
   transform-origin: 50% 100%;
 }
 .lgw-stage[data-play] .lgw-win {
-  animation: 1.6s both;
+  animation-duration: 1.6s;
+  animation-fill-mode: both;
 }
 .lgw-stage[data-play="genie"] .lgw-win { animation-name: lgw-genie; }
 .lgw-stage[data-play="pop"] .lgw-win { animation-name: lgw-pop; transform-origin: 50% 50%; }

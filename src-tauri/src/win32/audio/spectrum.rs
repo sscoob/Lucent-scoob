@@ -53,6 +53,15 @@ impl Analyzer {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        let n = self.samples.len();
+        if self.silent_samples < n {
+            self.samples.fill((0., 0.));
+            self.silent_samples = n;
+        }
+        self.cursor = 0;
+    }
+
     pub(super) fn silence(&mut self, count: usize) {
         let n = self.samples.len();
         if count >= n {
@@ -60,7 +69,7 @@ impl Analyzer {
                 self.samples.fill((0., 0.));
                 self.silent_samples = n;
             }
-            self.cursor = (self.cursor + count) & (n - 1);
+            self.cursor = self.cursor.wrapping_add(count) & (n - 1);
             return;
         }
         let first = count.min(n - self.cursor);

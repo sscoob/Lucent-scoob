@@ -13,8 +13,16 @@ import { subscribe } from "../lib/ipc";
 
 export type BackdropState = "pending" | "live" | "none";
 
-/** `glass://capture?panel=1`, resolved lazily: convertFileSrc throws until the Tauri bridge exists. */
-const panelUrl = () => `${convertFileSrc("capture", "glass")}?panel=1`;
+/** `glass://capture?panel=1&owner=<label>`, resolved lazily: convertFileSrc throws until the Tauri bridge exists. */
+const panelUrl = () => {
+  let owner = "settings";
+  try {
+    owner = getCurrentWindow().label;
+  } catch {
+    // Browser preview without a Tauri window
+  }
+  return `${convertFileSrc("capture", "glass")}?panel=1&owner=${encodeURIComponent(owner)}`;
+};
 /** No frame this long after opening or moving: fall back to solid smoked glass. */
 const FRAME_TIMEOUT_MS = 900;
 
@@ -74,7 +82,12 @@ export function PanelBackdrop(props: { onState: (state: BackdropState) => void }
               canvas.width = cw;
               canvas.height = ch;
             }
-            ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), x || 0, y || 0);
+            const ox = x || 0;
+            const oy = y || 0;
+            if (w < cw || h < ch || ox !== 0 || oy !== 0) {
+              ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+            ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), ox, oy);
             const { dim, veil } = smokeFor(lum);
             root.style.setProperty("--g-dim", dim.toFixed(3));
             root.style.setProperty("--g-veil", veil.toFixed(3));

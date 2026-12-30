@@ -113,10 +113,11 @@ export function ScreenTimeWidget({ span }: WidgetProps) {
               data-testid="screen-time-prev"
               className="lb-icon-btn h-6 w-6"
               disabled={daysBack >= 59}
-              aria-label="Previous day"
+              aria-label={t("screenTime.prevDay")}
+              title={t("screenTime.prevDay")}
               onClick={() => setDaysBack((d) => Math.min(59, d + 1))}
             >
-              <ChevronLeft size={14} />
+              <ChevronLeft size={14} className="rtl-flip" />
             </button>
             <span className="font-semibold">{dayLabel}</span>
             <button
@@ -124,10 +125,11 @@ export function ScreenTimeWidget({ span }: WidgetProps) {
               data-testid="screen-time-next"
               className="lb-icon-btn h-6 w-6"
               disabled={daysBack === 0}
-              aria-label="Next day"
+              aria-label={t("screenTime.nextDay")}
+              title={t("screenTime.nextDay")}
               onClick={() => setDaysBack((d) => Math.max(0, d - 1))}
             >
-              <ChevronRight size={14} />
+              <ChevronRight size={14} className="rtl-flip" />
             </button>
           </div>
           <span className="tabular-nums lb-muted">{popData ? formatDuration(popData.totalSeconds) : "–"}</span>

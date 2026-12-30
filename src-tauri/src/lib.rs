@@ -193,7 +193,10 @@ pub fn run() {
             let query = request.uri().query().unwrap_or("");
             let panel = query.split('&').any(|p| p == "panel=1");
             let dock = query.split('&').find_map(|p| p.strip_prefix("dock=")).map(str::to_string);
-            tauri::async_runtime::spawn_blocking(move || responder.respond(graphics::capture_response(panel, dock.as_deref())));
+            let owner = query.split('&').find_map(|p| p.strip_prefix("owner=")).map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(graphics::capture_response(panel, dock.as_deref(), owner.as_deref()))
+            });
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,

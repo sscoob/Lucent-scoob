@@ -320,7 +320,15 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
     // Skip re-measuring every frame while the pill itself is mid-slide CSS transition (transitionend re-measures once).
     const sliding = !new DOMMatrixReadOnly(getComputedStyle(pill).transform).isIdentity;
     const m = measuredPill;
-    let moving = !sliding && (!m || Math.abs(pr.top - m.top) > 0.5 || Math.abs(pr.left - m.left) > 0.5 || Math.abs(pr.width - m.width) > 0.5);
+    const staleDom = strips.some((s) => s.items.some((t) => !t.el.isConnected));
+    let moving =
+      staleDom ||
+      (!sliding &&
+        (!m ||
+          Math.abs(pr.top - m.top) > 0.5 ||
+          Math.abs(pr.left - m.left) > 0.5 ||
+          Math.abs(pr.width - m.width) > 0.5 ||
+          Math.abs(pr.height - m.height) > 0.5));
     if (moving) measure();
     const bulge = opts.bulge();
     let settled = true;
@@ -415,6 +423,13 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   // Tracked on the document: the headroom extends beyond the pill.
   // Uses ResizeObserver + transitionend cached bounds so 500–1000 Hz pointermove never forces layout reflow.
   const onMove = (e: PointerEvent) => {
+    if (document.documentElement.dataset.hidden === "true") {
+      if (inside || running) {
+        inside = false;
+        stop();
+      }
+      return;
+    }
     const r = readBounds();
     cursorX = e.clientX;
     cursorY = e.clientY;
@@ -448,6 +463,18 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   };
   const ro = new ResizeObserver(markDirty);
   ro.observe(pill);
+  const mo = new MutationObserver(() => {
+    boundsDirty = true;
+    if (document.documentElement.dataset.hidden === "true") {
+      inside = false;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (running) stop();
+    }
+  });
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-hidden"] });
 
   document.addEventListener("pointermove", onMove, { passive: true });
   document.documentElement.addEventListener("pointerleave", onLeave);
@@ -457,6 +484,7 @@ export function attachMagnifier(pill: HTMLElement, opts: MagnifierOptions): () =
   pill.addEventListener("scroll", onScroll, { capture: true, passive: true });
   return () => {
     ro.disconnect();
+    mo.disconnect();
     document.removeEventListener("pointermove", onMove);
     document.documentElement.removeEventListener("pointerleave", onLeave);
     window.removeEventListener("blur", onLeave);

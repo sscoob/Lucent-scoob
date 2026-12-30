@@ -433,22 +433,7 @@ impl Settings {
             // A choice made after that, the emergency hotkey included, is kept.
             settings.taskbar_mode = "completely_hidden".into();
         }
-        settings.glass_frost_level = if settings.glass_frost_level.is_finite() { settings.glass_frost_level.clamp(0.0, 1.0) } else { DEFAULT_FROST_LEVEL };
-        settings.dock_radius = if settings.dock_radius.is_finite() { settings.dock_radius.clamp(8.0, 34.0) } else { 22.0 };
-        settings.glass_refraction = if settings.glass_refraction.is_finite() { settings.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
-        settings.cap_custom_css();
-        settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DOCK_OFFSET) } else { DEFAULT_DOCK_OFFSET };
-        if !matches!(settings.time_format.as_str(), "12h" | "24h") {
-            settings.time_format = "auto".into();
-        }
-        if settings.window_overlap != "reserve" {
-            settings.window_overlap = "float".into();
-        }
-        // Only a file this app stored itself (never a path) is shown as the Start button.
-        settings.start_button_image_path.take_if(|name| !crate::storage::media::valid_name(name));
-        if settings.start_button_fit != "contain" {
-            settings.start_button_fit = "cover".into();
-        }
+        settings.sanitize();
         // Midnight Obsidian was removed (Lucent 2.0.5): its users get the matte Obsidian Black.
         if settings.theme == "midnight" {
             settings.theme = "obsidian".into();
@@ -457,14 +442,40 @@ impl Settings {
         (settings, migrated)
     }
 
+    /// Enforce numeric bounds, finite floats, safe file names, and allowed enum values on both load and IPC updates.
+    pub fn sanitize(&mut self) {
+        self.start_button_width = if self.start_button_width.is_finite() { self.start_button_width.clamp(1.0, 4.0) } else { 1.0 };
+        self.glass_frost_level = if self.glass_frost_level.is_finite() { self.glass_frost_level.clamp(0.0, 1.0) } else { DEFAULT_FROST_LEVEL };
+        self.dock_radius = if self.dock_radius.is_finite() { self.dock_radius.clamp(8.0, 34.0) } else { 22.0 };
+        self.glass_refraction = if self.glass_refraction.is_finite() { self.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
+        self.cap_custom_css();
+        self.dock_offset = if self.dock_offset.is_finite() { self.dock_offset.clamp(0.0, MAX_DOCK_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        if !matches!(self.time_format.as_str(), "12h" | "24h") {
+            self.time_format = "auto".into();
+        }
+        if self.window_overlap != "reserve" {
+            self.window_overlap = "float".into();
+        }
+        // Only a file this app stored itself (never a path) is shown as the Start button.
+        self.start_button_image_path.take_if(|name| !crate::storage::media::valid_name(name));
+        if self.start_button_fit != "contain" {
+            self.start_button_fit = "cover".into();
+        }
+    }
+
     pub fn save(&self, db: &Db) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
         db.kv_set("settings", &json).map_err(|e| e.to_string())
     }
 
+    /// True when the active theme renders live refracted glass (used by Settings' PanelBackdrop).
+    pub fn uses_glass_theme(&self) -> bool {
+        matches!(self.theme.as_str(), "liquid-glass" | "matte-glass")
+    }
+
     /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
     pub fn uses_glass_capture(&self) -> bool {
-        matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
+        self.uses_glass_theme() && !self.clear_mode
     }
 
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.

@@ -24,7 +24,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, PostMessageW, WM_INPUTLANGCHANGEREQUEST};
 use windows::core::w;
 
 use once_cell::sync::Lazy;
@@ -370,7 +370,7 @@ pub fn keyboard_layouts() -> Vec<KeyboardLayoutEntry> {
 pub fn set_keyboard_layout(hkl: i64) -> Result<(), String> {
     let hkl = installed_layouts().into_iter().find(|h| h.0 as isize as i64 == hkl).ok_or_else(|| "this keyboard is not installed".to_string())?;
     let fg = HWND(sentinel::last_external_foreground() as *mut core::ffi::c_void);
-    if fg.is_invalid() {
+    if fg.is_invalid() || !unsafe { IsWindow(Some(fg)) }.as_bool() {
         return Err("no foreground window to switch".into());
     }
     unsafe { PostMessageW(Some(fg), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl.0 as isize)) }.map_err(|e| e.to_string())
@@ -477,6 +477,9 @@ static DOCK_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// Set after an explicit radio/hotspot/Wi-Fi toggle so the next tick refreshes radios immediately
 /// instead of waiting up to 15 s for the periodic cadence.
 static RADIOS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set whenever a window registers or changes telemetry demand so newly mounted docks get an
+/// immediate initial battery sample even when battery percent hasn't changed.
+static DEMAND_BUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static THREAD: once_cell::sync::OnceCell<std::thread::Thread> = once_cell::sync::OnceCell::new();
 const VISIBLE_EVERY: Duration = Duration::from_secs(1);
 /// « Mode économie »: one sample every 2 s while the dock is shown.
@@ -530,6 +533,7 @@ pub fn set_demand(label: &str, wanted: bool, caps: Option<u32>) {
         prev != mask
     };
     if changed && mask != 0 {
+        DEMAND_BUMP.store(true, std::sync::atomic::Ordering::Release);
         wake_telemetry();
     }
 }
@@ -632,8 +636,9 @@ pub fn start(app: AppHandle) {
                 let kb = if caps & CAP_KEYBOARD != 0 { keyboard_layout() } else { String::new() };
 
                 let battery_only = caps == CAP_BATTERY;
+                let demand_bumped = DEMAND_BUMP.swap(false, std::sync::atomic::Ordering::AcqRel);
                 let bat_state = (has_battery, battery_percent, charging);
-                let should_emit = !battery_only || last_battery != Some(bat_state);
+                let should_emit = !battery_only || demand_bumped || last_battery != Some(bat_state);
                 if should_emit {
                     if battery_only {
                         last_battery = Some(bat_state);

@@ -131,6 +131,8 @@ function ToastCard(props: { toast: LiveToast; fromBelow: boolean; onDismiss: (ke
 export function ToastOverlay() {
   const position = useHub((s) => s.position);
   const [toasts, setToasts] = useState<LiveToast[]>([]);
+  const lastSeqRef = useRef<number>(0);
+  const keySeqRef = useRef<number>(0);
 
   const dismiss = useCallback((key: string) => {
     setToasts((list) => list.map((t) => (t.key === key ? { ...t, leaving: true } : t)));
@@ -139,13 +141,18 @@ export function ToastOverlay() {
 
   useEffect(() => {
     let alive = true;
-    const add = (spec: ToastSpec) =>
+    const add = (spec: ToastSpec) => {
+      if (typeof spec._seq === "number" && spec._seq > lastSeqRef.current) {
+        lastSeqRef.current = spec._seq;
+      }
       setToasts((list) => {
         // Replace an existing toast with the same id instead of stacking duplicates.
         const rest = list.filter((t) => t.id !== spec.id);
-        const next = [...rest, { ...spec, key: `${spec.id}-${Date.now()}`, leaving: false }];
+        keySeqRef.current += 1;
+        const next = [...rest, { ...spec, key: `${spec.id}-${keySeqRef.current}`, leaving: false }];
         return next.slice(-MAX_VISIBLE);
       });
+    };
     // This window is created by the first toast: take the ones pushed before the listener existed.
     const unlisten = on("toast:push", add);
     void unlisten
@@ -161,7 +168,7 @@ export function ToastOverlay() {
   // Nothing left on screen: the window (a whole WebView2 renderer) is destroyed until the next toast.
   useEffect(() => {
     if (toasts.length > 0) return;
-    const timer = window.setTimeout(() => void ipc.toastIdle().catch(() => undefined), IDLE_CLOSE_MS);
+    const timer = window.setTimeout(() => void ipc.toastIdle(lastSeqRef.current).catch(() => undefined), IDLE_CLOSE_MS);
     return () => window.clearTimeout(timer);
   }, [toasts.length]);
 

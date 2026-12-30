@@ -5,6 +5,7 @@
 import { ClipboardList, Pin, PinOff, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Popover, WidgetCard } from "../components/ui";
+import { useHub } from "../engine/DataHub";
 import { useI18n, type Translate } from "../i18n";
 import { formatRelativeDay, formatTime } from "../lib/format";
 import { errorMessage, ipc, subscribe } from "../lib/ipc";
@@ -99,10 +100,21 @@ function ClipRow(props: { item: ClipItem; onPaste: () => void; onPin: () => void
 
 export function ClipboardWidget({ span, preview }: WidgetProps) {
   const { t } = useI18n();
+  const hidden = useHub((s) => s.fullscreen);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
   const [live, setLive, loadError] = useClipboard(!preview);
   const [error, setError] = useState<string | null>(null);
+  const wasHidden = useRef(hidden);
+
+  useEffect(() => {
+    if (preview) return;
+    const revealed = wasHidden.current && !hidden;
+    wasHidden.current = hidden;
+    if (open || revealed) {
+      void ipc.clipboardList().then(setLive).catch(() => undefined);
+    }
+  }, [open, hidden, preview, setLive]);
   const items = preview ? sampleClips(t) : live;
   const pinned = items.filter((i) => i.pinned);
   const recent = items.filter((i) => !i.pinned);

@@ -165,7 +165,10 @@ impl Loopback {
                 self.last_power = self.analyzer.power();
             }
         } else if self.last_packet.elapsed() > Duration::from_millis(45) {
-            self.last_power = [0.; BANDS];
+            if self.last_power != [0.; BANDS] {
+                self.analyzer.clear();
+                self.last_power = [0.; BANDS];
+            }
         }
         Ok(self.last_power)
     }

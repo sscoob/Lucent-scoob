@@ -263,18 +263,31 @@ pub(crate) fn sync() {
                 slot.applied = None;
                 continue;
             };
+            let proposed = band.proposed();
+            // Place the appbar window on its target monitor BEFORE ABM_NEW/ABM_QUERYPOS/ABM_SETPOS
+            // so the shell resolves monitor identity accurately on multi-monitor / negative-coord setups.
+            unsafe {
+                let _ = SetWindowPos(slot.hwnd, None, proposed.left, proposed.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let mut abd = appbar_data(slot.hwnd);
             let newly_registered = REGISTERED[i].load(Ordering::SeqCst) == 0;
             if newly_registered {
                 abd.uCallbackMessage = WM_APPBAR_NOTIFY;
-                unsafe {
-                    SHAppBarMessage(ABM_NEW, &mut abd);
+                let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
+                if !ok {
+                    // Explorer may still be initializing after restart: leave unregistered and retry shortly.
+                    slot.applied = None;
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        super::sentinel::post_appbar_sync();
+                    });
+                    continue;
                 }
                 REGISTERED[i].store(slot.hwnd.0 as isize, Ordering::SeqCst);
             }
             slot.applied = resolve_applied(newly_registered, resync, slot.applied);
             abd.uEdge = band.edge;
-            abd.rc = band.proposed();
+            abd.rc = proposed;
             unsafe {
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             }
@@ -286,7 +299,6 @@ pub(crate) fn sync() {
             abd.rc = rect;
             unsafe {
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
-                // Kept on its band's monitor: the shell may look up an appbar's monitor from its window.
                 let _ = SetWindowPos(slot.hwnd, None, rect.left, rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             slot.applied = Some(rect);

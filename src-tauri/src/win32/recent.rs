@@ -27,8 +27,9 @@ pub struct RecentItem {
 
 /// Extensions never launched from the dock (they run code); they are revealed in Explorer instead.
 pub(crate) fn runs_code(path: &str) -> bool {
-    const RISKY: [&str; 18] = [
+    const RISKY: [&str; 27] = [
         "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "lnk", "url", "hta",
+        "reg", "pif", "msc", "cpl", "appref-ms", "chm", "jar", "inf", "scf",
     ];
     Path::new(path)
         .extension()

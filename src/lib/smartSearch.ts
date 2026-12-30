@@ -60,7 +60,7 @@ for (const group of GROUPS) for (const word of group) SYNONYMS.set(word, [...new
 
 function words(text: string): string[] {
   return fold(text)
-    .split(/[^a-z0-9]+/)
+    .split(/[^\p{L}\p{N}]+/u)
     .filter((w) => w.length > 0);
 }
 
@@ -99,6 +99,9 @@ function groupOf(q: string): string[] | undefined {
 function wordScore(q: string, w: string): number {
   if (q === w || stem(q) === stem(w)) return 3;
   if (q.length >= 3 && w.startsWith(q)) return 2;
+  // Non-Latin scripts (Chinese, Japanese, Korean, Arabic, Persian, Cyrillic): allow substring matches
+  // since CJK strings have no spaces and short localized words can be 2 characters.
+  if (q.length >= 2 && /[^\x00-\x7f]/.test(q) && w.includes(q)) return 2;
   const group = groupOf(q);
   if (group && (group.includes(w) || group.includes(stem(w)))) return 2;
   if (q.length >= 4 && distance(q, w, q.length >= 7 ? 2 : 1) <= (q.length >= 7 ? 2 : 1)) return 1;

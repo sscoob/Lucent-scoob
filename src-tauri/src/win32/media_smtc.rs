@@ -546,10 +546,12 @@ impl Poller {
         }
         state.can_seek &= state.duration_ms > 0;
 
+        let meta_dirty = META_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
         let sig = (state.source_app.clone(), state.status.clone(), state.position_ms, state.position_at);
         let cache_ttl = if hidden { Duration::from_secs(30) } else { Duration::from_secs(10) };
         let cover_settled = self.cover.as_ref().is_some_and(|c| c.data.is_some() || c.misses >= 4);
-        let reuse_props = state.status != "Playing"
+        let reuse_props = !meta_dirty
+            && state.status != "Playing"
             && cover_settled
             && self.cached_sig.as_ref() == Some(&sig)
             && self.cached_meta_at.is_some_and(|t| t.elapsed() < cache_ttl);
@@ -728,6 +730,10 @@ pub(super) fn wave_source(app: &AppHandle) -> Option<String> {
 
 /// Lock-free playback flag for 1 Hz `screen_time` idle checks (avoids locking `LATEST`).
 static IS_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Invalidates the paused-session metadata cache when SMTC notifies a track/session change or transport command.
+static META_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Triggers re-attaching playback listeners across all SMTC sessions when the session list changes.
+static SESSIONS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn is_playing() -> bool {
     IS_PLAYING.load(std::sync::atomic::Ordering::Relaxed)
@@ -753,6 +759,7 @@ impl SessionWatch {
             .ok();
         let media_tok = session
             .MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+                META_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                 wake();
                 Ok(())
             }))
@@ -781,11 +788,43 @@ impl Drop for SessionWatch {
     }
 }
 
+/// Lightweight playback-only watch for non-selected SMTC sessions so resuming another player
+/// (e.g. Spotify while a browser tab is paused) wakes the poller immediately.
+struct OtherSessionWatch {
+    session: GlobalSystemMediaTransportControlsSession,
+    playback_tok: Option<i64>,
+}
+
+impl OtherSessionWatch {
+    fn attach(session: GlobalSystemMediaTransportControlsSession) -> Self {
+        use windows::Foundation::TypedEventHandler;
+        let playback_tok = session
+            .PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+                META_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+                wake();
+                Ok(())
+            }))
+            .ok();
+        Self { session, playback_tok }
+    }
+}
+
+impl Drop for OtherSessionWatch {
+    fn drop(&mut self) {
+        if let Some(t) = self.playback_tok.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(t);
+        }
+    }
+}
+
 fn emit_media_state(app: &AppHandle, payload: &MediaEvent<'_>) {
-    // Deliver to main dock, visible extra docks, and floating mini-player (never toast/settings/picker).
+    // Deliver to main dock, visible extra docks, floating mini-player, and open Settings (Music Ambiance preview).
     super::window_manager::emit_to_docks(app, "media:state", payload.clone());
     if app.get_webview_window("mini-player").is_some() {
         let _ = app.emit_to("mini-player", "media:state", payload.clone());
+    }
+    if app.get_webview_window("settings").is_some() {
+        let _ = app.emit_to("settings", "media:state", payload.clone());
     }
 }
 
@@ -793,8 +832,10 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
     use windows::Foundation::TypedEventHandler;
     let _com = crate::win32::ComApartment::mta();
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-    let mut mgr_tokens: Option<(i64, i64)> = None;
+    let mut mgr_t1: Option<i64> = None;
+    let mut mgr_t2: Option<i64> = None;
     let mut session_watch: Option<SessionWatch> = None;
+    let mut other_watches: Vec<OtherSessionWatch> = Vec::new();
     let mut last_sent: Option<MediaState> = None;
     let mut poller = Poller::default();
     let mut follow_up_wake: Option<Instant> = None;
@@ -803,21 +844,23 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).ok();
             if let Some(m) = &manager {
-                let t1 = m
+                mgr_t1 = m
                     .SessionsChanged(&TypedEventHandler::new(|_, _| {
+                        META_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+                        SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                         wake();
                         Ok(())
                     }))
                     .ok();
-                let t2 = m
+                mgr_t2 = m
                     .CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
+                        META_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+                        SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                         wake();
                         Ok(())
                     }))
                     .ok();
-                if let (Some(a), Some(b)) = (t1, t2) {
-                    mgr_tokens = Some((a, b));
-                }
+                SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
             }
         }
         let awake = super::sentinel::display_on() && !super::sentinel::session_locked();
@@ -843,6 +886,7 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
                     None => Err("media service unavailable".into()),
                 };
                 if result.is_ok() {
+                    META_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                     follow_up_wake = Some(Instant::now() + Duration::from_millis(160));
                 }
                 let _ = request.reply.send(result);
@@ -855,9 +899,14 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 drop(session_watch);
-                if let (Some(m), Some((a, b))) = (&manager, mgr_tokens) {
-                    let _ = m.RemoveSessionsChanged(a);
-                    let _ = m.RemoveCurrentSessionChanged(b);
+                other_watches.clear();
+                if let Some(m) = &manager {
+                    if let Some(a) = mgr_t1.take() {
+                        let _ = m.RemoveSessionsChanged(a);
+                    }
+                    if let Some(b) = mgr_t2.take() {
+                        let _ = m.RemoveCurrentSessionChanged(b);
+                    }
                 }
                 return;
             }
@@ -867,15 +916,53 @@ fn run(app: AppHandle, rx: Receiver<WorkerMsg>) {
             continue;
         }
         let hidden = super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible();
+        // Recover cleanly if the Windows Shell SMTC host restarted and invalidated our COM proxy.
+        let mgr_dead = manager
+            .as_ref()
+            .is_some_and(|m| m.GetSessions().is_err() && m.GetCurrentSession().is_err());
+        if mgr_dead {
+            session_watch = None;
+            other_watches.clear();
+            if let Some(m) = manager.take() {
+                if let Some(a) = mgr_t1.take() {
+                    let _ = m.RemoveSessionsChanged(a);
+                }
+                if let Some(b) = mgr_t2.take() {
+                    let _ = m.RemoveCurrentSessionChanged(b);
+                }
+            }
+            SESSIONS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(m) = &manager {
+            let mut primary_changed = false;
             match choose_session(m) {
                 Some((sess, aumid, _)) => {
                     let same = session_watch.as_ref().is_some_and(|w| w.aumid == aumid && w.session == sess);
                     if !same {
                         session_watch = Some(SessionWatch::attach(sess, aumid));
+                        primary_changed = true;
                     }
                 }
-                None => session_watch = None,
+                None => {
+                    if session_watch.is_some() {
+                        session_watch = None;
+                        primary_changed = true;
+                    }
+                }
+            }
+            if primary_changed || SESSIONS_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                other_watches.clear();
+                if let Ok(list) = m.GetSessions() {
+                    let count = list.Size().unwrap_or(0);
+                    for i in 0..count {
+                        if let Ok(sess) = list.GetAt(i) {
+                            let is_primary = session_watch.as_ref().is_some_and(|w| w.session == sess);
+                            if !is_primary {
+                                other_watches.push(OtherSessionWatch::attach(sess));
+                            }
+                        }
+                    }
+                }
             }
         }
         let state = match &manager {

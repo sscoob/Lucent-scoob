@@ -10,10 +10,11 @@ import { Maximize2, Minus, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AppIcon } from "./AppIcon";
+import { pushEscapeHandler } from "./ui";
 import { useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
 import { clamp } from "../lib/format";
-import { useHitRegion } from "../lib/hitRegions";
+import { scheduleHitFlush, useHitRegion } from "../lib/hitRegions";
 import { MAG_HEADROOM } from "../lib/magnify";
 import { ipc } from "../lib/ipc";
 import type { AppEntry, WindowPreview } from "../types/lucent";
@@ -107,15 +108,20 @@ export function WindowPreviewCard(props: {
     setLeft(clamp(anchor.left + anchor.width / 2 - cardWidth / 2, 8, window.innerWidth - cardWidth - 8));
   }, [anchor, cardWidth]);
 
+  useEffect(() => {
+    if (left !== null) scheduleHitFlush();
+  }, [left, cardWidth]);
+
   // The magnifier's name label would sit under the card.
   useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onDone();
-    };
-    document.addEventListener("keydown", key);
+    const offEsc = pushEscapeHandler((e) => {
+      e.preventDefault();
+      onDone();
+      return true;
+    });
     document.documentElement.dataset.preview = "on";
     return () => {
-      document.removeEventListener("keydown", key);
+      offEsc();
       delete document.documentElement.dataset.preview;
     };
   }, [onDone]);

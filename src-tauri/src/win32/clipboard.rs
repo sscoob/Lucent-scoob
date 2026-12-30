@@ -256,7 +256,8 @@ fn pinned_signature(entries: &[Entry]) -> Vec<u64> {
 
 fn broadcast(views: &[ClipView]) {
     if let Some(app) = APP.get() {
-        super::window_manager::emit_to_visible_docks(app, "clipboard:changed", views);
+        // User copy events are low-frequency; deliver to all docks so auto-hidden/fullscreen docks never drop history.
+        super::window_manager::emit_to_docks(app, "clipboard:changed", views);
     }
 }
 

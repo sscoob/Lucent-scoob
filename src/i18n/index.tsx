@@ -82,14 +82,18 @@ export function I18nProvider(props: { lang: Lang; children: ReactNode }) {
   const [loadedTick, setLoadedTick] = useState(0);
   // Formatters read the active language during this very render pass.
   setActiveLang(props.lang);
+  const loadedAtRender = Boolean(TRANSLATIONS[props.lang]);
   useEffect(() => {
-    if (TRANSLATIONS[props.lang]) return;
+    if (TRANSLATIONS[props.lang]) {
+      if (!loadedAtRender) setLoadedTick((n) => n + 1);
+      return;
+    }
     const off = onLocaleLoaded(() => {
       if (TRANSLATIONS[props.lang]) setLoadedTick((n) => n + 1);
     });
     void loadLocale(props.lang);
     return off;
-  }, [props.lang]);
+  }, [props.lang, loadedAtRender]);
   const value = useMemo(() => makeI18n(props.lang), [props.lang, loadedTick]);
   return <I18nContext.Provider value={value}>{props.children}</I18nContext.Provider>;
 }

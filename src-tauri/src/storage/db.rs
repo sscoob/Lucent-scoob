@@ -213,13 +213,21 @@ impl Db {
     /// so settings silently never loaded nor saved. It is rebuilt from every row a table scan still reads.
     fn open_file(path: &std::path::Path) -> rusqlite::Result<Db> {
         let mut conn = Connection::open(path)?;
-        let healthy = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok");
-        if !healthy {
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let corrupt = match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
+            Ok(s) => s != "ok",
+            Err(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            }
+            Err(_) => false,
+        };
+        if corrupt {
             drop(conn);
             if let Err(err) = rebuild(path) {
                 eprintln!("[lucent] could not rebuild the damaged database: {err}");
             }
             conn = Connection::open(path)?;
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         }
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -358,9 +366,10 @@ impl Db {
                 }
             }
         }
+        // Fetch up to 32 rows so `screen_time::merge_pending()` can accurately promote #9+ apps into top 8 before truncating.
         let mut stmt = conn.prepare_cached(
             "SELECT app, domain, SUM(seconds) AS s FROM screen_time WHERE day = ?1
-             GROUP BY app, domain ORDER BY s DESC LIMIT 8",
+             GROUP BY app, domain ORDER BY s DESC LIMIT 32",
         )?;
         let top_apps = stmt
             .query_map(params![day], |r| {

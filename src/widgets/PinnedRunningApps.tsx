@@ -13,7 +13,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AppWindow as AppWindowIcon, Clock, FolderOpen, OctagonX, Pin, PinOff, Plus, ShieldCheck, UserRound, VolumeX, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
-import { Popover } from "../components/ui";
+import { Popover, pushEscapeHandler } from "../components/ui";
 import { clearWindowPreviewCache, WindowPreviewCard } from "../components/WindowPreviewCard";
 import { getHub, useHub } from "../engine/DataHub";
 import { useI18n } from "../i18n";
@@ -24,7 +24,7 @@ import { pushDragCapture } from "../lib/hitRegions";
 import { useIcon } from "../components/AppIcon";
 import { samePayload } from "../lib/snapshots";
 import { isRtl } from "../lib/rtl";
-import type { AppAudio, AppEntry, BrowserProfile, RecentItem, WidgetProps } from "../types/lucent";
+import type { AppAudio, AppEntry, BrowserProfile, DockPosition, RecentItem, WidgetProps } from "../types/lucent";
 
 
 
@@ -51,7 +51,7 @@ let audioSessions: { list: Promise<AppAudio[]>; at: number } = { list: Promise.r
 interface DragHandlers {
   onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>, id: string) => void;
   onPointerMove: (e: ReactPointerEvent<HTMLButtonElement>) => void;
-  onPointerUp: () => void;
+  onPointerUp: (cancelled?: boolean) => void;
   /** True once, right after a drag ended: the click that follows is not a launch. */
   consumeClick: () => boolean;
 }
@@ -73,10 +73,11 @@ const AppButton = memo(function AppButton(props: {
   dropCount: number;
   drag: DragHandlers;
   vertical: boolean;
+  position: DockPosition;
   /** `translate` while an icon is dragged (this one follows the pointer, neighbours make room). */
   dragStyle?: React.CSSProperties;
 }) {
-  const { app, onError, onHoverStart, onHoverEnd, onDismissPreview, onChanged, dropTarget, dropCount, drag, vertical, dragStyle } = props;
+  const { app, onError, onHoverStart, onHoverEnd, onDismissPreview, onChanged, dropTarget, dropCount, drag, vertical, position, dragStyle } = props;
   const { t } = useI18n();
   const icon = useIcon(app.iconKey, 3);
   const [menu, setMenu] = useState(false);
@@ -114,7 +115,7 @@ const AppButton = memo(function AppButton(props: {
       .finally(() => (launching.current = false));
   };
   const imgClass = `lb-dock-img ${dropTarget ? "lb-drop-target" : ""} ${bouncing ? "lb-dock-launch" : ""}`;
-  const away = getHub().position === "top" ? 1 : -1;
+  const away = position === "top" ? 1 : -1;
 
   /** The icon on screen (physical px): where the genie minimizes to and restores from. */
   const iconRect = async (): Promise<ScreenRect | undefined> => {
@@ -163,7 +164,12 @@ const AppButton = memo(function AppButton(props: {
     const key = app.exePath ? exeKey(app.exePath) : "";
     const session = key ? (await audioSessions.list).find((a) => !a.isSystem && exeKey(a.exe) === key) : undefined;
     if (!session) return showChip("none");
-    session.volume = stepVolume(session.volume, e.deltaY, getHub().settings?.appVolumeStep ?? 5);
+    // Scrolling down on a muted app must never unmute it at its old loud volume; scrolling up steps cleanly from 0.
+    const step = getHub().settings?.appVolumeStep ?? 5;
+    if (session.muted && e.deltaY > 0) return showChip(0);
+    const base = session.muted ? 0 : session.volume;
+    session.volume = stepVolume(base, e.deltaY, step);
+    if (session.muted && e.deltaY < 0) session.muted = false;
     showChip(session.volume);
     ipc.setAppVolume(session.pid, session.volume).catch((err) => onError(errorMessage(err)));
   };
@@ -267,8 +273,8 @@ const AppButton = memo(function AppButton(props: {
           drag.onPointerDown(e, app.id);
         }}
         onPointerMove={drag.onPointerMove}
-        onPointerUp={drag.onPointerUp}
-        onPointerCancel={drag.onPointerUp}
+        onPointerUp={() => drag.onPointerUp(false)}
+        onPointerCancel={() => drag.onPointerUp(true)}
         onWheel={(e) => void onWheel(e)}
         // No autoscroll cursor on the middle button.
         onMouseDown={(e) => e.button === 1 && e.preventDefault()}
@@ -424,7 +430,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
   dragRef.current = drag;
   const press = useRef<{ x: number; y: number; id: string; started: boolean; release: (() => void) | null } | null>(null);
   const swallowClick = useRef(false);
-  const upRef = useRef<() => void>(() => undefined);
+  const upRef = useRef<(cancelled?: boolean) => void>(() => undefined);
   const shownIdsRef = useRef<string[]>([]);
   shownIdsRef.current = shown.map((a) => a.id);
   const orderedRef = useRef(ordered);
@@ -433,14 +439,14 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
     const h: DragHandlers = {
       onPointerDown: (e, id) => {
         if (preview || vertical || e.button !== 0) return;
-        if (press.current?.started) h.onPointerUp();
+        if (press.current?.started) h.onPointerUp(true);
         press.current = { x: e.clientX, y: e.clientY, id, started: false, release: null };
       },
       onPointerMove: (e) => {
         const p = press.current;
         if (!p) return;
         if ((e.buttons & 1) === 0) {
-          if (p.started) h.onPointerUp();
+          if (p.started) h.onPointerUp(true);
           else press.current = null;
           return;
         }
@@ -453,7 +459,16 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           if (from < 0 || buttons.length !== ids.length) return void (press.current = null);
           e.stopPropagation();
           p.started = true;
-          p.release = pushDragCapture(() => upRef.current());
+          const releaseCapture = pushDragCapture((ev) => upRef.current(ev.type !== "pointerup"));
+          const releaseEsc = pushEscapeHandler((ev) => {
+            ev.preventDefault();
+            upRef.current(true);
+            return true;
+          });
+          p.release = () => {
+            releaseEsc();
+            releaseCapture();
+          };
           e.currentTarget.setPointerCapture(e.pointerId);
           dismissPreview();
           setDrag({ id: p.id, from, to: from, dx, rects: buttons.map((b) => b.getBoundingClientRect()) });
@@ -468,7 +483,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
           return { ...d, dx, to };
         });
       },
-      onPointerUp: () => {
+      onPointerUp: (cancelled = false) => {
         const p = press.current;
         press.current = null;
         if (!p?.started) return;
@@ -477,7 +492,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
         window.setTimeout(() => (swallowClick.current = false), 400);
         const d = dragRef.current;
         setDrag(null);
-        if (!d || d.from === d.to) return;
+        if (cancelled || !d || d.from === d.to) return;
         const appOrder = moveId(orderedRef.current.map((a) => a.id), d.from, d.to);
         void patchSettings((x) => ({ ...x, appOrder })).catch((err) => setError(errorMessage(err)));
       },
@@ -618,6 +633,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
 
   useEffect(() => {
     if (slidAway) {
+      dismissPreview();
       clearWindowPreviewCache();
       return;
     }
@@ -668,7 +684,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
     <div className={`flex shrink-0 items-center ${vertical ? "w-full flex-col" : "h-full"}`} title={error ?? ""}>
       <div ref={stripRef} data-mag-group="apps" className={`flex items-center gap-[2px] ${vertical ? "w-full flex-col" : "h-full"}`}>
         {shown.map((app, i) => (
-          <AppButton key={app.id} app={app} vertical={vertical} onError={setError} onHoverStart={hoverStart} onHoverEnd={scheduleClose} onDismissPreview={dismissPreview} onChanged={reload} dropTarget={dropId === app.id} dropCount={drops[app.id] ?? 0} drag={handlers} dragStyle={dragStyle(i, app.id)} />
+          <AppButton key={app.id} app={app} vertical={vertical} position={edge} onError={setError} onHoverStart={hoverStart} onHoverEnd={scheduleClose} onDismissPreview={dismissPreview} onChanged={reload} dropTarget={dropId === app.id} dropCount={drops[app.id] ?? 0} drag={handlers} dragStyle={dragStyle(i, app.id)} />
         ))}
         {apps.length === 0 && <div className="whitespace-nowrap px-2 lb-muted">{t("apps.none")}</div>}
       </div>

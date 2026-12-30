@@ -44,7 +44,7 @@ import { AppIcon } from "./AppIcon";
 import { ContextMenu } from "./ContextMenu";
 import { LiquidGlassToggle } from "./LiquidGlassToggle";
 import { PanelBackdrop, type BackdropState } from "./PanelBackdrop";
-import { openSettings } from "./ui";
+import { openSettings, pushEscapeHandler } from "./ui";
 import { useI18n } from "../i18n";
 import { patchSettings, useSettings } from "../lib/hooks";
 import { canElevate, errorMessage, ipc, isExtraDock, subscribe } from "../lib/ipc";
@@ -293,7 +293,7 @@ const signalIcon = (signal: number): LucideIcon => (signal >= 75 ? Wifi : signal
 /** Inline Wi-Fi manager: visible networks, direct connect/disconnect, inline password entry for
  *  unsaved secured networks, and forget saved profiles — zero bounce to Windows Settings. */
 export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolean | null; onBack?: () => void; openPage: (uri: string) => void; radio?: RadioSwitch }) {
-  const { t, td } = useI18n();
+  const { t } = useI18n();
   const [nets, setNets] = useState<WifiNetwork[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -359,6 +359,19 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
     }
     load(true);
   }, [load, radioOn]);
+
+  useEffect(() => {
+    if (pwSsid === null && enterpriseSsid === null) return;
+    return pushEscapeHandler((e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setPwSsid(null);
+      setPassword("");
+      setPwError(null);
+      setEnterpriseSsid(null);
+      return true;
+    });
+  }, [pwSsid, enterpriseSsid]);
 
   const connect = (ssid: string, key?: string) => {
     setBusy(ssid);
@@ -521,7 +534,7 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                     <span className="block truncate text-[12px] font-medium">{n.ssid}</span>
                     <span className="flex items-center gap-1 text-[10.5px] lb-muted">
                       {n.secured && <Lock size={9} strokeWidth={2.2} className="shrink-0" />}
-                      {busy === n.ssid ? td("net.working", n.connected ? "Disconnecting…" : "Connecting…") : state}
+                      {busy === n.ssid ? (n.connected ? t("bt.disconnecting") : t("net.connecting")) : state}
                     </span>
                   </span>
                   {n.saved && (
@@ -530,8 +543,8 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                       data-testid="wifi-forget"
                       className="lb-icon-btn lb-focus h-6 w-6 shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                       style={{ borderRadius: INNER - 4, color: "var(--lb-muted)" }}
-                      aria-label={td("net.forget", "Forget network")}
-                      title={td("net.forget", "Forget network")}
+                      aria-label={t("net.forget")}
+                      title={t("net.forget")}
                       disabled={busy !== null}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -566,7 +579,7 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (password.length < 8) {
-                        setPwError(td("net.pwShort", "Password must be at least 8 characters."));
+                        setPwError(t("net.pwShort"));
                         return;
                       }
                       connect(n.ssid, password);
@@ -582,17 +595,8 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                           setPassword(e.target.value);
                           if (pwError) setPwError(null);
                         }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setPwSsid(null);
-                            setPassword("");
-                            setPwError(null);
-                          }
-                        }}
-                        placeholder={td("net.passwordPlaceholder", "Enter Wi-Fi password")}
-                        aria-label={td("net.passwordPlaceholder", "Enter Wi-Fi password")}
+                        placeholder={t("net.passwordPlaceholder")}
+                        aria-label={t("net.passwordPlaceholder")}
                         className="min-w-0 flex-1 border-none bg-transparent text-[12px] outline-none placeholder:text-[var(--lb-muted)]"
                         style={{ color: "var(--lb-text)" }}
                         disabled={busy !== null}
@@ -600,8 +604,8 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                       <button
                         type="button"
                         className="lb-icon-btn lb-focus h-6 w-6 shrink-0 lb-muted"
-                        aria-label={showPw ? td("net.hidePassword", "Hide password") : td("net.showPassword", "Show password")}
-                        title={showPw ? td("net.hidePassword", "Hide password") : td("net.showPassword", "Show password")}
+                        aria-label={showPw ? t("net.hidePassword") : t("net.showPassword")}
+                        title={showPw ? t("net.hidePassword") : t("net.showPassword")}
                         onClick={() => setShowPw((v) => !v)}
                       >
                         {showPw ? <EyeOff size={13} strokeWidth={2} /> : <Eye size={13} strokeWidth={2} />}
@@ -632,14 +636,14 @@ export function WifiView({ radioOn, onBack, openPage, radio }: { radioOn: boolea
                         style={{ background: "var(--lb-accent)", color: "#fff", opacity: busy !== null ? 0.6 : 1 }}
                         disabled={busy !== null}
                       >
-                        {busy === n.ssid ? td("net.connecting", "Connecting…") : t("net.connect")}
+                        {busy === n.ssid ? t("net.connecting") : t("net.connect")}
                       </button>
                     </div>
                   </form>
                 )}
                 {isEnterprise && (
                   <div className="mt-1 flex items-center gap-2 rounded-[10px] px-2.5 py-2 text-[11px] lb-muted" style={{ background: "rgb(0 0 0 / 0.22)" }}>
-                    <span className="min-w-0 flex-1 leading-snug">{td("net.enterpriseHint", "Enterprise (802.1X) networks require Windows sign-in.")}</span>
+                    <span className="min-w-0 flex-1 leading-snug">{t("net.enterpriseHint")}</span>
                     <button
                       type="button"
                       className="lb-focus shrink-0 cursor-pointer rounded-[7px] border-none px-2.5 py-1 text-[11px] font-semibold"
@@ -671,7 +675,7 @@ type BtPrompt = { kind: "confirmPin" | "displayPin" | "providePin"; name: string
 /** Inline Bluetooth manager: connect/disconnect paired devices, unpair, scan nearby devices, and
  *  pair with inline PIN confirmation/entry — zero automatic bounce to Windows Settings. */
 export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: boolean | null; onBack?: () => void; openPage: (uri: string) => void; radio?: RadioSwitch }) {
-  const { t, td } = useI18n();
+  const { t } = useI18n();
   const [devices, setDevices] = useState<BtDevice[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -816,6 +820,16 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
     void ipc.bluetoothPairRespond(accept, pin).catch(() => undefined);
   };
 
+  useEffect(() => {
+    if (!pairPrompt) return;
+    return pushEscapeHandler((e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      respondPrompt(false);
+      return true;
+    });
+  }, [pairPrompt]);
+
   const paired = devices?.filter((d) => d.paired) ?? [];
   const scanning = found === null && radioOn !== false;
   const nearby = radioOn === false ? [] : (found ?? []);
@@ -855,7 +869,7 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
             <>
               <div className="text-[11.5px] leading-snug lb-muted">
                 {pairPrompt.name ? `${pairPrompt.name} · ` : ""}
-                {td("bt.confirmPin", "Confirm this PIN matches the one on your device:")}
+                {t("bt.confirmPin")}
               </div>
               <div className="text-center text-[20px] font-bold tracking-[0.2em] tabular-nums">{pairPrompt.pin ?? ""}</div>
               <div className="flex justify-end gap-1.5">
@@ -870,7 +884,7 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
                   onClick={() => respondPrompt(true)}
                   autoFocus
                 >
-                  {td("bt.confirm", "Confirm")}
+                  {t("bt.confirm")}
                 </button>
               </div>
             </>
@@ -878,7 +892,7 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
             <>
               <div className="text-[11.5px] leading-snug lb-muted">
                 {pairPrompt.name ? `${pairPrompt.name} · ` : ""}
-                {td("bt.displayPin", "Type this PIN on the device, then press Enter:")}
+                {t("bt.displayPin")}
               </div>
               <div className="text-center text-[20px] font-bold tracking-[0.2em] tabular-nums">{pairPrompt.pin ?? ""}</div>
               <div className="flex justify-end">
@@ -895,19 +909,12 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
                 if (pinInput.trim()) respondPrompt(true, pinInput.trim());
               }}
             >
-              <div className="text-[11.5px] leading-snug lb-muted">{td("bt.enterPin", "Enter the PIN shown on your device:")}</div>
+              <div className="text-[11.5px] leading-snug lb-muted">{t("bt.enterPin")}</div>
               <input
                 autoFocus
                 data-testid="bt-pin-input"
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    respondPrompt(false);
-                  }
-                }}
                 placeholder="0000"
                 className="lb-focus rounded-[8px] border-none px-2.5 py-1.5 text-[12.5px] tracking-widest tabular-nums outline-none"
                 style={{ background: "rgb(255 255 255 / 0.08)", color: "var(--lb-text)" }}
@@ -943,10 +950,10 @@ export function BluetoothView({ radioOn, onBack, openPage, radio }: { radioOn: b
               const isBusy = busyId === d.id;
               const statusText = isBusy
                 ? busyAction === "unpair"
-                  ? td("bt.removing", "Removing…")
+                  ? t("bt.removing")
                   : busyAction === "disconnect"
-                    ? td("bt.disconnecting", "Disconnecting…")
-                    : td("bt.connecting", "Connecting…")
+                    ? t("bt.disconnecting")
+                    : t("bt.connecting")
                 : d.connected
                   ? t("sysmenu.connected")
                   : t("bt.paired");
@@ -1140,31 +1147,44 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
     { kind: "shutdown", icon: Power },
   ];
 
-  // Layered Escape (bubble phase so inline Wi-Fi password & Bluetooth PIN inputs handle Escape first).
+  // Layered LIFO Escape: always peels off only the topmost open sub-layer instead of closing Start Menu.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+    if (!cellMenu && !confirm && !powerMenu && view === "main" && !query) return;
+    return pushEscapeHandler((e) => {
       if (cellMenu) {
         e.preventDefault();
         e.stopPropagation();
         setCellMenu(null);
-      } else if (confirm) {
+        return true;
+      }
+      if (confirm) {
         e.preventDefault();
         e.stopPropagation();
         setConfirm(null);
-      } else if (powerMenu) {
+        return true;
+      }
+      if (powerMenu) {
         e.preventDefault();
         e.stopPropagation();
         setPowerMenu(false);
-      } else if (view !== "main") {
+        return true;
+      }
+      if (view !== "main") {
         e.preventDefault();
         e.stopPropagation();
         setView("main");
+        return true;
       }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [cellMenu, confirm, powerMenu, view]);
+      if (query) {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuery("");
+        setResults([]);
+        return true;
+      }
+      return false;
+    });
+  }, [cellMenu, confirm, powerMenu, view, query]);
 
   if (view === "wifi") return <WifiView radioOn={wifi} onBack={() => setView("main")} openPage={settingsPage} radio={{ on: wifi, busy: busy === "wifi", onToggle: () => void toggle("wifi") }} />;
   if (view === "bluetooth") return <BluetoothView radioOn={bluetooth} onBack={() => setView("main")} openPage={settingsPage} radio={{ on: bluetooth, busy: busy === "bluetooth", onToggle: () => void toggle("bluetooth") }} />;
@@ -1252,8 +1272,10 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
           style={{ color: "var(--lb-text)" }}
           onChange={(e) => {
             const v = e.target.value;
+            const prevTrim = query.trim().toLowerCase();
+            const nextTrim = v.trim().toLowerCase();
             setQuery(v);
-            if (!v.trim()) setResults([]);
+            if (!nextTrim || (prevTrim && !nextTrim.startsWith(prevTrim))) setResults([]);
             setSelected(0);
           }}
           onKeyDown={(e) => {
@@ -1401,11 +1423,12 @@ export function SystemMenuBody({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** Real glass under the Start menu (glass themes). */
+/** Real glass under the Start menu (glass themes; main dock only). */
 export function MenuGlass() {
   const ref = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<BackdropState>("pending");
   useEffect(() => {
+    if (isExtraDock) return;
     const card = ref.current?.parentElement;
     if (!card) return;
     let timer = 0;
@@ -1413,7 +1436,7 @@ export function MenuGlass() {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const r = card.getBoundingClientRect();
-        if (!isExtraDock) void ipc.setMenuBackdrop([r.left, r.top, r.width, r.height]).catch(() => undefined);
+        void ipc.setMenuBackdrop([r.left, r.top, r.width, r.height]).catch(() => undefined);
       }, 180);
     };
     const observer = new ResizeObserver(send);
@@ -1425,6 +1448,7 @@ export function MenuGlass() {
       void ipc.setMenuBackdrop(null).catch(() => undefined);
     };
   }, []);
+  if (isExtraDock) return null;
   return (
     <div ref={ref} aria-hidden data-state={state} className="lb-menu-glass lb-glass-rim pointer-events-none overflow-hidden" style={{ position: "absolute", inset: 0, borderRadius: RADIUS }}>
       <PanelBackdrop onState={setState} />

@@ -3,7 +3,7 @@
 import { Component, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Settings2 } from "lucide-react";
-import { useHitRegion } from "../lib/hitRegions";
+import { scheduleHitFlush, useHitRegion } from "../lib/hitRegions";
 import { ipc } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { usePreview } from "../lib/hooks";
@@ -11,6 +11,30 @@ import { useHub } from "../engine/DataHub";
 import { clamp } from "../lib/format";
 import { noteAction } from "../lib/reportErrors";
 import type { ProviderId, Span } from "../types/lucent";
+
+type EscapeHandler = (e: KeyboardEvent) => boolean | void;
+const escapeStack: EscapeHandler[] = [];
+let escapeBound = false;
+
+function dispatchEscape(e: KeyboardEvent): void {
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+  for (let i = escapeStack.length - 1; i >= 0; i--) {
+    if (escapeStack[i](e) === true || e.defaultPrevented) return;
+  }
+}
+
+/** Register an Escape handler on a shared LIFO stack so Escape always dismisses only the topmost layer. */
+export function pushEscapeHandler(handler: EscapeHandler): () => void {
+  if (!escapeBound && typeof document !== "undefined") {
+    escapeBound = true;
+    document.addEventListener("keydown", dispatchEscape);
+  }
+  escapeStack.push(handler);
+  return () => {
+    const idx = escapeStack.lastIndexOf(handler);
+    if (idx >= 0) escapeStack.splice(idx, 1);
+  };
+}
 
 export function spanCss(span: Span): CSSProperties {
   const units = span === "1x1" ? 1 : span === "2x1" ? 2 : span === "3x1" ? 3 : 0;
@@ -414,6 +438,10 @@ export function Popover(props: {
   }, [open, anchor, desiredWidth, position, mounted, hidden]);
 
   useEffect(() => {
+    if (open && mounted && style) scheduleHitFlush();
+  }, [open, mounted, style]);
+
+  useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
@@ -421,18 +449,17 @@ export function Popover(props: {
       if (ref.current?.contains(target) || (!dismissOnAnchorClick && anchor.current?.contains(target)) || (target as Element).closest?.('[role="menu"]')) return;
       onClose("outside");
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+    const offEsc = pushEscapeHandler((e) => {
       e.preventDefault();
       onClose("escape");
-    };
+      return true;
+    });
     const onBlur = () => onClose("blur");
     document.addEventListener("pointerdown", onDown, true);
-    document.addEventListener("keydown", onKey);
     window.addEventListener("blur", onBlur);
     return () => {
       document.removeEventListener("pointerdown", onDown, true);
-      document.removeEventListener("keydown", onKey);
+      offEsc();
       window.removeEventListener("blur", onBlur);
     };
   }, [open, onClose, anchor, dismissOnAnchorClick]);

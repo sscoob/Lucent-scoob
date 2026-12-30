@@ -49,6 +49,8 @@ static NON_DDC: Lazy<Mutex<std::collections::HashMap<String, std::time::Instant>
     Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 /// A monitor that stopped answering is still listed (last value) for this long.
 const KNOWN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Short negative cache for monitors that missed an initial probe (e.g. waking from sleep or OSD open).
+const NON_DDC_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Clear cached DDC/CI ranges and negative probes after `WM_DISPLAYCHANGE`.
 pub fn clear_cache() {
@@ -154,7 +156,7 @@ fn ddc_read(m: &PHYSICAL_MONITOR) -> Option<(u32, u32, u32)> {
 
 fn ddc_displays() -> Vec<Display> {
     KNOWN.lock().retain(|_, (_, _, _, at)| at.elapsed() < KNOWN_TTL);
-    NON_DDC.lock().retain(|_, at| at.elapsed() < KNOWN_TTL);
+    NON_DDC.lock().retain(|_, at| at.elapsed() < NON_DDC_TTL);
     let mut out = Vec::new();
     for (n, p) in physical_monitors().iter().enumerate() {
         for (i, m) in p.monitors.iter().enumerate() {

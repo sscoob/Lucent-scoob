@@ -316,7 +316,7 @@ function SystemMonitorPanel({ history, open }: { history: TelemetrySample[]; ope
         {last.gpuPercent !== null && (
           <MonitorBlock icon={Gpu} color="var(--lb-green)" title={details?.gpuName ?? t("metric.gpu")} value={formatPercent(last.gpuPercent)}>
             <Sparkline values={series((s) => s.gpuPercent)} width={CHART_W} height={34} color="var(--lb-green)" max={100} />
-            {last.vramUsedGb !== null && last.vramTotalGb !== null && (
+            {last.vramUsedGb !== null && last.vramTotalGb !== null && last.vramTotalGb > 0 && (
               <div className="mt-1.5">
                 <ProgressBar value={(last.vramUsedGb / last.vramTotalGb) * 100} color="var(--lb-green)" height={4} />
                 <div className="mt-1 text-[10.5px] tabular-nums lb-faint">{t("monitor.vram", { used: formatGb(last.vramUsedGb), total: formatGb(last.vramTotalGb) })}</div>

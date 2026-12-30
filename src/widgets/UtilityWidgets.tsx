@@ -182,7 +182,7 @@ export function TodosWidget({ span, instance, preview }: WidgetProps) {
   useEffect(() => {
     if (preview) return;
     ipc.listTodos(list).then(setTodos).catch((e) => setError(errorMessage(e)));
-  }, [list, preview]);
+  }, [list, preview, open]);
 
   const run = (p: Promise<Todo[]>) =>
     p
@@ -304,10 +304,18 @@ export function QuickNotesWidget({ span, instance, preview }: WidgetProps) {
   // A save that lands after a newer keystroke must not read « saved ».
   const edits = useRef(0);
 
+  const textRef = useRef(text);
+  textRef.current = text;
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+
   useEffect(() => {
     if (preview) return;
-    ipc.getNote(id).then(setText).catch(() => undefined);
-  }, [id, preview]);
+    if (open && !savedRef.current) return;
+    ipc.getNote(id).then((loaded) => {
+      if (savedRef.current) setText(loaded);
+    }).catch(() => undefined);
+  }, [id, preview, open]);
 
   const flush = useCallback(
     (value: string) => {
@@ -321,6 +329,14 @@ export function QuickNotesWidget({ span, instance, preview }: WidgetProps) {
     },
     [id],
   );
+
+  useEffect(() => () => {
+    if (timer.current) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+      if (!savedRef.current) void ipc.saveNote(id, textRef.current).catch(() => undefined);
+    }
+  }, [id]);
 
   const onChange = (value: string) => {
     edits.current += 1;
@@ -482,12 +498,14 @@ export function ClockWidget({ span, instance, preview }: WidgetProps) {
   useEffect(() => {
     if (timer?.kind !== "countdown" || nowMs < timer.endsAt || preview) return;
     setTimer(null);
-    void ipc.pushToast({
-      id: `clock-timer-${Date.now()}`,
-      kind: "system",
-      title: t("clock.timerDone", { minutes: timer.minutes }),
-      subtitle: formatTime(new Date(nowMs)),
-    });
+    if (!isExtraDock) {
+      void ipc.pushToast({
+        id: `clock-timer-${Date.now()}`,
+        kind: "system",
+        title: t("clock.timerDone", { minutes: timer.minutes }),
+        subtitle: formatTime(new Date(nowMs)),
+      });
+    }
   }, [nowMs, timer, setTimer, preview, t]);
 
   return (

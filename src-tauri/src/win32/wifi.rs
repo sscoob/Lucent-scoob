@@ -19,11 +19,11 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_NOTIFICATION_DATA, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
     WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanReasonCodeToString, WlanRegisterNotification, WlanScan,
-    WlanSetProfile, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile, wlan_interface_state_connected,
-    wlan_interface_state_not_ready, wlan_notification_acm_connection_complete,
+    WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfile, WlanOpenHandle, WlanReasonCodeToString,
+    WlanRegisterNotification, WlanScan, WlanSetProfile, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
+    wlan_interface_state_connected, wlan_interface_state_not_ready, wlan_notification_acm_connection_complete,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 use super::{from_wide, wide};
 
@@ -120,9 +120,16 @@ fn ssid_of(n: &WLAN_AVAILABLE_NETWORK) -> String {
     String::from_utf8_lossy(ssid_bytes(n)).into_owned()
 }
 
-fn security_kind(secured: bool, auth: DOT11_AUTH_ALGORITHM) -> &'static str {
-    if !secured || auth == DOT11_AUTH_ALGO_80211_OPEN || auth == DOT11_AUTH_ALGO_OWE {
+fn is_wep(cipher: DOT11_CIPHER_ALGORITHM) -> bool {
+    cipher == DOT11_CIPHER_ALGO_WEP || cipher == DOT11_CIPHER_ALGO_WEP40 || cipher == DOT11_CIPHER_ALGO_WEP104
+}
+
+fn security_kind(secured: bool, auth: DOT11_AUTH_ALGORITHM, cipher: DOT11_CIPHER_ALGORITHM) -> &'static str {
+    if !secured || auth == DOT11_AUTH_ALGO_OWE {
         return "open";
+    }
+    if auth == DOT11_AUTH_ALGO_80211_OPEN {
+        return if is_wep(cipher) { "psk" } else { "open" };
     }
     if auth == DOT11_AUTH_ALGO_RSNA
         || auth == DOT11_AUTH_ALGO_WPA
@@ -178,7 +185,7 @@ pub fn list(rescan: bool) -> Result<Vec<WifiNetwork>, String> {
         .iter()
         .map(|n| {
             let secured = n.bSecurityEnabled.as_bool();
-            let security = security_kind(secured, n.dot11DefaultAuthAlgorithm);
+            let security = security_kind(secured, n.dot11DefaultAuthAlgorithm, n.dot11DefaultCipherAlgorithm);
             WifiNetwork {
                 ssid: ssid_of(n),
                 signal: n.wlanSignalQuality.min(100),
@@ -214,12 +221,15 @@ pub fn build_profile_xml(
     cipher: DOT11_CIPHER_ALGORITHM,
     password: Option<&str>,
 ) -> Result<String, String> {
-    let kind = security_kind(password.is_some() || auth != DOT11_AUTH_ALGO_80211_OPEN, auth);
+    let wep = is_wep(cipher);
+    let kind = security_kind(password.is_some() || auth != DOT11_AUTH_ALGO_80211_OPEN || wep, auth, cipher);
     if kind == "enterprise" {
         return Err("enterprise".into());
     }
     let (auth_str, needs_key, wpa3_transition) = if auth == DOT11_AUTH_ALGO_OWE {
         ("OWE", false, false)
+    } else if auth == DOT11_AUTH_ALGO_80211_OPEN && wep {
+        ("open", true, false)
     } else if auth == DOT11_AUTH_ALGO_80211_OPEN && password.is_none() {
         ("open", false, false)
     } else if auth == DOT11_AUTH_ALGO_WPA3_SAE {
@@ -236,7 +246,7 @@ pub fn build_profile_xml(
         "TKIP"
     } else if cipher == DOT11_CIPHER_ALGO_GCMP_256 {
         "GCMP256"
-    } else if cipher == DOT11_CIPHER_ALGO_WEP || cipher == DOT11_CIPHER_ALGO_WEP40 || cipher == DOT11_CIPHER_ALGO_WEP104 {
+    } else if wep {
         "WEP"
     } else if cipher == DOT11_CIPHER_ALGO_NONE {
         "none"
@@ -247,6 +257,11 @@ pub fn build_profile_xml(
 
     let escaped_ssid = xml_escape(ssid);
     let hex_ssid = hex_encode(raw_ssid);
+    let ssid_name_tag = if std::str::from_utf8(raw_ssid).is_ok() {
+        format!("<name>{escaped_ssid}</name>")
+    } else {
+        String::new()
+    };
     let mode = if needs_key { "auto" } else { "manual" };
     let transition_tag = if wpa3_transition {
         "<transitionMode xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v4\">true</transitionMode>"
@@ -271,7 +286,7 @@ pub fn build_profile_xml(
         "<?xml version=\"1.0\"?>\
          <WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\
            <name>{escaped_ssid}</name>\
-           <SSIDConfig><SSID><hex>{hex_ssid}</hex><name>{escaped_ssid}</name></SSID></SSIDConfig>\
+           <SSIDConfig><SSID><hex>{hex_ssid}</hex>{ssid_name_tag}</SSID></SSIDConfig>\
            <connectionType>ESS</connectionType>\
            <connectionMode>{mode}</connectionMode>\
            <MSM><security>\
@@ -367,16 +382,37 @@ fn reason_message(code: u32, with_password: bool) -> String {
     }
 }
 
+fn read_saved_profile_xml(wlan: &Wlan, name: &str) -> Option<String> {
+    let name_w = wide(name);
+    let mut xml_ptr = PWSTR::null();
+    let code = unsafe { WlanGetProfile(wlan.handle, &wlan.interface, PCWSTR(name_w.as_ptr()), None, &mut xml_ptr, None, None) };
+    if code != 0 || xml_ptr.is_null() {
+        return None;
+    }
+    let xml = unsafe { xml_ptr.to_string().ok() };
+    unsafe { WlanFreeMemory(xml_ptr.0 as *const _) };
+    xml
+}
+
 /// Connect to `ssid`:
 /// - Saved profile (no password needed), OR
 /// - Open / OWE Enhanced Open network via temporary profile, OR
 /// - Unsaved WPA/WPA2/WPA3-PSK network with inline `password` (`WlanSetProfile` + `WlanConnect`),
-///   waiting for Windows ACM completion and deleting a newly created profile on wrong password.
+///   waiting for Windows ACM completion and restoring or deleting the profile on wrong password.
 pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     let wlan = Wlan::open()?;
     let all = wlan.networks()?;
     let matching: Vec<&WLAN_AVAILABLE_NETWORK> = all.iter().filter(|n| ssid_of(n) == ssid).collect();
-    let first = *matching.first().ok_or("this network is out of range")?;
+    // Pick the strongest/highest-security/connected/saved entry consistently with `merge()`.
+    let first = *matching
+        .iter()
+        .max_by_key(|n| {
+            let connected = n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0;
+            let saved = n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0;
+            let sec = security_rank(security_kind(n.bSecurityEnabled.as_bool(), n.dot11DefaultAuthAlgorithm, n.dot11DefaultCipherAlgorithm));
+            (connected, saved, sec, n.wlanSignalQuality)
+        })
+        .ok_or("this network is out of range")?;
     let existing_profile = matching
         .iter()
         .find(|n| n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0)
@@ -384,22 +420,28 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
         .filter(|s| !s.is_empty());
 
     let mut created_profile: Option<String> = None;
+    let mut backup_xml: Option<String> = None;
     let (mode, profile_or_xml) = if let Some(pw) = password.filter(|p| !p.is_empty()) {
         let xml = build_profile_xml(ssid, ssid_bytes(first), first.dot11DefaultAuthAlgorithm, first.dot11DefaultCipherAlgorithm, Some(pw))?;
+        backup_xml = read_saved_profile_xml(&wlan, ssid);
         let xml_w = wide(&xml);
         let mut reason = 0u32;
         let code = unsafe { WlanSetProfile(wlan.handle, &wlan.interface, 0, PCWSTR(xml_w.as_ptr()), None, true, None, &mut reason) };
         if code != 0 {
-            return Err(reason_message(reason, true));
+            return Err(if reason != 0 {
+                reason_message(reason, true)
+            } else {
+                format!("Could not save Wi-Fi profile ({code})")
+            });
         }
-        if existing_profile.is_none() {
+        if backup_xml.is_none() {
             created_profile = Some(ssid.to_string());
         }
         (wlan_connection_mode_profile, ssid.to_string())
     } else if let Some(name) = existing_profile {
         (wlan_connection_mode_profile, name)
     } else {
-        let kind = security_kind(first.bSecurityEnabled.as_bool(), first.dot11DefaultAuthAlgorithm);
+        let kind = security_kind(first.bSecurityEnabled.as_bool(), first.dot11DefaultAuthAlgorithm, first.dot11DefaultCipherAlgorithm);
         if kind == "enterprise" {
             return Err("enterprise".into());
         }
@@ -485,7 +527,13 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     drop(waiter);
 
     if outcome.is_err() {
-        if let Some(profile_name) = created_profile {
+        if let Some(prev_xml) = backup_xml {
+            let xml_w = wide(&prev_xml);
+            let mut reason = 0u32;
+            unsafe {
+                let _ = WlanSetProfile(wlan.handle, &wlan.interface, 0, PCWSTR(xml_w.as_ptr()), None, true, None, &mut reason);
+            }
+        } else if let Some(profile_name) = created_profile {
             let name_w = wide(&profile_name);
             unsafe {
                 let _ = WlanDeleteProfile(wlan.handle, &wlan.interface, PCWSTR(name_w.as_ptr()), None);
@@ -501,22 +549,37 @@ pub fn disconnect() -> Result<(), String> {
     if code == 0 { Ok(()) } else { Err(format!("disconnect failed ({code})")) }
 }
 
-/// Remove a saved Windows Wi-Fi profile by SSID (or matching available profile name).
+/// Remove every saved Windows Wi-Fi profile matching `ssid` (handles duplicate profiles like `"Home 2"`).
 pub fn forget(ssid: &str) -> Result<(), String> {
     let wlan = Wlan::open()?;
-    let profile_name = wlan
+    let mut names: Vec<String> = wlan
         .networks()
         .ok()
-        .and_then(|list| {
+        .map(|list| {
             list.into_iter()
-                .find(|n| ssid_of(n) == ssid && n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0)
+                .filter(|n| ssid_of(n) == ssid && n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0)
                 .map(|n| from_wide(&n.strProfileName))
                 .filter(|s| !s.is_empty())
+                .collect()
         })
-        .unwrap_or_else(|| ssid.to_string());
-    let name_w = wide(&profile_name);
-    let code = unsafe { WlanDeleteProfile(wlan.handle, &wlan.interface, PCWSTR(name_w.as_ptr()), None) };
-    if code == 0 { Ok(()) } else { Err(format!("forget failed ({code})")) }
+        .unwrap_or_default();
+    if names.is_empty() {
+        names.push(ssid.to_string());
+    }
+    names.sort();
+    names.dedup();
+    let mut deleted = false;
+    let mut last_err = 0u32;
+    for profile_name in names {
+        let name_w = wide(&profile_name);
+        let code = unsafe { WlanDeleteProfile(wlan.handle, &wlan.interface, PCWSTR(name_w.as_ptr()), None) };
+        if code == 0 {
+            deleted = true;
+        } else {
+            last_err = code;
+        }
+    }
+    if deleted { Ok(()) } else { Err(format!("forget failed ({last_err})")) }
 }
 
 #[cfg(test)]
@@ -565,5 +628,16 @@ mod tests {
 
         assert!(build_profile_xml("Home", b"Home", DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP, Some("short")).is_err());
         assert_eq!(build_profile_xml("Corp", b"Corp", DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP, Some("longpassphrase")).unwrap_err(), "enterprise");
+
+        // WEP Open-System must require a key and emit <authentication>open</authentication><encryption>WEP</encryption>.
+        assert_eq!(security_kind(true, DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_WEP), "psk");
+        let wep = build_profile_xml("OldRouter", b"OldRouter", DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_WEP, Some("12345")).unwrap();
+        assert!(wep.contains("<authentication>open</authentication>"));
+        assert!(wep.contains("<encryption>WEP</encryption>"));
+        assert!(wep.contains("<keyType>networkKey</keyType>"));
+
+        // Non-UTF-8 SSIDs omit <name> inside <SSID> so Windows schema validation succeeds via <hex>.
+        let non_utf8 = build_profile_xml("Caf\u{FFFD}", b"Caf\xE9", DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP, Some("longpassphrase")).unwrap();
+        assert!(non_utf8.contains("<SSID><hex>436166E9</hex></SSID>"));
     }
 }

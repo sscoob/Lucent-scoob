@@ -17,7 +17,9 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ValueValuePropertyId,
+    UIA_EditControlTypeId, UIA_ListControlTypeId, UIA_MenuBarControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TitleBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
@@ -29,8 +31,9 @@ use crate::lru::LruCache;
 use crate::storage::db::{Db, ScreenTimeApp, ScreenTimeDay};
 
 const IDLE_CUTOFF_MS: u32 = 5 * 60 * 1000;
-/// Single tick gaps beyond 5 s indicate sleep/hibernate or system stall: never credit them.
-const MAX_TICK_GAP_MS: u64 = 5_000;
+/// Single tick gaps beyond 7 s indicate sleep/hibernate or system stall: never credit them.
+/// Allows 5 s idle-sleep ticks plus normal OS timer slack so the first wake tick is never dropped.
+const MAX_TICK_GAP_MS: u64 = 7_000;
 /// Batched disk write cadence: 4x fewer SQLite WAL transactions than 15 s; UI queries merge
 /// `PENDING` in memory without forcing WAL writes, and `flush_now()` runs on shutdown.
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
@@ -88,6 +91,7 @@ pub fn merge_pending(day: &str, out: &mut ScreenTimeDay) {
         *added_apps.entry((app.clone(), dom)).or_insert(0) += secs;
     }
     if added_apps.is_empty() {
+        out.top_apps.truncate(8);
         return;
     }
     for existing in &mut out.top_apps {
@@ -125,16 +129,16 @@ pub fn domain_from_url(raw: &str) -> Option<String> {
     }
 }
 
-/// Shallow bounded walk of browser chrome (max depth 6, max 120 nodes, never descending into
-/// `UIA_DocumentControlTypeId` web page DOMs!) to read the address bar URL without triggering
-/// 15–60 ms full-DOM Chromium accessibility tree crawls.
+/// Shallow bounded walk of browser chrome (max depth 10, max 160 nodes, skipping tabs, menus,
+/// lists, trees, and `UIA_DocumentControlTypeId` web page DOMs) to reach the address bar reliably
+/// even when the user has dozens of open tabs.
 fn find_address_bar_shallow(
     walker: &IUIAutomationTreeWalker,
     node: &IUIAutomationElement,
     depth: u8,
     budget: &mut u16,
 ) -> Option<String> {
-    if depth > 6 || *budget == 0 {
+    if depth > 10 || *budget == 0 {
         return None;
     }
     let mut child = unsafe { walker.GetFirstChildElement(node) }.ok();
@@ -152,7 +156,20 @@ fn find_address_bar_shallow(
                     }
                 }
             }
-        } else if ctrl != Some(UIA_DocumentControlTypeId) {
+        } else if !ctrl.is_some_and(|c| {
+            [
+                UIA_DocumentControlTypeId,
+                UIA_TabControlTypeId,
+                UIA_TabItemControlTypeId,
+                UIA_MenuBarControlTypeId,
+                UIA_TitleBarControlTypeId,
+                UIA_TreeControlTypeId,
+                UIA_ListControlTypeId,
+                UIA_ScrollBarControlTypeId,
+                UIA_StatusBarControlTypeId,
+            ]
+            .contains(&c)
+        }) {
             if let Some(found) = find_address_bar_shallow(walker, &el, depth + 1, budget) {
                 return Some(found);
             }
@@ -164,7 +181,7 @@ fn find_address_bar_shallow(
 
 fn browser_url(automation: &IUIAutomation, walker: &IUIAutomationTreeWalker, hwnd: HWND) -> Option<String> {
     let root = unsafe { automation.ElementFromHandle(hwnd) }.ok()?;
-    let mut budget: u16 = 120;
+    let mut budget: u16 = 160;
     find_address_bar_shallow(walker, &root, 0, &mut budget)
 }
 
@@ -254,15 +271,16 @@ pub fn start(app: AppHandle) {
             let _com = crate::win32::ComApartment::mta();
             let mut automation: Option<(IUIAutomation, IUIAutomationTreeWalker)> = None;
             let mut automation_tried = false;
-            let mut domain_cache: LruCache<Option<String>> = LruCache::new(256);
+            let mut domain_cache: LruCache<String> = LruCache::new(256);
             let mut miss_until: HashMap<isize, Instant> = HashMap::new();
             // Cache (raw_hwnd, raw_pid) -> (resolved_pid, label, lower) so steady focus avoids OpenProcess every 1s.
             let mut last_fg: Option<(isize, u32, u32, String, String)> = None;
             let mut last_day: (i32, u32, String) = (0, 0, String::new());
-            let mut last_uia = Instant::now() - UIA_COOLDOWN;
+            let mut last_uia: Option<Instant> = None;
             let mut last_flush = Instant::now();
-            // Defer first startup prune by 5 min (not 1 s after boot).
-            let mut last_prune = Instant::now() - Duration::from_secs(3300);
+            // Defer first startup prune by 5 min without subtracting from Instant::now() (which panics on cold boot).
+            let started_at = Instant::now();
+            let mut last_prune: Option<Instant> = None;
             let mut last_tick = Instant::now();
             let mut carry_ms: u64 = 0;
             let own_pid = std::process::id();
@@ -290,7 +308,13 @@ pub fn start(app: AppHandle) {
                             process_image_path(pid).map(|exe| {
                                 let label = app_label(&exe);
                                 let lower = label.to_ascii_lowercase();
-                                last_fg = Some((raw, raw_pid, pid, label.clone(), lower.clone()));
+                                // Never pin ApplicationFrameHost in the cache: UWP apps attach their
+                                // real child CoreWindow slightly after focus lands.
+                                if lower != "applicationframehost" {
+                                    last_fg = Some((raw, raw_pid, pid, label.clone(), lower.clone()));
+                                } else {
+                                    last_fg = None;
+                                }
                                 (pid, label, lower)
                             })
                         }
@@ -324,25 +348,22 @@ pub fn start(app: AppHandle) {
                                         let title = window_title(fg);
                                         let norm = normalize_browser_title(&title);
                                         let key = format!("{raw}:{norm}");
-                                        if let Some(cached) = domain_cache.get(&key) {
-                                            if let Some(d) = cached {
-                                                domain = d;
-                                            }
+                                        if let Some(d) = domain_cache.get(&key) {
+                                            domain = d;
                                         } else {
                                             let miss_ok = miss_until.get(&raw).is_none_or(|until| now_mono >= *until);
-                                            if miss_ok && last_uia.elapsed() >= UIA_COOLDOWN {
-                                                last_uia = Instant::now();
-                                                let found = browser_url(automation, walker, fg).and_then(|u| domain_from_url(&u));
-                                                if let Some(d) = &found {
+                                            if miss_ok && last_uia.is_none_or(|t| t.elapsed() >= UIA_COOLDOWN) {
+                                                last_uia = Some(Instant::now());
+                                                if let Some(d) = browser_url(automation, walker, fg).and_then(|u| domain_from_url(&u)) {
                                                     domain = d.clone();
                                                     miss_until.remove(&raw);
+                                                    domain_cache.insert(key, d);
                                                 } else {
                                                     if miss_until.len() >= 32 {
                                                         miss_until.retain(|_, until| now_mono < *until);
                                                     }
                                                     miss_until.insert(raw, Instant::now() + UIA_MISS_COOLDOWN);
                                                 }
-                                                domain_cache.insert(key, found);
                                             }
                                         }
                                     }
@@ -364,9 +385,13 @@ pub fn start(app: AppHandle) {
                     flush_now(&app.state::<AppState>().db);
                     last_flush = Instant::now();
                 }
-                if last_prune.elapsed() >= Duration::from_secs(3600) {
+                let prune_due = match last_prune {
+                    None => started_at.elapsed() >= Duration::from_secs(300),
+                    Some(t) => t.elapsed() >= Duration::from_secs(3600),
+                };
+                if prune_due {
                     let _ = app.state::<AppState>().db.prune_screen_time(60);
-                    last_prune = Instant::now();
+                    last_prune = Some(Instant::now());
                 }
             }
         })

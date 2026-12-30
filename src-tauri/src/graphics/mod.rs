@@ -35,6 +35,15 @@ impl FrameBuffer {
     pub fn empty() -> FrameBuffer {
         FrameBuffer { seq: 0, width: 0, height: 0, inner: [0; 4], bgra: Arc::new(Vec::new()), lum: 0.0, rel_lum: 0.0 }
     }
+    pub fn is_valid(&self) -> bool {
+        self.seq != 0
+            && self.width > 0
+            && self.height > 0
+            && (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                == Some(self.bgra.len())
+    }
 }
 
 pub fn start(app: AppHandle) {
@@ -58,9 +67,10 @@ pub fn set_rect(rect: RECT) {
     dxgi_capture::set_rect(rect);
 }
 
-/// Track the Settings window (excluded from capture, captured behind); `None` once it is destroyed.
-pub fn set_panel(hwnd: isize, rect: Option<RECT>) {
-    dxgi_capture::set_panel(hwnd, rect);
+/// Track the panel window (`owner` = `"settings"` or `"dock"`, excluded from capture, captured behind);
+/// `None` once it is closed/destroyed.
+pub fn set_panel(owner: &str, hwnd: isize, rect: Option<RECT>) {
+    dxgi_capture::set_panel(owner, hwnd, rect);
 }
 
 /// Pause while the dock is hidden behind a fullscreen app.
@@ -78,9 +88,10 @@ pub fn status() -> String {
 
 /// Build the `glass://capture` response: raw BGRA bytes + X-Width / X-Height / X-Inner headers.
 /// The body is the only per-response allocation (the scheme handler must own what it returns).
-/// `panel`: the Settings window's frame: half resolution, RGBA, `X-Inner` = the captured area inside
-/// the window (half-resolution px), `X-Lum` = its mean relative luminance. `dock`: an extra dock's label.
-pub fn capture_response(panel: bool, dock: Option<&str>) -> Response<Vec<u8>> {
+/// `panel`: the Settings/Start-menu panel frame: half resolution, RGBA, `X-Inner` = captured area inside
+/// the window (half-resolution px), `X-Lum` = mean relative luminance. `dock`: an extra dock's label.
+/// `owner`: expected panel owner (`"settings"` or `"dock"`), preventing cross-window frame leaks.
+pub fn capture_response(panel: bool, dock: Option<&str>, owner: Option<&str>) -> Response<Vec<u8>> {
     let builder = || {
         Response::builder()
             .header("Access-Control-Allow-Origin", "*")
@@ -91,7 +102,7 @@ pub fn capture_response(panel: bool, dock: Option<&str>) -> Response<Vec<u8>> {
         (frame.width, frame.height, frame.inner, frame.seq, frame.lum, frame.rel_lum, Arc::clone(&frame.bgra))
     };
     let frame = if panel {
-        dxgi_capture::with_panel(snapshot)
+        dxgi_capture::with_panel(owner, snapshot)
     } else if let Some(label) = dock {
         dxgi_capture::with_extra(label, snapshot)
     } else {

@@ -140,7 +140,7 @@ export function ShelfWidget({ span, preview }: WidgetProps) {
 
   useEffect(() => {
     if (!preview) void ipc.shelfList().then(setItems).catch(() => undefined);
-  }, [preview]);
+  }, [preview, open]);
 
   // Files dragged from Explorer onto the tile join the shelf (positions are physical px).
   useEffect(() => {

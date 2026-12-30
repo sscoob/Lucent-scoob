@@ -473,13 +473,26 @@ fn remember_name(exe: &str, name: &str) {
 fn live_entries(procs: &[(u32, String)]) -> Vec<Entry> {
     let running: HashSet<&str> = procs.iter().map(|(_, p)| p.as_str()).collect();
     let mut seen = HashSet::new();
-    read_entries(&running)
+    let mut out: Vec<Entry> = read_entries(&running)
         .into_iter()
         .filter(|e| {
             let lower = e.exe.to_ascii_lowercase();
             running.contains(lower.as_str()) && !is_shell_owned(&lower) && seen.insert(lower)
         })
-        .collect()
+        .collect();
+    // Merge newly launched apps tracked live by `tray_host` (even before Windows flushes IconStreams/NotifyIconSettings).
+    for exe_lower in tray_host::live_exes() {
+        if running.contains(exe_lower.as_str()) && !is_shell_owned(&exe_lower) && seen.insert(exe_lower.clone()) {
+            out.push(Entry {
+                id: format!("live:{exe_lower}"),
+                exe: exe_lower,
+                tooltip: String::new(),
+                promoted: false,
+                snapshot: None,
+            });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -516,7 +529,7 @@ pub fn list() -> Vec<TrayIcon> {
 
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
-        if ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+        if !tray_host::has_live(&lower) && ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
             continue;
         }
         let name = seen
@@ -548,7 +561,7 @@ fn reconcile(entries: &[Entry], names: &[String], complete: bool) {
                 ABSENT.lock().clear(&lower);
                 remember_name(&e.exe, name);
             }
-            _ if complete => ABSENT.lock().mark(&lower, now),
+            _ if complete && !tray_host::has_live(&lower) => ABSENT.lock().mark(&lower, now),
             _ => {}
         }
     }

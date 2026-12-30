@@ -26,4 +26,10 @@ console.log("smartSearch ok");
 // A word in two groups counts for both.
 assert.ok(searchScore("clé", ["Éjecter USB"]) > 0);
 assert.ok(searchScore("clé", ["Clé API"]) > 0);
-console.log("smartSearch shared words ok");
+
+// Non-Latin scripts (Arabic, Cyrillic, Japanese, Chinese) must match localized UI labels.
+assert.ok(searchScore("الشبكة", ["إعدادات الشبكة والإنترنت"]) > 0);
+assert.ok(searchScore("звук", ["Громкость и звук"]) > 0);
+assert.ok(searchScore("自動", ["ドックを自動的に隠す"]) > 0);
+assert.ok(searchScore("外观", ["外观与主题设置"]) > 0);
+console.log("smartSearch shared & unicode words ok");

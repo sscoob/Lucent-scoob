@@ -773,12 +773,20 @@ fn next_vblank(lead: Duration) -> Option<Instant> {
     if freq <= 0 || period <= 0 {
         return None;
     }
-    let ready = now + (lead.as_nanos() as i128 * freq as i128 / 1_000_000_000) as i64;
+    let ready = now.checked_add((lead.as_nanos() as i128 * freq as i128 / 1_000_000_000) as i64)?;
     let mut vblank = info.qpcVBlank as i64;
-    while vblank <= ready {
-        vblank += period;
+    if vblank <= 0 {
+        return None;
     }
-    Some(Instant::now() + Duration::from_nanos(((vblank - now) as i128 * 1_000_000_000 / freq as i128) as u64))
+    if vblank <= ready {
+        let steps = (ready - vblank) / period + 1;
+        vblank = vblank.checked_add(steps.checked_mul(period)?)?;
+    }
+    let delta = vblank.checked_sub(now)?;
+    if delta < 0 {
+        return None;
+    }
+    Some(Instant::now() + Duration::from_nanos((delta as i128 * 1_000_000_000 / freq as i128) as u64))
 }
 
 impl Drop for Overlay {
@@ -903,7 +911,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         } else if msg == WM_LBUTTONUP {
             // Fast path: 99.9% of button-ups did not start on a minimize button — skip hit testing completely.
-            if let Some(pressed) = PRESSED.lock().take() {
+            // Drop PRESSED lock before blocking SendMessageTimeoutW / DWM calls.
+            let pressed = PRESSED.lock().take();
+            if let Some(pressed) = pressed {
                 let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
                 if let Some((hwnd, icon, kind)) = min_button_under(info.pt).filter(|(h, _, _)| h.0 as isize == pressed) {
                     on_minimize_click(hwnd, icon, kind);

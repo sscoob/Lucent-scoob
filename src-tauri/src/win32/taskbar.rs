@@ -302,8 +302,9 @@ fn restore_taskbar_only() {
     if MODIFIED.swap(false, Ordering::SeqCst) {
         let original = ORIGINAL_STATE.load(Ordering::SeqCst);
         // Only when it differs: a needless ABM_SETSTATE still makes Explorer re-flow the desktop icons.
+        // Use `change_state(..., false)` so switching back to Native in Settings preserves desktop icon layout.
         if original != u32::MAX && get_state() & ABS_AUTOHIDE != original & ABS_AUTOHIDE {
-            set_state(original);
+            change_state(original, false);
         }
         // No shell to take it (Explorer already closed at shutdown, or crashed): it keeps auto-hide on and the next
         // launch would read "on" as the user's own setting, so Windows' « Automatically hide the taskbar » came back

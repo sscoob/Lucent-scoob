@@ -235,7 +235,10 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
             .or_else(|| {
                 w.get("reset_after_seconds")
                     .and_then(num)
-                    .map(|s| (Utc::now() + ChronoDuration::seconds(s as i64)).to_rfc3339())
+                    .filter(|s| s.is_finite() && *s >= 0.0 && *s <= 365.0 * 86400.0 * 10.0)
+                    .and_then(|s| ChronoDuration::try_seconds(s as i64))
+                    .and_then(|d| Utc::now().checked_add_signed(d))
+                    .map(|dt| dt.to_rfc3339())
             });
         let label = match window {
             Some(s) if s >= 6.0 * 86400.0 => "Weekly",
@@ -605,8 +608,9 @@ async fn fetch_datafast(ctx: &Ctx) -> R<Outcome> {
         let Some(ts) = row.get("timestamp").and_then(|t| t.as_str()) else { continue };
         let day = DateTime::parse_from_rfc3339(ts)
             .map(|d| d.date_naive())
-            .or_else(|_| NaiveDate::parse_from_str(&ts[..10.min(ts.len())], "%Y-%m-%d"));
-        if let Ok(day) = day {
+            .ok()
+            .or_else(|| ts.get(..10).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()));
+        if let Some(day) = day {
             let age = (today - day).num_days();
             if (0..60).contains(&age) {
                 buckets.daily[(59 - age) as usize] += revenue;
@@ -1269,12 +1273,15 @@ fn active_providers(app: &AppHandle) -> Vec<&'static str> {
     if settings.simulation {
         return PROVIDERS.to_vec();
     }
-    let layout_json = state.db.kv_get("layout").unwrap_or_default();
-    let mounted: std::collections::HashSet<String> = serde_json::from_str::<Vec<Value>>(&layout_json)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.get("widgetId")?.as_str().map(str::to_string))
-        .collect();
+    let mounted: std::collections::HashSet<String> = match state.db.kv_get("layout") {
+        Some(layout_json) => serde_json::from_str::<Vec<Value>>(&layout_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.get("widgetId")?.as_str().map(str::to_string))
+            .collect(),
+        // Fresh install before DockContainer persists DEFAULT_LAYOUT: include default provider widgets.
+        None => ["weather".to_string()].into_iter().collect(),
+    };
     let auto = &settings.automations;
     PROVIDERS
         .iter()
@@ -1282,7 +1289,7 @@ fn active_providers(app: &AppHandle) -> Vec<&'static str> {
         .filter(|&id| match id {
             "weather" => mounted.contains("weather"),
             "prayer" => mounted.contains("prayer") || !settings.prayer.city.is_empty() || !settings.prayer.mosque_slug.is_empty(),
-            "calendar" => mounted.contains("calendar") || auto.pre_meeting_pause.enabled,
+            "calendar" => mounted.contains("calendar") || mounted.contains("day-timeline") || auto.pre_meeting_pause.enabled,
             "gmail" => mounted.contains("gmail") || auto.renewal_reminder.enabled,
             "claude" | "chatgpt" | "gemini" | "grok" | "deepseek" | "glm" => {
                 mounted.contains(id) || mounted.contains("ai-usage") || auto.ai_limit_warning.enabled
@@ -1294,6 +1301,24 @@ fn active_providers(app: &AppHandle) -> Vec<&'static str> {
             _ => mounted.contains(id),
         })
         .collect()
+}
+
+/// Trigger an async refresh for any active provider not yet cached (called when layout changes).
+pub fn refresh_missing(app: &AppHandle) {
+    let missing: Vec<&'static str> = {
+        let active = active_providers(app);
+        let cache = CACHE.lock();
+        active.into_iter().filter(|id| !cache.contains_key(*id)).collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for id in missing {
+            refresh(&handle, id).await;
+        }
+    });
 }
 
 /// Sequential on purpose: unconfigured providers return instantly, and serial requests keep

@@ -714,10 +714,20 @@ class GlassRenderer {
   private blurPreset?: FrostPreset;
   private frameSeq = 0;
 
+  /** Whether the full-resolution source texture is currently resident on the GPU. */
+  hasSource(): boolean {
+    return this.solidMode || this.source !== null;
+  }
+
   /** Blur when the frame / optics / size changed. False until a frame has been uploaded. */
   prepare(frost: FrostPreset): boolean {
     if (this.solidMode) return true;
-    if (!this.source) return false;
+    if (!this.source) {
+      // After `trimHidden()` releases the raw source texture while auto-hidden, keep compositing the
+      // preserved `u_sharp` (chain[0]) and `this.blurred` textures for a zero-flash reveal until a
+      // fresh capture restores `this.source`.
+      return Boolean(this.blurred && this.blurred !== this.solidTex && this.chain[0]?.tex);
+    }
     const prev = this.blurPreset;
     if (!this.blurred || this.blurredSeq !== this.frameSeq || prev?.levels !== frost.levels || prev.offset !== frost.offset || prev.gauss !== frost.gauss) {
       this.blurred = this.blur(frost);
@@ -1010,7 +1020,7 @@ export function LiquidGlassCanvas(props: {
   const activeCb = useRef(onActiveChange);
   activeCb.current = onActiveChange;
   const redraw = useRef<((paced?: boolean) => void) | null>(null);
-  const kickPull = useRef<(() => void) | null>(null);
+  const kickPull = useRef<((force?: boolean) => void) | null>(null);
   // Bumped when the browser gives back a lost WebGL context: the renderer is rebuilt from scratch.
   const [generation, setGeneration] = useState(0);
 
@@ -1061,6 +1071,7 @@ export function LiquidGlassCanvas(props: {
       if (!host || css === lumCss) return;
       lumCss = css;
       host.style.setProperty("--lb-glass-lum", css);
+      host.dataset.glassMid = lum > 0.25 ? "true" : "false";
       host.dataset.glassBright = lum > 0.62 ? "true" : "false";
     };
 
@@ -1150,12 +1161,12 @@ export function LiquidGlassCanvas(props: {
     };
     redraw.current = scheduleDraw;
 
-    const pull = async () => {
-      if (inflight || disposed || hidden.current || wanted === fetched) return;
+    const pull = async (force = false) => {
+      if (inflight || disposed || hidden.current || (!force && wanted === fetched)) return;
       inflight = true;
-      const seq = wanted;
+      const seq = force ? Math.max(wanted, fetched) : wanted;
       try {
-        const resp = await fetch(`${CAPTURE_URL}?t=${seq}${CAPTURE_DOCK}`, { cache: "no-store" });
+        const resp = await fetch(`${CAPTURE_URL}?t=${seq}${CAPTURE_DOCK}${force ? "&r=1" : ""}`, { cache: "no-store" });
         if (resp.status === 200) {
           const w = Number(resp.headers.get("X-Width"));
           const h = Number(resp.headers.get("X-Height"));
@@ -1178,7 +1189,7 @@ export function LiquidGlassCanvas(props: {
         if (wanted !== fetched && !hidden.current) void pull();
       }
     };
-    kickPull.current = () => void pull();
+    kickPull.current = (force = false) => void pull(force);
 
     // Device-pixel layout size: unlike getBoundingClientRect it ignores the pill's slide-away scale (0.94), which
     // left the buffer under-resolved after a reveal, and it also fires when the dock moves to a screen of another scale.
@@ -1260,6 +1271,7 @@ export function LiquidGlassCanvas(props: {
       if (!lost) renderer.dispose();
       host?.style.removeProperty("--lb-glass-lum");
       if (host) {
+        delete host.dataset.glassMid;
         delete host.dataset.glassBright;
         delete host.dataset.glassInk;
       }
@@ -1280,9 +1292,10 @@ export function LiquidGlassCanvas(props: {
 
   // Resume fetching any desktop frame that arrived while auto-hidden; while tucked >1.5 s,
   // drop transient source & scratch blur FBO textures to shrink WebView2 GPU process VRAM/RAM.
+  // On reveal over a completely static desktop, force one fetch if `source` was trimmed so frost changes stay live.
   useEffect(() => {
     if (!props.hidden) {
-      if (!solid) kickPull.current?.();
+      if (!solid) kickPull.current?.(!rendererRef.current?.hasSource());
       return;
     }
     const timer = window.setTimeout(() => rendererRef.current?.trimHidden(), 1500);
@@ -1304,8 +1317,11 @@ export function LiquidGlassCanvas(props: {
   // Slider / theme / radius / ambient / bulge changes re-composite the frame already on the GPU.
   useEffect(() => {
     ambientRef.current = ambient.length ? [0, 1, 2].flatMap((i) => cssRgb(ambient[i] ?? ambient[0])) : null;
+    if (!solid && !props.hidden && rendererRef.current && !rendererRef.current.hasSource()) {
+      kickPull.current?.(true);
+    }
     redraw.current?.();
-  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.hidden, props.edge, props.edgeGap]);
+  }, [frost, radius, ambient.join("|"), tintFill, props.bulge, props.waves, props.hidden, props.edge, props.edgeGap, solid]);
 
   // The canvas covers the pill's border box (the pill border is transparent while glass is live)
   const pad = glassPads[props.edge];

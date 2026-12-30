@@ -91,6 +91,9 @@ struct Live {
     version: u32,
     hidden: bool,
     png: Option<String>,
+    /// Latest captured RGBA pixels when PNG encode/IPC was deferred (dock hidden or within 1.5s throttle).
+    /// Encoded lazily on demand in `icon_of` so dynamic tray icon changes are never permanently dropped.
+    pending_rgba: Option<(u32, Vec<u8>)>,
     pixel_hash: Option<u64>,
     last_checked: Instant,
     changed: Instant,
@@ -160,34 +163,34 @@ fn record(n: &Notify) {
     let docks_hidden = !super::sentinel::display_on()
         || super::sentinel::session_locked()
         || (super::window_manager::main_dock_hidden() && !super::window_manager::extra_dock_visible());
-    // Snapshot prior hash/throttle state before rendering the HICON: skip GDI/PNG entirely
-    // when all docks are auto-hidden/locked, or when checked within ICON_UPDATE_MIN_INTERVAL.
-    let (known, prev_hash, skip_render) = {
+    // Snapshot prior hash/throttle state before reading the HICON. Always grab raw RGBA while
+    // WM_COPYDATA owns the HICON (Windows keeps no copy after it returns); defer only PNG deflate + IPC.
+    let (known, prev_hash, defer_encode) = {
         let live = LIVE.lock();
         match live.iter().find(|l| l.is(n)) {
             Some(l) => (
                 true,
                 l.pixel_hash,
-                l.png.is_some()
+                (l.png.is_some() || l.pending_rgba.is_some())
                     && (docks_hidden || now.duration_since(l.last_checked) < ICON_UPDATE_MIN_INTERVAL),
             ),
             None => (false, None, false),
         }
     };
-    let rendered = if skip_render {
-        None
-    } else {
-        n.icon
-            .filter(|h| *h != 0)
-            .and_then(|h| apps_enum::hicon_to_rgba(HICON(h as usize as *mut c_void)))
-    };
-    let checked_hicon = rendered.is_some();
-    let png_and_hash = rendered.and_then(|(size, rgba, hash)| {
+    let rendered = n
+        .icon
+        .filter(|h| *h != 0)
+        .and_then(|h| apps_enum::hicon_to_rgba(HICON(h as usize as *mut c_void)));
+    let changed_pixels = rendered.and_then(|(size, rgba, hash)| {
         if prev_hash == Some(hash) {
             return None;
         }
-        let bytes = apps_enum::rgba_to_png(size, rgba)?;
-        Some((format!("data:image/png;base64,{}", STANDARD.encode(bytes)), hash))
+        if defer_encode {
+            Some((None, Some((size, rgba)), hash))
+        } else {
+            let bytes = apps_enum::rgba_to_png(size, rgba)?;
+            Some((Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes))), None, hash))
+        }
     });
     // Looked up outside the lock: a new icon only.
     let owner = if known {
@@ -212,16 +215,13 @@ fn record(n: &Notify) {
                 version: 0,
                 hidden: false,
                 png: None,
+                pending_rgba: None,
                 pixel_hash: None,
                 last_checked: now,
                 changed: now,
             });
         }
         let Some(l) = live.iter_mut().find(|l| l.is(n)) else { return };
-        // Record every HICON check even when pixels matched so NIM_MODIFY spam respects the throttle.
-        if checked_hicon {
-            l.last_checked = now;
-        }
         // An icon added again by GUID may come from a new window.
         if n.hwnd != 0 {
             l.hwnd = n.hwnd as isize;
@@ -239,17 +239,25 @@ fn record(n: &Notify) {
         } else {
             false
         };
-        if let Some((png, hash)) = png_and_hash {
+        if let Some((png, pending, hash)) = changed_pixels {
             l.pixel_hash = Some(hash);
-            if l.png.as_deref() != Some(png.as_str()) {
-                l.png = Some(png);
-                l.changed = now;
-                Some((l.exe.clone(), l.png.clone(), l.hidden))
-            } else if hidden_changed {
-                l.changed = now;
-                Some((l.exe.clone(), l.png.clone(), l.hidden))
+            l.changed = now;
+            if let Some(png) = png {
+                l.last_checked = now;
+                l.pending_rgba = None;
+                if l.png.as_deref() != Some(png.as_str()) {
+                    l.png = Some(png);
+                    Some((l.exe.clone(), l.png.clone(), l.hidden))
+                } else if hidden_changed {
+                    Some((l.exe.clone(), l.png.clone(), l.hidden))
+                } else {
+                    None
+                }
             } else {
-                None
+                // Deferred while hidden or rate-limited: keep latest RGBA for lazy encode on reveal/read.
+                l.pending_rgba = pending;
+                l.png = None;
+                if hidden_changed { Some((l.exe.clone(), None, l.hidden)) } else { None }
             }
         } else if hidden_changed {
             l.changed = now;
@@ -269,9 +277,48 @@ fn with_icon<T>(exe_lower: &str, f: impl FnOnce(&Live) -> T) -> Option<T> {
     live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| l.changed).map(f)
 }
 
-/// PNG data URL of the app's current tray icon.
+/// True when `tray_host` currently tracks an active non-hidden live tray entry for `exe_lower`.
+pub fn has_live(exe_lower: &str) -> bool {
+    let live = LIVE.lock();
+    live.iter().any(|l| {
+        l.exe == exe_lower && !l.hidden && unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool()
+    })
+}
+
+/// Lowercase exe paths of all currently alive, non-hidden tray entries seen via `Shell_NotifyIcon`.
+pub fn live_exes() -> Vec<String> {
+    let live = LIVE.lock();
+    let mut out = Vec::new();
+    for l in live.iter() {
+        if !l.hidden && unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool() && !out.contains(&l.exe) {
+            out.push(l.exe.clone());
+        }
+    }
+    out
+}
+
+/// PNG data URL of the app's current tray icon (lazily PNG-encodes any deferred RGBA pixels).
 pub fn icon_of(exe_lower: &str) -> Option<String> {
-    with_icon(exe_lower, |l| l.png.clone()).flatten()
+    let pending = {
+        let live = LIVE.lock();
+        let entry = live.iter().filter(|l| l.exe == exe_lower && !l.hidden).max_by_key(|l| l.changed)?;
+        if let Some(png) = &entry.png {
+            return Some(png.clone());
+        }
+        entry.pending_rgba.as_ref().map(|(s, r)| (entry.hwnd, entry.uid, entry.guid, *s, r.clone()))
+    };
+    let (hwnd, uid, guid, size, rgba) = pending?;
+    let bytes = apps_enum::rgba_to_png(size, rgba)?;
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+    let mut live = LIVE.lock();
+    if let Some(l) = live.iter_mut().find(|l| {
+        l.exe == exe_lower && match guid { Some(_) => l.guid == guid, None => l.hwnd == hwnd && l.uid == uid }
+    }) {
+        l.png = Some(url.clone());
+        l.pending_rgba = None;
+        l.last_checked = Instant::now();
+    }
+    Some(url)
 }
 
 /// The app told us where its clicks go: `click` reaches its own handler.

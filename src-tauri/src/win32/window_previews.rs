@@ -196,6 +196,22 @@ pub fn fit_in(boxed: RECT, src_w: i32, src_h: i32) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
+/// Unregister and drop every live DWM thumbnail belonging to `dest` (called when an extra dock is destroyed).
+pub fn clear_for_window(dest: isize) {
+    use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
+    let mut live = LIVE.lock();
+    live.retain(|(d, _, thumb)| {
+        if *d == dest {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(*thumb);
+            }
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// Show live thumbnails of `items` (listed app windows; rects in CSS px of a page `css_width` wide) inside
 /// the dock window `dest`; every other live thumbnail for `dest` is removed. An empty list removes all for `dest`.
 pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Result<(), String> {
@@ -203,11 +219,13 @@ pub fn set_live(dest: isize, css_width: f64, items: Vec<(i64, [f64; 4])>) -> Res
         DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
         DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
     };
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
     let mut live = LIVE.lock();
     let listed_now: Vec<i64> = if items.is_empty() { Vec::new() } else { apps_enum::list_apps().iter().flat_map(|a| a.windows.iter().map(|w| w.hwnd)).collect() };
     let wanted: Vec<(i64, [f64; 4])> = items.into_iter().filter(|(h, _)| listed_now.contains(h) && !unsafe { IsIconic(hwnd_of(*h)).as_bool() }).collect();
     live.retain(|(d, h, thumb)| {
-        let keep = *d != dest || wanted.iter().any(|(w, _)| w == h);
+        let dest_alive = unsafe { IsWindow(Some(HWND(*d as *mut core::ffi::c_void))).as_bool() };
+        let keep = dest_alive && (*d != dest || wanted.iter().any(|(w, _)| w == h));
         if !keep {
             unsafe {
                 let _ = DwmUnregisterThumbnail(*thumb);

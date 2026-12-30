@@ -386,7 +386,11 @@ function useSourceVolume(media: MediaState, onError: (message: string) => void) 
     const app = sourceSession(await request.list, media.sourceApp);
     if (request !== sessions.current) return;
     if (!app) return;
-    app.volume = clamp(app.volume + step, 0, 100);
+    // Never unmute at the old loud volume on a downward wheel scroll; scrolling up steps cleanly from 0.
+    if (app.muted && step < 0) return;
+    const base = app.muted ? 0 : app.volume;
+    app.volume = clamp(base + step, 0, 100);
+    if (app.muted && step > 0) app.muted = false;
     setBadge({ name: app.name || exeKey(app.exe), volume: app.volume });
     if (hideTimer.current) window.clearTimeout(hideTimer.current);
     hideTimer.current = window.setTimeout(() => setBadge(null), 1200);
@@ -464,18 +468,28 @@ export function MediaController({ span }: WidgetProps) {
   }, [idle]);
   const toggle = preview ? undefined : () => setOpen((o) => !o);
   const [detached, setDetached] = useDetached();
-  const detach = () => {
+  const detach = (openWindow = true) => {
     setOpen(false);
     setDetached(true);
+    if (!openWindow) return;
     void ipc.openWindow("mini-player").catch((e) => {
       setDetached(false);
       setError(errorMessage(e));
     });
   };
-  // Pulled out of the bar (DockContainer « tear » drag).
+  // Pulled out of the bar (DockContainer « tear » drag): only the originating dock opens the window.
   const detachRef = useRef(detach);
   detachRef.current = detach;
-  useEffect(() => (preview ? undefined : subscribe("miniplayer:detach", () => detachRef.current())), [preview]);
+  useEffect(
+    () =>
+      preview
+        ? undefined
+        : subscribe("miniplayer:detach", (source) => {
+            const own = !source || source === getCurrentWindow().label;
+            detachRef.current(own);
+          }),
+    [preview],
+  );
   // Let go over the bar before the player's page was up: the tile comes back by itself.
   useEffect(() => (preview ? undefined : subscribe("miniplayer:attach", () => setDetached(false))), [preview]);
 
@@ -627,7 +641,7 @@ export function MediaController({ span }: WidgetProps) {
           {t("media.showLiner")}
         </button>
       )}
-      <button className="lb-icon-btn lb-focus mt-2 flex h-8 w-full items-center justify-center gap-1.5 text-[12px] font-semibold" style={{ background: "var(--lb-track)" }} onClick={detach}>
+      <button className="lb-icon-btn lb-focus mt-2 flex h-8 w-full items-center justify-center gap-1.5 text-[12px] font-semibold" style={{ background: "var(--lb-track)" }} onClick={() => detach(true)}>
         <PictureInPicture2 size={13} strokeWidth={2.4} /> {t("media.detach")}
       </button>
     </Popover>

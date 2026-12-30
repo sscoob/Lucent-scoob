@@ -13,7 +13,7 @@
 import { AppWindow, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ExternalLink, Menu, Pin, PinOff, Power, Settings, type LucideIcon } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
-import { Popover, placeBeside } from "../components/ui";
+import { Popover, placeBeside, pushEscapeHandler } from "../components/ui";
 import { UsbDriveRows, useUsbDrives } from "./UsbEjectWidget";
 import { pollSnapshot, samePayload } from "../lib/snapshots";
 import { getHub, useHub } from "../engine/DataHub";
@@ -103,22 +103,22 @@ function TrayMenu(props: {
       if (ref.current?.contains(e.target as Node)) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+    const offEsc = pushEscapeHandler((e) => {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
-    };
+      return true;
+    });
     const t0 = window.setTimeout(() => {
       document.addEventListener("pointerdown", onDown, true);
       document.addEventListener("contextmenu", onDown as unknown as EventListener, true);
     }, 0);
-    document.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", onClose);
     return () => {
       window.clearTimeout(t0);
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("contextmenu", onDown as unknown as EventListener, true);
-      document.removeEventListener("keydown", onKey, true);
+      offEsc();
       window.removeEventListener("blur", onClose);
     };
   }, [onClose]);
@@ -207,13 +207,13 @@ export function HiddenTrayButton({ preview: previewProp }: WidgetProps) {
   }, (e) => setError(errorMessage(e))), []);
   const load = useCallback(() => getHub().fullscreen ? Promise.resolve() : poll.load(), [poll]);
 
-  // Warm on mount ONLY when pinned tray icons need to render on the bar; otherwise defer heavy
-  // CreateToolhelp32Snapshot / registry / icon enumeration until the chevron popover actually opens.
+  // Warm on mount ONLY when pinned tray icons need to render on the bar; also refresh on reveal
+  // if any icons are pinned so newly started tray apps appear right away without waiting to open the menu.
   const hasPinned = pinnedKeys.length > 0;
   useEffect(() => {
-    if (preview || !hasPinned) return;
+    if (preview || !hasPinned || hidden) return;
     void load();
-  }, [preview, hasPinned, load]);
+  }, [preview, hasPinned, hidden, load]);
   useEffect(() => {
     if (preview || !open || hidden) return;
     void load();

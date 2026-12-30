@@ -99,20 +99,39 @@ pub fn sanitize(text: &str, profile: Option<&str>, user: Option<&str>) -> String
 }
 
 fn replace_ci(text: &str, needle: &str, with: &str) -> String {
-    let lower = text.to_lowercase();
-    let needle = needle.to_lowercase();
-    // to_lowercase can change byte lengths (non-ASCII): only replace when offsets line up.
-    if needle.is_empty() || lower.len() != text.len() {
-        return text.replace(&needle, with);
+    if needle.is_empty() {
+        return text.to_string();
     }
+    if needle.is_ascii() {
+        // `to_ascii_lowercase` preserves exact UTF-8 byte lengths and char boundaries for every string.
+        let lower = text.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while let Some(i) = lower[at..].find(&needle_lower) {
+            out.push_str(&text[at..at + i]);
+            out.push_str(with);
+            at += i + needle_lower.len();
+        }
+        out.push_str(&text[at..]);
+        return out;
+    }
+    // Non-ASCII needle: match by per-char lowercase equality so byte offsets never diverge.
+    let hay: Vec<char> = text.chars().collect();
+    let ndl: Vec<String> = needle.chars().map(|c| c.to_lowercase().to_string()).collect();
     let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(&needle) {
-        out.push_str(&text[at..at + i]);
-        out.push_str(with);
-        at += i + needle.len();
+    let mut i = 0;
+    while i < hay.len() {
+        if i + ndl.len() <= hay.len()
+            && hay[i..i + ndl.len()].iter().zip(&ndl).all(|(c, n)| c.to_lowercase().to_string() == *n)
+        {
+            out.push_str(with);
+            i += ndl.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
     }
-    out.push_str(&text[at..]);
     out
 }
 
@@ -124,12 +143,14 @@ fn token_char(c: char) -> bool {
 fn mask_secrets(text: &str) -> String {
     const WORDS: [&str; 9] = ["api_key", "apikey", "api-key", "token", "secret", "password", "passwd", "authorization", "bearer"];
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    let words: Vec<Vec<char>> = WORDS.iter().map(|w| w.chars().collect()).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let word = if lower.len() == chars.len() { words.iter().find(|w| lower[i..].starts_with(w)) } else { None };
+        let word = WORDS.iter().copied().find(|w| {
+            let wlen = w.len();
+            i + wlen <= chars.len()
+                && chars[i..i + wlen].iter().zip(w.bytes()).all(|(c, b)| c.to_ascii_lowercase() as u32 == b as u32)
+        });
         if let Some(word) = word {
             let end = i + word.len();
             let mut start = end;
@@ -140,7 +161,7 @@ fn mask_secrets(text: &str) -> String {
             while k < chars.len() && !chars[k].is_whitespace() && !matches!(chars[k], '"' | '\'' | ',' | ';' | '&' | '}') {
                 k += 1;
             }
-            let value: String = lower[start..k].iter().collect();
+            let value: String = chars[start..k].iter().map(|c| c.to_ascii_lowercase()).collect();
             // « Authorization: Bearer x »: the value is « Bearer », whose own value is the secret (next turn).
             if start > end && WORDS.contains(&value.as_str()) {
                 out.extend(&chars[i..start]);
@@ -381,5 +402,15 @@ mod tests {
         let ring = ACTIVITY.lock();
         let last = ring.back().unwrap();
         assert_eq!((last["what"].as_str(), last["times"].as_u64()), (Some("clicked widget clock"), Some(2)));
+    }
+
+    #[test]
+    fn unicode_case_expansion_does_not_panic_or_leak_secrets() {
+        // Turkish capital dotted I (`İ`, U+0130) lowercases from 2 UTF-8 bytes to 3 UTF-8 bytes ("i\u{307}").
+        let input = "İstanbul error Authorization: Bearer secretToken12345 for C:\\Users\\İrem\\Docs";
+        let out = sanitize(input, Some(r"C:\Users\İrem"), Some("İrem"));
+        assert!(!out.contains("secretToken12345"));
+        assert!(out.contains("***REDACTED***"));
+        assert!(out.contains("%USERPROFILE%\\Docs"));
     }
 }

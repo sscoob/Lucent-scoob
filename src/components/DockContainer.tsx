@@ -24,7 +24,7 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { LiquidGlassCanvas } from "./LiquidGlassCanvas";
 import { WindowsButton } from "./SystemMenu";
 import { LiveIsland } from "./LiveIsland";
-import { openSettings, WidgetBoundary } from "./ui";
+import { openSettings, pushEscapeHandler, WidgetBoundary } from "./ui";
 import { createPortal } from "react-dom";
 import { getHub, useHub } from "../engine/DataHub";
 import { APP_ICON_THEMES, GLASS_TINTS, SIZE_ORDER, SIZES, THEMES, THEME_ORDER, concentric, frostPreset } from "../engine/ThemeEngine";
@@ -63,6 +63,8 @@ type Drag =
       to: number;
       dx: number;
       rects: DOMRect[];
+      /** Indices into `layout` corresponding to each visible item in `rects`. */
+      visibleIndices: number[];
       settling: boolean;
     }
   | { kind: "snap"; dy: number; screenY: number }
@@ -187,14 +189,16 @@ export function DockContainer() {
             const slack = 80;
             const overlaps = (r: { left: number; top: number; right: number; bottom: number }) => m.left < r.right && m.right > r.left && m.top < r.bottom && m.bottom > r.top;
             const nearBar = overlaps({ left: pill.left - slack, top: pill.top - slack, right: pill.right + slack, bottom: pill.bottom + slack });
-            // Dropped anywhere close to the docked screen edge (bar visible or slid away): back in the dock.
+            // Dropped anywhere close to the docked screen edge ON THIS MONITOR (bar visible or slid away): back in the dock.
             const band = 220;
             const edge = positionRef.current;
+            const inX = m.right > -slack && m.left < window.innerWidth + slack;
+            const inY = m.bottom > -slack && m.top < window.innerHeight + slack;
             const atEdge =
-              edge === "bottom" ? m.bottom > window.innerHeight - band
-              : edge === "top" ? m.top < band
-              : edge === "left" ? m.left < band
-              : m.right > window.innerWidth - band;
+              edge === "bottom" ? inX && m.bottom > window.innerHeight - band && m.top < window.innerHeight + slack
+              : edge === "top" ? inX && m.top < band && m.bottom > -slack
+              : edge === "left" ? inY && m.left < band && m.right > -slack
+              : inY && m.right > window.innerWidth - band && m.left < window.innerWidth + slack;
             if (nearBar || atEdge) void broadcast("miniplayer:attach", null);
           })
           .catch(() => undefined);
@@ -236,7 +240,7 @@ export function DockContainer() {
     window.addEventListener("pointermove", early);
     return () => window.removeEventListener("pointermove", early);
   }, []);
-  const finishRef = useRef<(e?: { pointerId: number; screenX: number; screenY: number }) => void>(() => undefined);
+  const finishRef = useRef<(e?: { pointerId: number; screenX: number; screenY: number }, cancelled?: boolean) => void>(() => undefined);
   const scrollTarget = useRef<number | null>(null);
   const scrollAnim = useRef(0);
 
@@ -261,10 +265,9 @@ export function DockContainer() {
   // Pure OLED Black and the app-icon themes: the shader keeps the bulge but paints the bar flat in theme.surface
   // (the icon's tile colour), with no tint, rim, glint or haze that would shift it.
   const flat = theme.id === "black" || APP_ICON_THEMES.includes(theme.id);
-  // Cover-art colours while music plays (Ambiance Musique), the chosen glass tint otherwise.
-  // Flat themes take no glass tint; with Ambiance Musique the cover colours glow over their tile (CSS .lb-ambient),
-  // the shader still paints the tile flat.
-  const ambient = music.length ? music : flat ? GLASS_TINTS.clear : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
+  // Cover-art colours while music plays (Ambiance Musique), the chosen glass tint otherwise (glass themes only).
+  // Non-glass themes (Frost White, Obsidian, Pure OLED, matte) never receive a glass tint so dark tints can't bleed onto light surfaces.
+  const ambient = music.length ? music : !theme.usesGlassShader || flat ? GLASS_TINTS.clear : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
   // Inverted on purpose (user request): the slider at 50 % gives the 200 % effect and the reverse; the label is unchanged.
   const refraction = 1 / Math.min(2, Math.max(0.5, settings?.glassRefraction ?? 1));
   const frost = useMemo(() => {
@@ -463,7 +466,7 @@ export function DockContainer() {
     if (!p || !layout || vertical) return;
     // No button down: the release went elsewhere. Cancel instead of letting a hover start (or keep) a drag.
     if ((e.buttons & 1) === 0) {
-      if (p.started) finishPointer();
+      if (p.started) finishPointer(undefined, true);
       else pending.current = null;
       return;
     }
@@ -475,8 +478,20 @@ export function DockContainer() {
       const vertical = Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx);
       if (!horizontal && !vertical) return;
       p.started = true;
-      // A drag whose pointerup never reaches the pill (capture lost, window blurred) still ends.
-      p.release = pushDragCapture((ev) => finishRef.current(ev instanceof PointerEvent ? ev : undefined));
+      // A drag whose pointerup never reaches the pill (capture lost, window blurred, Escape) cancels cleanly.
+      const releaseCapture = pushDragCapture((ev) => {
+        const isUp = ev.type === "pointerup" && ev instanceof PointerEvent;
+        finishRef.current(isUp ? ev : undefined, !isUp);
+      });
+      const releaseEsc = pushEscapeHandler((ev) => {
+        ev.preventDefault();
+        finishRef.current(undefined, true);
+        return true;
+      });
+      p.release = () => {
+        releaseEsc();
+        releaseCapture();
+      };
       pillRef.current?.setPointerCapture(e.pointerId);
       const tearable =
         vertical &&
@@ -487,9 +502,24 @@ export function DockContainer() {
         setPlayerUp(false);
         setDrag({ kind: "tear", id: p.itemId, dx, dy, x: e.clientX, y: e.clientY });
       } else if (horizontal && p.itemId) {
-        const rects = layout.map((it) => itemRefs.current.get(it.instanceId)?.getBoundingClientRect() ?? new DOMRect());
-        const from = layout.findIndex((it) => it.instanceId === p.itemId);
-        setDrag({ kind: "reorder", id: p.itemId, from, to: from, dx, rects, settling: false });
+        const disabled = settings?.disabledModules ?? [];
+        const visibleIndices: number[] = [];
+        const rects: DOMRect[] = [];
+        layout.forEach((it, idx) => {
+          const def = getWidget(it.widgetId);
+          if (!def || disabled.includes(def.id)) return;
+          const el = itemRefs.current.get(it.instanceId);
+          if (!el) return;
+          visibleIndices.push(idx);
+          rects.push(el.getBoundingClientRect());
+        });
+        const from = visibleIndices.findIndex((idx) => layout[idx].instanceId === p.itemId);
+        if (from < 0) {
+          p.release();
+          pending.current = null;
+          return;
+        }
+        setDrag({ kind: "reorder", id: p.itemId, from, to: from, dx, rects, visibleIndices, settling: false });
       } else if (vertical) {
         setDrag({ kind: "snap", dy, screenY: e.screenY });
       } else {
@@ -503,7 +533,7 @@ export function DockContainer() {
     if (drag?.kind === "tear" && !p.torn && Math.abs(dy) > TEAR_DISTANCE) {
       p.torn = true;
       forgetMiniPlayerSpot();
-      void broadcast("miniplayer:detach", null);
+      void broadcast("miniplayer:detach", getCurrentWindow().label);
     }
 
     setDrag((d) => {
@@ -526,8 +556,8 @@ export function DockContainer() {
 
   moveRef.current = onPointerMove;
 
-  // No event: the drag was cut short (window blur, watchdog); it is cancelled rather than dropped somewhere.
-  const finishPointer = (e?: { pointerId: number; screenX: number; screenY: number }) => {
+  // Cancelled drags (pointercancel, blur, Escape, watchdog) revert instead of committing.
+  const finishPointer = (e?: { pointerId: number; screenX: number; screenY: number }, cancelled = false) => {
     const p = pending.current;
     pending.current = null;
     if (!p?.started) return;
@@ -541,8 +571,8 @@ export function DockContainer() {
     if (current?.kind === "tear") {
       setDrag(null);
       p.release?.();
-      if (e && p.torn) {
-        if (Math.abs(current.dy) <= TEAR_DISTANCE) {
+      if (p.torn) {
+        if (cancelled || !e || Math.abs(current.dy) <= TEAR_DISTANCE) {
           void broadcast("miniplayer:attach", null);
           return;
         }
@@ -564,23 +594,32 @@ export function DockContainer() {
     if (current?.kind === "snap") {
       setDrag(null);
       p.release?.();
-      if (e && Math.abs(current.dy) > 40) void ipc.snapDockToCursor().catch(() => undefined);
+      if (!cancelled && e && Math.abs(current.dy) > 40) void ipc.snapDockToCursor().catch(() => undefined);
       return;
     }
     if (current?.kind === "reorder" && layout) {
-      const { from, to, rects } = current;
+      if (cancelled || !e) {
+        setDrag(null);
+        p.release?.();
+        return;
+      }
+      const { from, to, rects, visibleIndices } = current;
       const width = rects[from].width;
       // Moving toward the screen's right: the item ends flush with the target's right edge.
       const rightward = isRtl() ? to < from : to > from;
       const finalLeft = to === from ? rects[from].left : rightward ? rects[to].right - width : rects[to].left;
       setDrag({ ...current, dx: finalLeft - rects[from].left, settling: true });
       window.setTimeout(() => {
+        const fromLayout = visibleIndices[from];
+        const toLayout = visibleIndices[to];
         const next = [...layout];
-        const [moved] = next.splice(from, 1);
-        next.splice(to, 0, moved);
+        if (fromLayout !== undefined && toLayout !== undefined && fromLayout !== toLayout) {
+          const [moved] = next.splice(fromLayout, 1);
+          next.splice(toLayout, 0, moved);
+        }
         setInstant(true);
         setDrag(null);
-        if (from !== to) persist(next);
+        if (from !== to && fromLayout !== undefined && toLayout !== undefined) persist(next);
         requestAnimationFrame(() => requestAnimationFrame(() => setInstant(false)));
         p.release?.();
       }, 190);
@@ -591,7 +630,7 @@ export function DockContainer() {
   };
   finishRef.current = finishPointer;
 
-  const itemStyle = (index: number, id: string): CSSProperties => {
+  const itemStyle = (layoutIndex: number, id: string): CSSProperties => {
     // The tile stays in place, faded: the bar's scroller would clip it once out; the ghost below follows the cursor.
     if (drag?.kind === "tear" && id === drag.id) return { opacity: 0.35, transition: "opacity 120ms ease" };
     if (!drag || drag.kind !== "reorder") return { transition: instant ? "none" : SPRING };
@@ -603,11 +642,13 @@ export function DockContainer() {
         filter: drag.settling ? undefined : "drop-shadow(0 6px 14px rgba(0,0,0,0.35))",
       };
     }
+    const visIdx = drag.visibleIndices.indexOf(layoutIndex);
+    if (visIdx < 0) return { transition: SPRING };
     // Neighbours make room toward the dragged item's old slot: leftward in LTR, rightward in RTL.
     const shift = (drag.rects[drag.from].width + size.gap) * (isRtl() ? -1 : 1);
     let offset = 0;
-    if (drag.from < drag.to && index > drag.from && index <= drag.to) offset = -shift;
-    if (drag.from > drag.to && index >= drag.to && index < drag.from) offset = shift;
+    if (drag.from < drag.to && visIdx > drag.from && visIdx <= drag.to) offset = -shift;
+    if (drag.from > drag.to && visIdx >= drag.to && visIdx < drag.from) offset = shift;
     return { transform: `translateX(${offset}px)`, transition: SPRING };
   };
 
@@ -795,8 +836,8 @@ export function DockContainer() {
         onWheel={onWheel}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={finishPointer}
-        onPointerCancel={finishPointer}
+        onPointerUp={(e) => finishPointer(e, false)}
+        onPointerCancel={(e) => finishPointer(e, true)}
         onContextMenu={onContextMenu}
       >
         {glass && (

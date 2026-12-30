@@ -28,7 +28,7 @@
         "minimizable": false,
         "focus": false,
         "visible": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,AutofillServerCommunication,msEdgeCollections,msEdgeSidebarV2,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,BackForwardCache,SpellCheck,Prerender2,PaintHolding,HardwareMediaKeyHandling,MediaSessionService --disable-background-networking --disable-default-apps --disable-extensions --disable-sync --disable-component-update --disable-speech-api --disable-breakpad --disable-domain-reliability --process-per-site --disk-cache-size=1 --js-flags=\"--max-old-space-size=48\" --enable-features=NetworkServiceInProcess2"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,AutofillServerCommunication,msEdgeCollections,msEdgeSidebarV2,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,BackForwardCache,SpellCheck,Prerender2,PaintHolding,HardwareMediaKeyHandling,MediaSessionService --disable-background-networking --disable-default-apps --disable-extensions --disable-sync --disable-component-update --disable-speech-api --disable-breakpad --disable-domain-reliability --process-per-site --disk-cache-size=1 --js-flags=\"--max-old-space-size=96\" --enable-features=NetworkServiceInProcess2"
       }
     ],
     "security": {

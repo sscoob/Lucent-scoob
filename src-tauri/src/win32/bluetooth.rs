@@ -3,6 +3,7 @@
 //! ONESHOT_RECONNECT / ONESHOT_DISCONNECT + Classic service-state fallback), inline custom pairing with PIN /
 //! confirm-PIN prompts (`DeviceInformationCustomPairing`), and inline unpair (`UnpairAsync` / `BluetoothRemoveDevice`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -71,8 +72,16 @@ struct PairPromptPayload {
     pin: Option<String>,
 }
 
-/// Active interactive PIN/confirmation pairing responder (at most one pairing prompt at a time).
-static PAIR_REPLY: Lazy<Mutex<Option<mpsc::Sender<(bool, Option<String>)>>>> = Lazy::new(|| Mutex::new(None));
+/// Active interactive pairing attempt (at most one at a time, tagged with a monotonic generation).
+struct ActivePair {
+    pair_gen: u64,
+    reply: Option<mpsc::Sender<(bool, Option<String>)>>,
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+    cancelled: bool,
+}
+
+static PAIR_GEN: AtomicU64 = AtomicU64::new(0);
+static PAIR_STATE: Lazy<Mutex<Option<ActivePair>>> = Lazy::new(|| Mutex::new(None));
 
 /// Bluetooth Classic major device class (Cod bits 8..12) + LE appearance category -> icon kind; the
 /// name separates keyboards / mice / gamepads, which share the peripheral class.
@@ -108,22 +117,43 @@ fn keys(keys: &[&str]) -> IIterable<HSTRING> {
     IIterable::<HSTRING>::from(keys.iter().map(|k| HSTRING::from(*k)).collect::<Vec<_>>())
 }
 
-/// Deduplicate dual-mode Classic + LE devices by name (keeping connected first, then known kind,
-/// then Classic `BTHENUM` ahead of LE `BTHLE` so dual-mode headsets keep their Classic MAC/audio link),
-/// then present connected devices first, alphabetical within each group.
-pub fn tidy(mut out: Vec<BtDevice>) -> Vec<BtDevice> {
+/// Deduplicate dual-mode Classic + LE entries using hardware identity (`ContainerId` or 48-bit MAC)
+/// so two distinct identically named devices stay separate while Classic + LE nodes for the SAME
+/// headset merge cleanly (connected first, then known kind, then Classic `BTHENUM` over LE `BTHLE`).
+pub fn tidy_entries(entries: Vec<(BtDevice, Option<String>)>) -> Vec<BtDevice> {
     let is_classic = |id: &str| id.to_ascii_uppercase().starts_with("BTHENUM\\");
-    out.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(b.connected.cmp(&a.connected))
+    let mut ranked: Vec<(BtDevice, Option<String>)> = entries
+        .into_iter()
+        .map(|(d, container)| {
+            let key = container.or_else(|| parse_bt_mac(&d.id).map(|m| format!("mac:{m:012X}")));
+            (d, key)
+        })
+        .collect();
+    ranked.sort_by(|(a, _), (b, _)| {
+        b.connected
+            .cmp(&a.connected)
             .then((a.kind == "other").cmp(&(b.kind == "other")))
             .then(is_classic(&b.id).cmp(&is_classic(&a.id)))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    out.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
+    let mut kept: Vec<(BtDevice, Option<String>)> = Vec::with_capacity(ranked.len());
+    for (dev, key) in ranked {
+        let duplicate = kept.iter().any(|(existing, existing_key)| match (&key, existing_key) {
+            (Some(k1), Some(k2)) => k1 == k2,
+            _ => existing.name.eq_ignore_ascii_case(&dev.name),
+        });
+        if !duplicate {
+            kept.push((dev, key));
+        }
+    }
+    let mut out: Vec<BtDevice> = kept.into_iter().map(|(d, _)| d).collect();
     out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
+}
+
+/// Deduplicate dual-mode Classic + LE devices (keeps MAC-distinct identically named devices separate).
+pub fn tidy(out: Vec<BtDevice>) -> Vec<BtDevice> {
+    tidy_entries(out.into_iter().map(|d| (d, None)).collect())
 }
 
 fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
@@ -180,7 +210,7 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
     with_com(|| {
         let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
             &HSTRING::from(PAIRED_AQS),
-            &keys(&[NODE_CONNECTED, NODE_COD]),
+            &keys(&[NODE_CONNECTED, NODE_COD, NODE_CONTAINER]),
             DeviceInformationKind::Device,
         )?
         .join()?;
@@ -193,9 +223,13 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
             let map = info.Properties()?;
             let connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
             let major = prop::<u32>(&map, NODE_COD).map(|cod| ((cod >> 8) & 0x1f) as u16);
-            out.push(BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true });
+            let container = prop::<GUID>(&map, NODE_CONTAINER).map(|g| format!("cid:{}", format_guid_braced(g)));
+            out.push((
+                BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true },
+                container,
+            ));
         }
-        Ok(tidy(out))
+        Ok(tidy_entries(out))
     })
 }
 
@@ -407,10 +441,22 @@ pub fn nearby() -> Result<Vec<BtDevice>, String> {
     })
 }
 
-/// Submit the user's inline response to an active Bluetooth PIN / confirmation prompt.
+/// Submit the user's inline response (or cancellation) to an active Bluetooth PIN / confirmation prompt.
 pub fn pair_respond(accept: bool, pin: Option<String>) {
-    if let Some(tx) = PAIR_REPLY.lock().take() {
-        let _ = tx.send((accept, pin));
+    let mut state = PAIR_STATE.lock();
+    if let Some(active) = state.as_mut() {
+        if !accept {
+            active.cancelled = true;
+            if let Some(tx) = active.reply.take() {
+                let _ = tx.send((false, None));
+            }
+            if let Some(cancel) = active.cancel.take() {
+                drop(state);
+                cancel();
+            }
+        } else if let Some(tx) = active.reply.take() {
+            let _ = tx.send((true, pin));
+        }
     }
 }
 
@@ -418,8 +464,16 @@ pub fn pair_respond(accept: bool, pin: Option<String>) {
 /// Never forces the user out to Windows Settings.
 pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
     use DevicePairingResultStatus as S;
-    // Cancel any leftover prompt responder from an earlier attempt.
-    PAIR_REPLY.lock().take();
+    let pair_gen = PAIR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // Cancel any leftover attempt from an earlier call without letting it clobber our generation later.
+    if let Some(mut prev) = PAIR_STATE.lock().replace(ActivePair { pair_gen, reply: None, cancel: None, cancelled: false }) {
+        if let Some(tx) = prev.reply.take() {
+            let _ = tx.send((false, None));
+        }
+        if let Some(cancel) = prev.cancel.take() {
+            cancel();
+        }
+    }
 
     let status = with_com(|| {
         let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id))?.join()?;
@@ -428,40 +482,49 @@ pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
         let app_clone = app.clone();
         let token = custom.PairingRequested(&TypedEventHandler::<_, DevicePairingRequestedEventArgs>::new(move |_, args| {
             let Some(args) = args.as_ref() else { return Ok(()) };
+            // If this attempt was superseded or cancelled before Windows fired PairingRequested, reject immediately.
+            let stale_or_cancelled = {
+                let guard = PAIR_STATE.lock();
+                !guard.as_ref().is_some_and(|a| a.pair_gen == pair_gen && !a.cancelled)
+            };
+            if stale_or_cancelled {
+                return Ok(());
+            }
             let kind = args.PairingKind()?;
             if kind == DevicePairingKinds::ConfirmOnly {
                 let _ = args.Accept();
-            } else if kind == DevicePairingKinds::DisplayPin
-                || kind == DevicePairingKinds::ConfirmPinMatch
-                || kind == DevicePairingKinds::ProvidePin
-            {
+            } else if kind == DevicePairingKinds::DisplayPin {
+                // DisplayPin (Bluetooth keyboards): show the PIN in our UI and accept immediately
+                // WITHOUT holding a deferral (holding a deferral stalls the pairing handshake for 45 s!).
+                // Clicking Cancel in the UI cancels the `PairAsync` operation directly.
+                let pin = args.Pin().ok().map(|p| p.to_string());
+                let _ = app_clone.emit(
+                    "bt:pair-prompt",
+                    PairPromptPayload { kind: "displayPin", name: name.clone(), pin },
+                );
+                let _ = args.Accept();
+            } else if kind == DevicePairingKinds::ConfirmPinMatch || kind == DevicePairingKinds::ProvidePin {
                 let deferral = args.GetDeferral()?;
                 let pin = if kind == DevicePairingKinds::ProvidePin { None } else { args.Pin().ok().map(|p| p.to_string()) };
                 let (tx, rx) = mpsc::channel();
-                *PAIR_REPLY.lock() = Some(tx);
+                {
+                    let mut guard = PAIR_STATE.lock();
+                    let Some(active) = guard.as_mut().filter(|a| a.pair_gen == pair_gen && !a.cancelled) else {
+                        let _ = deferral.Complete();
+                        return Ok(());
+                    };
+                    active.reply = Some(tx);
+                }
                 let _ = app_clone.emit(
                     "bt:pair-prompt",
                     PairPromptPayload {
-                        kind: if kind == DevicePairingKinds::DisplayPin {
-                            "displayPin"
-                        } else if kind == DevicePairingKinds::ConfirmPinMatch {
-                            "confirmPin"
-                        } else {
-                            "providePin"
-                        },
+                        kind: if kind == DevicePairingKinds::ConfirmPinMatch { "confirmPin" } else { "providePin" },
                         name: name.clone(),
                         pin,
                     },
                 );
-                // DisplayPin must accept immediately so Windows advertises the PIN to the remote keyboard;
-                // keeping `deferral` open until cancel/timeout lets Cancel abort via drop without `Accept`?
-                // Actually calling `Accept()` starts the remote entry while completing deferral only on Done/Cancel.
-                if kind == DevicePairingKinds::DisplayPin {
-                    let _ = args.Accept();
-                }
                 let args_owned = args.clone();
                 let is_provide = kind == DevicePairingKinds::ProvidePin;
-                let is_display = kind == DevicePairingKinds::DisplayPin;
                 let _ = std::thread::Builder::new().name("lucent-bt-pair-wait".into()).spawn(move || {
                     let _com = super::ComApartment::mta();
                     if let Ok((true, entered)) = rx.recv_timeout(Duration::from_secs(45)) {
@@ -469,7 +532,7 @@ pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
                             if let Some(p) = entered.filter(|s| !s.is_empty()) {
                                 let _ = args_owned.AcceptWithPin(&HSTRING::from(p));
                             }
-                        } else if !is_display {
+                        } else {
                             let _ = args_owned.Accept();
                         }
                     }
@@ -483,9 +546,33 @@ pub fn pair(app: &AppHandle, id: &str) -> Result<(), String> {
             | DevicePairingKinds::ProvidePin
             | DevicePairingKinds::ConfirmPinMatch;
         let op = custom.PairAsync(kinds)?;
+        let op_cancel = op.clone();
+        let already_cancelled = {
+            let mut guard = PAIR_STATE.lock();
+            if let Some(active) = guard.as_mut().filter(|a| a.pair_gen == pair_gen) {
+                if active.cancelled {
+                    true
+                } else {
+                    active.cancel = Some(Box::new(move || {
+                        let _ = op_cancel.Cancel();
+                    }));
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if already_cancelled {
+            let _ = op.Cancel();
+        }
         let res = op.join();
         let _ = custom.RemovePairingRequested(token);
-        PAIR_REPLY.lock().take();
+        {
+            let mut guard = PAIR_STATE.lock();
+            if guard.as_ref().is_some_and(|a| a.pair_gen == pair_gen) {
+                *guard = None;
+            }
+        }
         Ok(res?.Status()?)
     })?;
 
@@ -537,6 +624,13 @@ mod tests {
         ]);
         assert_eq!(tied.len(), 1);
         assert!(tied[0].id.starts_with("BTHENUM\\"));
+
+        // Two distinct identically named controllers with different ContainerIds/MACs must BOTH remain visible.
+        let two_pads = tidy_entries(vec![
+            (BtDevice { id: r"BTHENUM\DEV_111111111111\8&1".into(), name: "Xbox Wireless Controller".into(), kind: "controller", connected: true, paired: true }, Some("cid:{1111}".into())),
+            (BtDevice { id: r"BTHENUM\DEV_222222222222\8&2".into(), name: "Xbox Wireless Controller".into(), kind: "controller", connected: false, paired: true }, Some("cid:{2222}".into())),
+        ]);
+        assert_eq!(two_pads.len(), 2);
     }
 
     #[test]

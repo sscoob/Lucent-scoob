@@ -671,8 +671,9 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
     publish(read_state(&enumerator, bound.as_ref()));
 
     let mut music: Option<Music> = None;
-    let mut silent = false;
+    let mut silent = true;
     let mut last_sent = [0u8; spectrum::BANDS];
+    let mut last_emit = Instant::now();
     loop {
         let (command, reply) = if let (Some(active), Some(device)) = (&mut music, &bound) {
             // Commands must neither starve frames nor wait behind a capture sleep.
@@ -680,10 +681,17 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
                 let bands = active.frame(device);
                 let zero = bands == [0; spectrum::BANDS];
                 crate::graphics::dxgi_capture::MUSIC.store(!zero, std::sync::atomic::Ordering::Relaxed);
-                let changed = if zero { !silent } else { bands != last_sent };
-                if changed && let Some(app) = APP.get() {
+                // Re-emit non-zero bands at least every 90 ms so sustained tones stay inside
+                // `ambient.ts`'s 180 ms freshness window instead of collapsing the wave mid-song.
+                let should_emit = if zero {
+                    !silent
+                } else {
+                    bands != last_sent || last_emit.elapsed() >= Duration::from_millis(90)
+                };
+                if should_emit && let Some(app) = APP.get() {
                     super::window_manager::emit_to_visible_docks(app, "media:spectrum", bands);
                     last_sent = bands;
+                    last_emit = Instant::now();
                 }
                 silent = zero;
             }
@@ -709,6 +717,13 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
         if rebind {
             crate::graphics::dxgi_capture::MUSIC.store(false, std::sync::atomic::Ordering::Relaxed);
             music = None; // Stop and release the old client before replacing the device.
+            if !silent {
+                if let Some(app) = APP.get() {
+                    super::window_manager::emit_to_visible_docks(app, "media:spectrum", [0u8; spectrum::BANDS]);
+                }
+                silent = true;
+                last_sent = [0u8; spectrum::BANDS];
+            }
         }
         if matches!(command, Command::Music) {
             let source = APP.get().and_then(super::media_smtc::wave_source);
@@ -725,6 +740,13 @@ fn run(rx: Receiver<(Command, Option<Reply>)>) {
                 _ => {
                     crate::graphics::dxgi_capture::MUSIC.store(false, std::sync::atomic::Ordering::Relaxed);
                     music = None;
+                    if !silent {
+                        if let Some(app) = APP.get() {
+                            super::window_manager::emit_to_visible_docks(app, "media:spectrum", [0u8; spectrum::BANDS]);
+                        }
+                        silent = true;
+                        last_sent = [0u8; spectrum::BANDS];
+                    }
                 }
             }
             continue;

@@ -119,4 +119,10 @@ assert.ok(Math.abs((-midMinuteDelay / 60) * 360 - 93) < 1e-12);
 assert.ok(Object.is(clockSweepDelaySeconds(new Date(2026, 0, 1, 12, 0, 0, 0)), 0));
 assert.equal(clockSweepDelaySeconds(new Date(2026, 0, 1, 12, 0, 59, 999)), -59.999);
 
+// Wizard motion-preview CSS must use longhand animation-duration/fill-mode (never `animation: 1.6s both`, which LightningCSS collapses to `animation:none`).
+const wizardCss = readFileSync(new URL("../src/styles/wizard.css", import.meta.url), "utf8");
+assert.match(wizardCss, /animation-duration:\s*1\.6s/);
+assert.match(wizardCss, /animation-fill-mode:\s*both/);
+assert.doesNotMatch(wizardCss, /animation:\s*1\.6s\s+both/);
+
 console.log("check-glass: ok");

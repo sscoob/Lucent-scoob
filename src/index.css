@@ -148,8 +148,8 @@ textarea {
   /* Specular top lip + faint bottom bounce over the theme shadow (CSS themes; live glass replaces it). */
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(255 255 255 / 0.06), var(--lb-shadow);
 }
-/* Widget capsules in the bar read as inset glass, like the shader's rim. */
-.lb-pill .lb-card {
+/* Widget capsules in the glass themes read as inset glass, like the shader's rim. */
+:is([data-theme="liquid-glass"], [data-theme="matte-glass"]) .lb-pill .lb-card {
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.1), inset 0 0 0 1px rgb(255 255 255 / 0.05);
 }
 
@@ -751,6 +751,10 @@ html[data-hidden="true"] *::after {
   --lb-text: #111113;
   --lb-muted: rgb(60 60 67 / 0.7);
   --lb-faint: rgb(60 60 67 / 0.4);
+  --lb-card: rgb(0 0 0 / 0.05);
+  --lb-card-hover: rgb(0 0 0 / 0.1);
+  --lb-card-border: rgb(0 0 0 / 0.12);
+  --lb-track: rgb(0 0 0 / 0.14);
   text-shadow: none;
 }
 .lb-pill[data-glass-ambient="shader"][data-ambient="on"]:not(.lb-clear) {
@@ -760,7 +764,7 @@ html[data-hidden="true"] *::after {
 .lb-pill[data-glass-ambient="shader"] .lb-ambient {
   display: none;
 }
-.lb-pill[data-glass="live"][data-glass-bright="true"] svg {
+.lb-pill[data-glass="live"][data-glass-mid="true"] svg {
   filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.65));
 }
 .lb-pill[data-glass="live"][data-glass-ink="dark"] svg {
@@ -921,20 +925,6 @@ html[data-hidden="true"] *::after {
 [data-theme="transparent"] .lb-pill .lb-ambient {
   opacity: 0;
 }
-/* « Contour » off, every theme: no border, inner lip or tile ring on the bar (the shader drops its rim too, rim 0).
-   After the transparent rules so equal selectors win. */
-.lb-pill[data-outline="off"],
-.lb-pill[data-outline="off"] .lb-winbtn {
-  border-color: transparent !important;
-}
-.lb-pill[data-outline="off"]:not([data-glass]) {
-  box-shadow: var(--lb-shadow-drop);
-}
-.lb-pill[data-outline="off"] .lb-winbtn,
-.lb-pill[data-outline="off"] .lb-card:not([data-alert]),
-.lb-pill[data-outline="off"] [data-instance]::before {
-  box-shadow: none;
-}
 [data-theme="transparent"] .lb-pill {
   text-shadow: 0 1px 2px rgb(0 0 0 / 0.55), 0 0 1px rgb(0 0 0 / 0.4);
 }
@@ -983,6 +973,22 @@ html[data-hidden="true"] *::after {
     radial-gradient(ellipse 70% 130% at 86% 50% in oklch, color-mix(in oklch, var(--lb-amb-2) 30%, transparent), transparent 75%),
     var(--lb-menu);
   box-shadow: inset 0 0 0 1px var(--lb-track), 0 0 22px -2px color-mix(in oklch, var(--lb-amb-1) 62%, transparent);
+}
+
+/* « Contour » off, every theme (including Clear Mode & Transparent): no border, inner lip or tile ring on the bar.
+   After both transparent and Clear Mode rules so equal/higher specificity selectors win cleanly. */
+.lb-pill[data-outline="off"],
+.lb-pill[data-outline="off"] .lb-winbtn {
+  border-color: transparent !important;
+}
+.lb-pill[data-outline="off"]:not([data-glass]) {
+  box-shadow: var(--lb-shadow-drop);
+}
+.lb-pill[data-outline="off"] .lb-winbtn,
+.lb-pill[data-outline="off"] .lb-card:not([data-alert]),
+.lb-pill[data-outline="off"] [data-instance]::before,
+.lb-pill.lb-clear[data-outline="off"] [data-instance]::before {
+  box-shadow: none;
 }
 
 /* ---------------------------------------------------------------- Hover label (lib/tooltips.ts, replaces native tooltips) */

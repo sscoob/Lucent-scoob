@@ -799,7 +799,7 @@ pub fn same_app(a: &str, b: &str) -> bool {
 }
 
 /// A pinned `app-1.0.8\Discord.exe` that an update removed -> the newest version's. Any other path comes back as is.
-fn current_exe(path: &str) -> String {
+pub fn current_exe(path: &str) -> String {
     let p = Path::new(path);
     if !path.to_ascii_lowercase().ends_with(".exe") || p.exists() {
         return path.to_string();
@@ -1300,7 +1300,17 @@ pub fn icon_data_url(key: &str) -> Option<String> {
         })
     } else {
         let disk = disk_icon_path(key);
-        if let Some(bytes) = disk.as_ref().and_then(|p| std::fs::read(p).ok()) {
+        let disk_png = disk.as_ref().and_then(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            // Guard against truncated/empty cache files left by interrupted writes.
+            if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                Some(bytes)
+            } else {
+                let _ = std::fs::remove_file(p);
+                None
+            }
+        });
+        if let Some(bytes) = disk_png {
             Some(bytes)
         } else {
             let path = key.to_string();
@@ -1330,7 +1340,16 @@ pub fn icon_data_url(key: &str) -> Option<String> {
             })
             .flatten();
             if let (Some(bytes), Some(file)) = (&png, disk) {
-                let _ = std::fs::write(file, bytes);
+                if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tmp = file.with_extension(format!("png.{}.{seq}.tmp", std::process::id()));
+                    if std::fs::write(&tmp, bytes).is_ok() {
+                        if std::fs::rename(&tmp, &file).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }
             }
             png
         }
@@ -1457,7 +1476,7 @@ fn with_flag(args: &str, flag: &str) -> String {
 /// and Start entries of desktop apps (run through their executable); Store apps and web apps cannot be elevated.
 /// `target` is validated by the caller.
 pub fn launch_elevated(target: &str) -> Result<(), String> {
-    let target = target.to_string();
+    let target = current_exe(target);
     on_launch_thread(move || {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1601,7 +1620,7 @@ pub fn launch_browser_profile(target: &str, profile: Option<String>) -> Result<(
 /// `files` must already be validated by the caller (`commands::open_files_with`). Never surfaces an
 /// existing window instead: single-instance apps get the paths through their own relaunch hand-off.
 pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
-    let target = target.to_string();
+    let target = current_exe(target);
     on_launch_thread(move || {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1612,14 +1631,67 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
             }
             return files.iter().try_for_each(|f| activate_packaged_for_file(aumid, f).map(drop).map_err(|e| format!("ActivateForFile failed ({e})")));
         }
-        let exe = if is_shortcut(&target) { resolve_shortcut(Path::new(&target)).ok_or("shortcut has no target")? } else { target.clone() };
-        shell_open(&exe, Some(&quote_args(&files)))
+        if is_shortcut(&target) {
+            // Preserve browser profile / app args embedded in `.lnk` shortcuts, and handle Store `.lnk` pins.
+            if let Some(info) = resolve_shortcut_launch(&target) {
+                let quoted = quote_args(&files);
+                let combined = if info.args.trim().is_empty() {
+                    quoted
+                } else {
+                    format!("{} {quoted}", info.args.trim())
+                };
+                if create_process_launch(&info.exe, Some(&combined), info.cwd.as_deref(), info.show, Some(&target)).is_ok() {
+                    return Ok(());
+                }
+                return shell_open(&info.exe, Some(&combined));
+            }
+            if let Some(exe) = resolve_shortcut(Path::new(&target)) {
+                return shell_open(&exe, Some(&quote_args(&files)));
+            }
+            if let Some(aumid) = pin_aumid_of(&target) {
+                if let Some(exe) = known_folder_exe(&aumid) {
+                    return shell_open(&exe, Some(&quote_args(&files)));
+                }
+                return files.iter().try_for_each(|f| activate_packaged_for_file(&aumid, f).map(drop).map_err(|e| format!("ActivateForFile failed ({e})")));
+            }
+            return Err("shortcut has no target".into());
+        }
+        shell_open(&target, Some(&quote_args(&files)))
     })
 }
 
-/// Paths are validated (existing, local) so they never contain `"`; quoting keeps spaces intact.
+/// Quote paths for Windows `CommandLineToArgvW`, doubling trailing backslashes so drive roots like `C:\`
+/// become `"C:\\"` instead of escaping the closing quote.
 fn quote_args(files: &[String]) -> String {
-    files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ")
+    files
+        .iter()
+        .map(|f| {
+            let mut out = String::with_capacity(f.len() + 2);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in f.chars() {
+                if ch == '\\' {
+                    backslashes += 1;
+                    out.push('\\');
+                } else if ch == '"' {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push_str("\\\"");
+                } else {
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn activate_packaged_for_file(aumid: &str, file: &str) -> windows::core::Result<u32> {
@@ -1656,12 +1728,15 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
     // thread is left to finish (or wait on a UAC prompt) on its own and cleans up after itself.
     match rx.recv_timeout(LAUNCH_TIMEOUT) {
         Ok(out) => out,
-        Err(RecvTimeoutError::Timeout) => Err("The app did not answer within 3 s (it may still open).".into()),
+        Err(RecvTimeoutError::Timeout) => Err("The app did not answer within 4 s (it may still open).".into()),
         Err(RecvTimeoutError::Disconnected) => Err("launch thread panicked".into()),
     }
 }
 
-const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Strictly shorter than `LAUNCH_TIMEOUT` so UAC prompts detach cleanly without firing a false timeout toast.
+const HELPER_DETACH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const RUNAS_DETACH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn launch_on_sta(target: &str) -> Result<(), String> {
     let target = current_exe(target);
@@ -1824,10 +1899,25 @@ struct ShortcutLaunch {
     show: i32,
 }
 
+fn expand_env_vars(raw: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let src = wide(raw);
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) };
+    if n == 0 || n as usize > buf.len() {
+        return raw.to_string();
+    }
+    from_wide(&buf)
+}
+
 /// Resolve a `.lnk` to a direct `.exe` launch if it is a plain un-elevated desktop app shortcut.
-/// Returns `None` for Store/IDList shortcuts, non-exe targets, or shortcuts marked Run as Administrator.
+/// Returns `None` for Store/IDList shortcuts, MSI advertised shortcuts, non-exe targets, or Run as Administrator shortcuts.
 fn resolve_shortcut_launch(path: &str) -> Option<ShortcutLaunch> {
     use windows::Win32::UI::Shell::IShellLinkDataList;
+    const SLDF_HAS_DARWINID: u32 = 0x0000_1000;
     const SLDF_RUNAS_USER: u32 = 0x0000_2000;
     let owned = path.to_string();
     with_com(move || unsafe {
@@ -1837,7 +1927,7 @@ fn resolve_shortcut_launch(path: &str) -> Option<ShortcutLaunch> {
         persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
         if let Ok(dl) = windows::core::Interface::cast::<IShellLinkDataList>(&link) {
             if let Ok(flags) = dl.GetFlags() {
-                if flags & SLDF_RUNAS_USER != 0 {
+                if flags & (SLDF_RUNAS_USER | SLDF_HAS_DARWINID) != 0 {
                     return None;
                 }
             }
@@ -1854,7 +1944,7 @@ fn resolve_shortcut_launch(path: &str) -> Option<ShortcutLaunch> {
         let args = from_wide(&args_buf);
         let mut dir_buf = vec![0u16; 1024];
         let _ = link.GetWorkingDirectory(&mut dir_buf);
-        let raw_dir = from_wide(&dir_buf);
+        let raw_dir = expand_env_vars(&from_wide(&dir_buf));
         let cwd = if !raw_dir.is_empty() && Path::new(&raw_dir).is_dir() {
             Some(raw_dir)
         } else {
@@ -1869,18 +1959,25 @@ fn resolve_shortcut_launch(path: &str) -> Option<ShortcutLaunch> {
 
 /// Launch a direct `.exe` via `CreateProcessW` (zero `windows.storage.dll` / Registry key overhead).
 /// Returns `Err(win32_error)` so `ERROR_ELEVATION_REQUIRED` (740) falls back to `--lucent-exec`.
-fn create_process_launch(exe: &str, args: Option<&str>, cwd: Option<&str>, show: i32) -> Result<(), u32> {
+fn create_process_launch(exe: &str, args: Option<&str>, cwd: Option<&str>, show: i32, link_title: Option<&str>) -> Result<(), u32> {
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::System::Threading::{
-        CREATE_DEFAULT_ERROR_MODE, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        CREATE_DEFAULT_ERROR_MODE, CreateProcessW, PROCESS_INFORMATION, STARTF_TITLEISLINKNAME, STARTF_USESHOWWINDOW,
+        STARTUPINFOW,
     };
     let wexe = wide(exe);
     let mut wcmd = wide(&build_command_line(exe, args));
     let wcwd = cwd.map(wide);
+    let mut wtitle = link_title.map(wide);
+    let mut dw_flags = STARTF_USESHOWWINDOW;
+    if wtitle.is_some() {
+        dw_flags |= STARTF_TITLEISLINKNAME;
+    }
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESHOWWINDOW,
+        dwFlags: dw_flags,
         wShowWindow: show as u16,
+        lpTitle: wtitle.as_mut().map(|t| windows::core::PWSTR(t.as_mut_ptr())).unwrap_or(windows::core::PWSTR::null()),
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
@@ -1911,7 +2008,9 @@ fn create_process_launch(exe: &str, args: Option<&str>, cwd: Option<&str>, show:
 }
 
 fn spawn_exec_helper(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CMD) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     let Ok(self_exe) = std::env::current_exe() else {
         return raw_shell_exec(verb, target, args, show);
     };
@@ -1920,9 +2019,13 @@ fn spawn_exec_helper(verb: &str, target: &str, args: Option<&str>, show: SHOW_WI
     if let Some(a) = args.filter(|a| !a.is_empty()) {
         cmd.arg("--args").arg(a);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("exec helper spawn failed ({e})"))?;
-    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    let wait_budget = if verb.eq_ignore_ascii_case("runas") { RUNAS_DETACH_TIMEOUT } else { HELPER_DETACH_TIMEOUT };
+    let deadline = Instant::now() + wait_budget;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1984,7 +2087,7 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
         let p = Path::new(target);
         if p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && p.is_file() {
             let cwd = working_dir(target);
-            if create_process_launch(target, args, cwd.as_deref(), show.0).is_ok() {
+            if create_process_launch(target, args, cwd.as_deref(), show.0, None).is_ok() {
                 return Ok(());
             }
         }
@@ -1997,7 +2100,7 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
                     ("", b) => Some(b.to_string()),
                     (a, b) => Some(format!("{a} {b}")),
                 };
-                if create_process_launch(&info.exe, combined.as_deref(), info.cwd.as_deref(), info.show).is_ok() {
+                if create_process_launch(&info.exe, combined.as_deref(), info.cwd.as_deref(), info.show, Some(target)).is_ok() {
                     return Ok(());
                 }
             }
@@ -2243,5 +2346,11 @@ mod aumid_tests {
         assert!(!is_desktop_exe_candidate(&root.join("missing.exe").to_string_lossy()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quote_args_escapes_trailing_backslashes_and_embedded_quotes() {
+        assert_eq!(super::quote_args(&[r"C:\".into()]), r#""C:\\""#);
+        assert_eq!(super::quote_args(&[r"C:\My Docs\".into(), r#"a"b"#.into()]), r#""C:\My Docs\\" "a\"b""#);
     }
 }

@@ -4,6 +4,7 @@
 import { Check, ChevronRight, type LucideIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { pushEscapeHandler } from "./ui";
 import { useCapture } from "../lib/hitRegions";
 import { isRtl } from "../lib/rtl";
 import { noteAction, safeId } from "../lib/reportErrors";
@@ -48,6 +49,16 @@ function MenuList(props: { items: MenuItem[]; onClose: () => void; onBack?: () =
     setSubStyle({ left, top, width });
     setOpenSub(item.id);
   };
+
+  useEffect(() => {
+    if (!onBack) return;
+    return pushEscapeHandler((e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onBack();
+      return true;
+    });
+  }, [onBack]);
 
   useEffect(() => {
     const first = items.find((i) => !i.disabled);
@@ -188,25 +199,24 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; on
       if (target.closest('[role="menu"]')) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+    const offEsc = pushEscapeHandler((e) => {
       e.preventDefault();
       e.stopPropagation();
       onClose();
-    };
+      return true;
+    });
     const onBlur = () => onClose();
     // Defer so the opening right-click doesn't immediately close the menu.
     const t = window.setTimeout(() => {
       document.addEventListener("pointerdown", onDown, true);
       document.addEventListener("contextmenu", onDown as unknown as EventListener, true);
     }, 0);
-    document.addEventListener("keydown", onKey);
     window.addEventListener("blur", onBlur);
     return () => {
       window.clearTimeout(t);
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("contextmenu", onDown as unknown as EventListener, true);
-      document.removeEventListener("keydown", onKey);
+      offEsc();
       window.removeEventListener("blur", onBlur);
     };
   }, [onClose]);

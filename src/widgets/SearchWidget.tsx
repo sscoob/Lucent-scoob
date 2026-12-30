@@ -105,6 +105,7 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   /** Key of the row waiting for its confirming second Enter. */
   const [armed, setArmed] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   const isPalette = !!palette;
   const compact = span === "1x1" || isPalette;
   /** 1x1: the flyout (with the input) is open. */
@@ -112,6 +113,17 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   const settings = useSettings();
   // The Lucent menu takes the Windows key when both are on.
   const winKey = settings?.winKeySearch === true && settings.winKeyMenu !== true;
+
+  useEffect(() => () => {
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (compact && expanded) {
+      const id = requestAnimationFrame(() => input.current?.focus());
+      return () => cancelAnimationFrame(id);
+    }
+  }, [compact, expanded]);
 
   useEffect(() => (preview || isPalette || isExtraDock || !winKey ? undefined : acquireWinKey()), [preview, isPalette, winKey]);
   // Lone Windows key: toggle search open / closed cleanly.
@@ -254,6 +266,10 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
   useEffect(() => setArmed(null), [q, selected]);
 
   const dismiss = () => {
+    if (copyTimer.current) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
     seq.current++;
     setOpen(false);
     setQuery("");
@@ -281,7 +297,8 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
         .writeText(item.value)
         .then(() => {
           setCopied(true);
-          window.setTimeout(dismiss, 700);
+          if (copyTimer.current) window.clearTimeout(copyTimer.current);
+          copyTimer.current = window.setTimeout(dismiss, 700);
         })
         .catch((e) => setError(errorMessage(e)));
       return;
@@ -342,12 +359,17 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
       disabled={preview}
       autoFocus={compact}
       onChange={(e) => {
+        if (copyTimer.current) {
+          window.clearTimeout(copyTimer.current);
+          copyTimer.current = null;
+          setCopied(false);
+        }
         const nextTrim = e.target.value.trim();
         if (q !== nextTrim) {
           seq.current++;
-          // Keep existing hits visible until the debounced query resolves so fast typing + Enter
-          // launches the matched app instead of falling through to a Bing web search.
-          if (!nextTrim) {
+          // Keep existing hits visible only while refining the same prefix so fast typing + Enter
+          // launches the matched app; clear immediately when replacing the query with a different word.
+          if (!nextTrim || (q && !nextTrim.toLowerCase().startsWith(q.toLowerCase()))) {
             setHits([]);
             setPaths([]);
             setHung(null);
@@ -399,7 +421,16 @@ export function SearchWidget({ span, preview, palette }: WidgetProps & { palette
         anchor={palette?.anchor ?? card}
         open={!preview && (compact ? expanded : open && !!q)}
         dismissOnAnchorClick={isPalette}
-        onClose={() => {
+        onClose={(reason) => {
+          if (reason === "escape") {
+            dismiss();
+            void ipc.restoreLastForeground().catch(() => undefined);
+            return;
+          }
+          if (copyTimer.current) {
+            window.clearTimeout(copyTimer.current);
+            copyTimer.current = null;
+          }
           setOpen(false);
           setExpanded(false);
           palette?.onClose();

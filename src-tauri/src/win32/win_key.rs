@@ -139,10 +139,19 @@ static APP: OnceCell<AppHandle> = OnceCell::new();
 /// Dock process: lone Win presses handed to the dock page (`winkey:press` carries the number), and the last it answered.
 static PRESSES: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicU64 = AtomicU64::new(0);
-/// A dock page that has not answered a press after this long is gone (renderer crashed or hung).
-const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Consecutive missed Win presses before handing Start back to Windows (avoids disabling on slow LOW-memory wakes).
+static MISSED_PRESSES: AtomicU32 = AtomicU32::new(0);
+/// A dock page that has not answered a press after this long is slow or hung.
+const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
 const VK_CONTROL: u16 = 0x11;
 const VK_ESCAPE: u16 = 0x1B;
+
+/// Helper: desktop switched (Win+L lock screen, UAC Secure Desktop, Ctrl+Alt+Del).
+/// Key-up events on the Secure Desktop never reach the user-session LL hook: reset held state cleanly.
+unsafe extern "system" fn desktop_switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    WIN_DOWN.store(0, Ordering::SeqCst);
+    WIN_CHORD.store(false, Ordering::SeqCst);
+}
 
 /// Start (`Some(dock)`) or stop (`None`) the helper process. Idempotent; the helper is killed by the thread
 /// that started it, and exits on its own when Lucent does.
@@ -208,8 +217,8 @@ pub fn run_helper(args: &[String]) {
     use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_USER,
+        DispatchMessageW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_USER,
     };
     let num = |i: usize| args.get(i).and_then(|a| a.parse::<i64>().ok());
     let (Some(target), Some(dock), Some(pid)) = (num(0), num(1), num(2)) else { return };
@@ -229,6 +238,7 @@ pub fn run_helper(args: &[String]) {
         DOCK_PID.store(pid as u32, Ordering::SeqCst);
         // Out of context: posted to this thread's queue, Lucent's own windows included.
         let events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let desktop_events = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, None, Some(desktop_switched), 0, 0, WINEVENT_OUTOFCONTEXT);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let Ok(mut hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance.into()), 0) else { return };
         // This thread must stay free to answer the hook at once: Windows skips (and then drops) a busy one.
@@ -246,6 +256,7 @@ pub fn run_helper(args: &[String]) {
         }
         let _ = UnhookWindowsHookEx(hook);
         let _ = UnhookWinEvent(events);
+        let _ = UnhookWinEvent(desktop_events);
     }
 }
 
@@ -255,7 +266,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
-        let state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
+        let mut state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
+        // If Windows saw the Win down (`chord == true`) and reports it is no longer held (missed KEYUP on Win+L/UAC),
+        // reset state so the next lone Win tap opens Lucent instead of leaking to Windows Start.
+        if state.down != 0 && state.chord {
+            let still_down = (unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(state.down as i32) } as u16 & 0x8000) != 0;
+            if !still_down {
+                state = WinKey::default();
+            }
+        }
         // Only a fresh Win press asks whether the hook may take over (the checks open a process handle).
         let fresh = info.flags.0 & LLKHF_INJECTED.0 == 0 && is_win && pressed && state.down == 0;
         let take_over = fresh && can_take_over();
@@ -287,13 +306,71 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-/// Not over a fullscreen app (the dock is hidden there, `SW_HIDE`: Start as usual), and only when our replayed
-/// Win press can reach the foreground window (UIPI drops input into an elevated one).
+/// Not over a fullscreen app on any monitor (the dock is hidden on its own screen, and a fullscreen game
+/// on another monitor must keep focus), and only when our replayed Win press can reach the foreground window.
 fn can_take_over() -> bool {
     let dock = HWND(DOCK.load(Ordering::SeqCst) as *mut core::ffi::c_void);
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(dock) }.as_bool()
         && !native_start_open()
+        && !foreground_fullscreen_any_monitor()
         && foreground_accepts_input()
+}
+
+/// True when the current foreground window is a non-shell, non-Lucent borderless/exclusive fullscreen window
+/// covering its own monitor (so pressing Win while gaming on Monitor 2 does not steal focus to Monitor 1).
+fn foreground_fullscreen_any_monitor() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, WS_CAPTION,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let dock_pid = DOCK_PID.load(Ordering::SeqCst);
+        if dock_pid != 0 && fg_pid == dock_pid {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(fg, &mut cls) as usize;
+        let class = String::from_utf16_lossy(&cls[..len]);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as _, size_of::<RECT>() as u32).is_err()
+            && GetWindowRect(fg, &mut r).is_err()
+        {
+            return false;
+        }
+        let covers = r.left <= mi.rcMonitor.left
+            && r.top <= mi.rcMonitor.top
+            && r.right >= mi.rcMonitor.right
+            && r.bottom >= mi.rcMonitor.bottom;
+        if !covers {
+            return false;
+        }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        // Captionless window covering its full monitor = borderless/exclusive fullscreen game/video.
+        (style & WS_CAPTION.0) != WS_CAPTION.0
+    }
 }
 
 /// Windows' own Start (opened by a Win press over a fullscreen app, which also brings the dock back) is in front:
@@ -413,11 +490,16 @@ fn open_search() {
     let _ = app.emit_to("dock", "winkey:press", press);
     std::thread::sleep(ANSWER_WAIT);
     if ANSWERED.load(Ordering::SeqCst) < press {
-        // Nothing on screen takes the key (with the taskbar hidden, the PC had no Start at all): Windows gets it back
-        // until the dock asks for it again, and Start opens for this press (Ctrl+Esc, injected, so no hook holds it).
-        super::exit_log("the dock did not answer the Windows key: Start handed back to Windows");
-        set_enabled(app, None);
+        let misses = MISSED_PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
+        // Open native Start for this press right away (Ctrl+Esc, injected). Only disable the helper
+        // after two consecutive unanswered presses so a slow LOW-memory WebView2 wake recovers cleanly.
         send(&[(VK_CONTROL, 0, false, false), (VK_ESCAPE, 0, false, false), (VK_ESCAPE, 0, true, false), (VK_CONTROL, 0, true, false)]);
+        if misses >= 2 {
+            super::exit_log("the dock did not answer the Windows key twice in a row: Start handed back to Windows");
+            set_enabled(app, None);
+        }
+    } else {
+        MISSED_PRESSES.store(0, Ordering::SeqCst);
     }
 }
 
@@ -430,6 +512,7 @@ pub fn diagnostics() -> serde_json::Value {
 
 pub fn answered(press: u64) {
     ANSWERED.fetch_max(press, Ordering::SeqCst);
+    MISSED_PRESSES.store(0, Ordering::SeqCst);
 }
 
 #[cfg(test)]

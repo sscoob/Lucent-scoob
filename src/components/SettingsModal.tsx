@@ -1831,11 +1831,12 @@ function useNavBadges(s: Settings | null): Partial<Record<Tab, string>> {
   const live = (id: ProviderId) => ["ok", "simulated"].includes(providers[id]?.status ?? "");
   const accounts = AI_PROVIDERS.filter(live).length;
   const events = (providers.calendar?.data as { events?: unknown[] } | null | undefined)?.events?.length ?? 0;
-  const rules = Object.values(s.automations).filter((r) => (r as { enabled?: boolean }).enabled).length;
+  const automations = s.automations ?? {};
+  const rules = Object.values(automations).filter((r) => (r as { enabled?: boolean } | null | undefined)?.enabled).length;
   return {
     accounts: accounts ? String(accounts) : undefined,
     calendar: events ? String(events) : undefined,
-    automations: `${rules}/${Object.keys(s.automations).length}`,
+    automations: `${rules}/${Object.keys(automations).length}`,
   };
 }
 
@@ -1859,7 +1860,11 @@ export function SettingsModal() {
   const ambient = useAmbientColors(settings?.musicAmbiance ?? false);
   // Dark clear glass over the live desktop behind the window (tokens: `.lgs` in index.css). White text
   // everywhere: PanelBackdrop smokes the glass more over bright desktops (`--g-dim` / `--g-veil`).
-  const [backdrop, setBackdrop] = useState<BackdropState>("pending");
+  const useBackdrop = THEMES[settings?.theme ?? "liquid-glass"]?.usesGlassShader !== false;
+  const [backdrop, setBackdrop] = useState<BackdropState>(useBackdrop ? "pending" : "none");
+  useEffect(() => {
+    setBackdrop(useBackdrop ? "pending" : "none");
+  }, [useBackdrop]);
   const badges = useNavBadges(settings);
 
   useEffect(() => {
@@ -1956,8 +1961,8 @@ export function SettingsModal() {
 
   return (
     <div className="flex h-full w-full">
-      <div className="lgs relative flex h-full w-full overflow-hidden rounded-[20px]" style={rootStyle} data-ambient={ambient.length > 0 ? "on" : "off"} data-backdrop={backdrop}>
-        {THEMES[settings?.theme ?? "liquid-glass"]?.usesGlassShader !== false && <PanelBackdrop onState={setBackdrop} />}
+      <div className="lgs relative flex h-full w-full overflow-hidden rounded-[20px]" style={rootStyle} data-ambient={ambient.length > 0 ? "on" : "off"} data-backdrop={useBackdrop ? backdrop : "none"}>
+        {useBackdrop && <PanelBackdrop onState={setBackdrop} />}
         {/* Smoke over the whole window (stronger over bright desktops), music colours from the top edge. */}
         <div
           aria-hidden

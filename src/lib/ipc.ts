@@ -95,7 +95,7 @@ export const ipc = {
   /** Show a Lucent toast; the backend creates the toast window on demand. */
   pushToast: (spec: ToastSpec) => invoke<void>("push_toast", { spec }),
   toastTakePending: () => invoke<ToastSpec[]>("toast_take_pending"),
-  toastIdle: () => invoke<void>("toast_idle"),
+  toastIdle: (lastSeq?: number) => invoke<void>("toast_idle", { lastSeq: lastSeq ?? null }),
   /** This window shows live telemetry (a hardware tile, Quick Toggles, the Windows menu) or no longer does. */
   setTelemetryDemand: (wanted: boolean, caps?: number) => invoke<void>("set_telemetry_demand", { wanted, caps: caps ?? null }),
   getGlassStatus: () => invoke<string>("get_glass_status"),
@@ -300,8 +300,8 @@ export interface AppEvents {
   "miniplayer:dropped": { x: number; y: number; width: number; height: number };
   /** The dock took the floating player back (it was dropped on the bar). */
   "miniplayer:attach": null;
-  /** The music tile was pulled out of the bar: detach it into the floating player. */
-  "miniplayer:detach": null;
+  /** The music tile was pulled out of the bar: detach it into the floating player (payload = originating dock label). */
+  "miniplayer:detach": string | null;
   /** The floating player's page is up (the dock drops its own picture of it). */
   "miniplayer:ready": null;
   /** The pulled-out player was released: go to the stored spot. */

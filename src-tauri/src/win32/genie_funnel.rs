@@ -263,12 +263,14 @@ pub fn capture(hwnd: HWND, vis: Rf) -> Option<Arc<Snap>> {
     let dib = Dib::new(ww, wh)?;
     let full = unsafe { std::slice::from_raw_parts(dib.bits, (ww * wh) as usize) };
     let printed = unsafe { PrintWindow(hwnd, dib.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
+    unsafe { let _ = windows::Win32::Graphics::Gdi::GdiFlush(); }
     let blank = |buf: &[u32]| buf.iter().step_by(97).all(|p| p & 0x00FF_FFFF == 0);
     if !printed || blank(full) {
         unsafe {
             let screen = GetDC(None);
             let ok = BitBlt(dib.dc, 0, 0, ww, wh, Some(screen), wr.left, wr.top, SRCCOPY | CAPTUREBLT).is_ok();
             ReleaseDC(None, screen);
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
             if !ok {
                 return None;
             }

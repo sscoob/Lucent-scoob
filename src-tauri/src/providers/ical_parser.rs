@@ -203,7 +203,7 @@ fn first_link(text: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RRule {
     freq: String,
     interval: i64,
@@ -211,6 +211,23 @@ struct RRule {
     until: Option<DateTime<Utc>>,
     by_day: Vec<(i32, Weekday)>,
     by_month_day: Vec<i32>,
+    by_month: Vec<u32>,
+    wkst: Weekday,
+}
+
+impl Default for RRule {
+    fn default() -> Self {
+        Self {
+            freq: String::new(),
+            interval: 1,
+            count: None,
+            until: None,
+            by_day: Vec::new(),
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            wkst: Weekday::Mon,
+        }
+    }
 }
 
 fn weekday(code: &str) -> Option<Weekday> {
@@ -263,6 +280,18 @@ fn parse_rrule(raw: &str, start: &EventTime) -> Option<RRule> {
                 }
             }
             "BYMONTHDAY" => rule.by_month_day = v.split(',').filter_map(|d| d.parse().ok()).collect(),
+            "BYMONTH" => {
+                rule.by_month = v
+                    .split(',')
+                    .filter_map(|m| m.trim().parse::<u32>().ok())
+                    .filter(|m| (1..=12).contains(m))
+                    .collect();
+            }
+            "WKST" => {
+                if let Some(w) = weekday(v.trim()) {
+                    rule.wkst = w;
+                }
+            }
             _ => {}
         }
     }
@@ -356,10 +385,12 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
         "WEEKLY" => {
             let days: Vec<Weekday> =
                 if rule.by_day.is_empty() { vec![date0.weekday()] } else { rule.by_day.iter().map(|(_, d)| *d).collect() };
-            let mut offsets: Vec<i64> = days.iter().map(|d| d.num_days_from_monday() as i64).collect();
+            let wkst_idx = rule.wkst.num_days_from_monday() as i64;
+            let day_offset = |d: Weekday| (d.num_days_from_monday() as i64 - wkst_idx).rem_euclid(7);
+            let mut offsets: Vec<i64> = days.iter().map(|d| day_offset(*d)).collect();
             offsets.sort_unstable();
             offsets.dedup();
-            let Some(week0_offset) = Duration::try_days(date0.weekday().num_days_from_monday() as i64) else {
+            let Some(week0_offset) = Duration::try_days(day_offset(date0.weekday())) else {
                 return out;
             };
             let Some(week0) = date0.checked_sub_signed(week0_offset) else {
@@ -435,15 +466,57 @@ fn expand(start: &EventTime, rule: &RRule, window_end: DateTime<Utc>) -> Vec<Eve
             }
         }
         "YEARLY" => {
-            for i in 0..MAX_ITER.min(500) {
+            let mut months: Vec<u32> = if rule.by_month.is_empty() { vec![date0.month()] } else { rule.by_month.clone() };
+            months.sort_unstable();
+            months.dedup();
+            'years: for i in 0..MAX_ITER.min(500) {
                 let Some(year_offset) = (i as i64).checked_mul(rule.interval).and_then(|v| i32::try_from(v).ok()) else {
                     break;
                 };
                 let Some(year) = date0.year().checked_add(year_offset) else {
                     break;
                 };
-                let Some(date) = NaiveDate::from_ymd_opt(year, date0.month(), date0.day()) else { continue };
-                if !push(date, &mut out) {
+                let mut dates: Vec<NaiveDate> = Vec::new();
+                for &mo in &months {
+                    if !rule.by_month_day.is_empty() {
+                        let dim = days_in_month(year, mo) as i32;
+                        for &d in &rule.by_month_day {
+                            let day = if d < 0 { dim.saturating_add(d).saturating_add(1) } else { d };
+                            if day >= 1 && day <= dim {
+                                if let Some(date) = NaiveDate::from_ymd_opt(year, mo, day as u32) {
+                                    dates.push(date);
+                                }
+                            }
+                        }
+                    } else if !rule.by_day.is_empty() {
+                        for &(ord, wd) in &rule.by_day {
+                            if ord != 0 {
+                                if let Some(date) = nth_weekday(year, mo, ord, wd) {
+                                    dates.push(date);
+                                }
+                            } else {
+                                for n in 1..=5 {
+                                    if let Some(date) = nth_weekday(year, mo, n, wd) {
+                                        dates.push(date);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(date) = NaiveDate::from_ymd_opt(year, mo, date0.day()) {
+                        dates.push(date);
+                    }
+                }
+                dates.sort_unstable();
+                dates.dedup();
+                for date in dates {
+                    if !push(date, &mut out) {
+                        break 'years;
+                    }
+                }
+                if NaiveDate::from_ymd_opt(year, 1, 1)
+                    .map(|d| d.and_time(time))
+                    .is_some_and(|d| start.with_naive(d).to_utc() > window_end)
+                {
                     break;
                 }
             }
@@ -591,12 +664,12 @@ pub fn parse_ics(text: &str, days_ahead: i64) -> Result<Vec<CalendarEvent>, Stri
     Ok(out)
 }
 
-/// Fetch every configured feed (newline / comma separated; webcal:// accepted) and merge.
+/// Fetch every configured feed (newline / whitespace separated; webcal:// accepted) and merge.
 pub async fn fetch_all(client: &reqwest::Client, urls: &str) -> Result<Vec<CalendarEvent>, String> {
     let mut events = Vec::new();
     let mut errors = Vec::new();
     let mut seen: HashMap<String, ()> = HashMap::new();
-    for raw in urls.split(['\n', ',']).map(str::trim).filter(|s| !s.is_empty()) {
+    for raw in urls.lines().flat_map(|line| line.split_whitespace()) {
         let url = if let Some(rest) = raw.strip_prefix("webcal://") { format!("https://{rest}") } else { raw.to_string() };
         if !url.starts_with("https://") {
             errors.push("only https:// (or webcal://) feeds are allowed".to_string());
@@ -692,5 +765,38 @@ mod tests {
         );
         let events = parse_ics(&ics_dt_overflow, 14).unwrap();
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn yearly_bymonth_byday_and_weekly_wkst_expand_accurately() {
+        // 4th Thursday of November (Thanksgiving): 2025-11-27 -> 2026-11-26.
+        let start = EventTime {
+            naive: NaiveDate::from_ymd_opt(2025, 11, 27).unwrap().and_hms_opt(12, 0, 0).unwrap(),
+            zone: Zone::Utc,
+            all_day: false,
+        };
+        let rule = parse_rrule("FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;COUNT=2", &start).unwrap();
+        let occ = expand(&start, &rule, Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+        assert_eq!(occ.len(), 2);
+        assert_eq!(occ[0].naive.date(), NaiveDate::from_ymd_opt(2025, 11, 27).unwrap());
+        assert_eq!(occ[1].naive.date(), NaiveDate::from_ymd_opt(2026, 11, 26).unwrap());
+
+        // WKST=SU: starting Sunday 2026-01-04 with INTERVAL=2;BYDAY=SU,TU must hit Tue Jan 6 in the SAME week.
+        let sun = EventTime {
+            naive: NaiveDate::from_ymd_opt(2026, 1, 4).unwrap().and_hms_opt(9, 0, 0).unwrap(),
+            zone: Zone::Utc,
+            all_day: false,
+        };
+        let wrule = parse_rrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,TU;WKST=SU;COUNT=3", &sun).unwrap();
+        let wocc = expand(&sun, &wrule, Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap());
+        let dates: Vec<NaiveDate> = wocc.iter().map(|o| o.naive.date()).collect();
+        assert_eq!(
+            dates,
+            vec![
+                NaiveDate::from_ymd_opt(2026, 1, 4).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 1, 18).unwrap(),
+            ]
+        );
     }
 }

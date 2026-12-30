@@ -734,6 +734,8 @@ export interface ToastSpec {
   secondaryLabel?: string;
   secondaryAction?: ToastAction;
   durationMs?: number;
+  /** Backend monotonic sequence number used by `toast_idle` to avoid destroying a freshly queued toast. */
+  _seq?: number;
 }
 
 export interface UpcomingEvent {

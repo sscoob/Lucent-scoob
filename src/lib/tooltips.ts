@@ -49,8 +49,8 @@ export function installTooltips(): () => void {
     tip.hidden = true;
   };
   const shouldSkip = (el: HTMLElement): boolean => {
-    // Dock icons already show their name in the magnifier's label.
-    if (el.closest("[data-mag]")) return true;
+    // Horizontal dock icons already show their name in the magnifier's label; vertical docks rely on tooltips.
+    if (el.closest("[data-mag]") && !el.closest('.lb-pill[data-orient="vertical"]')) return true;
     // Active popover trigger: never float a tooltip over an open menu/flyout.
     if (el.getAttribute("aria-expanded") === "true") return true;
     // Don't show dock-bar tooltips behind an open popover or hover window preview card.

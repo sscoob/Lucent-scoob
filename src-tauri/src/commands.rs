@@ -58,7 +58,7 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 /// Replace the settings document and apply every side effect of what changed.
 #[tauri::command]
 pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
-    settings.cap_custom_css();
+    settings.sanitize();
     let previous = state.settings.read().clone();
     if previous.launch_at_login != settings.launch_at_login {
         crate::win32::set_launch_at_login(settings.launch_at_login)?;
@@ -86,6 +86,7 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, mut settings:
     }
     if previous.theme != settings.theme {
         crate::app_icon::apply(&app);
+        window_manager::sync_settings_panel(&app);
     }
     if previous.language != settings.language {
         crate::refresh_tray_language(&app, &settings.language);
@@ -235,10 +236,10 @@ pub fn set_telemetry_demand(window: WebviewWindow, wanted: bool, caps: Option<u3
     telemetry::set_demand(window.label(), wanted, caps);
 }
 
-/// The last toast faded: the toast window and its renderer go away.
+/// The last toast faded: the toast window and its renderer go away (unless a newer toast arrived).
 #[tauri::command]
-pub async fn toast_idle(app: AppHandle) {
-    window_manager::toast_idle(&app);
+pub async fn toast_idle(app: AppHandle, last_seq: Option<u64>) {
+    window_manager::toast_idle(&app, last_seq);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -453,8 +454,8 @@ pub async fn launch_app(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn open_files_with(path: String, files: Vec<String>) -> Result<(), String> {
     blocking(move || {
-        check_target(&path)?;
-        if path.to_ascii_lowercase().ends_with(".url") {
+        let resolved = check_target(&path)?;
+        if resolved.to_ascii_lowercase().ends_with(".url") {
             return Err("internet shortcuts cannot open files".into());
         }
         if files.is_empty() || files.len() > 64 {
@@ -463,7 +464,7 @@ pub async fn open_files_with(path: String, files: Vec<String>) -> Result<(), Str
         if let Some(bad) = files.iter().find(|f| !app_search::is_local_path(f) || f.contains('"') || !std::path::Path::new(f).exists()) {
             return Err(format!("{bad} is not an existing local path"));
         }
-        apps_enum::open_files_with(&path, files)
+        apps_enum::open_files_with(&resolved, files)
     })
     .await
 }
@@ -473,38 +474,43 @@ pub async fn open_files_with(path: String, files: Vec<String>) -> Result<(), Str
 #[tauri::command]
 pub async fn launch_new_window(path: String) -> Result<(), String> {
     blocking(move || {
-        check_target(&path)?;
-        if path.to_ascii_lowercase().ends_with(".url") {
-            return apps_enum::launch(&path);
+        let resolved = check_target(&path)?;
+        if resolved.to_ascii_lowercase().ends_with(".url") {
+            return apps_enum::launch(&resolved);
         }
-        apps_enum::launch_new_window(&path)
+        apps_enum::launch_new_window(&resolved)
     })
     .await
 }
 
 fn launch_checked(path: &str) -> Result<(), String> {
-    check_target(path)?;
-    apps_enum::launch(path)
+    let resolved = check_target(path)?;
+    apps_enum::launch(&resolved)
 }
 
-fn check_target(path: &str) -> Result<(), String> {
+fn check_target(path: &str) -> Result<String, String> {
     // Packaged (MSIX / Store) apps: only AUMIDs the launcher index found in the AppsFolder, or a web app Start lists
     // (the index keeps its Start shortcut, which has the same name).
     if let Some(aumid) = path.strip_prefix(app_search::APPS_FOLDER_PREFIX) {
         if aumid.is_empty() || !(app_search::is_indexed(path) || apps_enum::web_app_in_start(aumid)) {
             return Err("this app is not in the app index".into());
         }
-        return Ok(());
+        return Ok(path.to_string());
     }
-    let lower = path.to_ascii_lowercase();
-    if !(lower.ends_with(".lnk") || lower.ends_with(".exe") || lower.ends_with(".url")) || !std::path::Path::new(path).exists() {
-        return Err("only existing .lnk / .url / .exe targets can be launched".into());
+    // Resolve updated Squirrel/versioned `.exe` pins (`app-1.0.x\Discord.exe` -> newest version) before checking disk.
+    let resolved = apps_enum::current_exe(path);
+    let lower = resolved.to_ascii_lowercase();
+    if !(lower.ends_with(".lnk") || lower.ends_with(".exe") || lower.ends_with(".url"))
+        || !app_search::is_local_path(&resolved)
+        || !std::path::Path::new(&resolved).is_file()
+    {
+        return Err("only existing local .lnk / .url / .exe targets can be launched".into());
     }
     // Internet shortcuts can point anywhere: only the ones the launcher index found on disk.
-    if lower.ends_with(".url") && !app_search::is_indexed(path) {
+    if lower.ends_with(".url") && !app_search::is_indexed(&resolved) {
         return Err("this internet shortcut is not in the app index".into());
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Quick folders, https links and a small allow-list of Windows URI schemes.
@@ -837,8 +843,8 @@ pub fn account_status(app: AppHandle, provider: String) -> Result<AccountStatus,
 
 /// « Se connecter avec … »: open the official CLI login and watch for its credentials.
 #[tauri::command]
-pub fn account_login(app: AppHandle, provider: String) -> Result<(), String> {
-    accounts::start_login(&app, &provider)
+pub async fn account_login(app: AppHandle, provider: String) -> Result<(), String> {
+    blocking(move || accounts::start_login(&app, &provider)).await
 }
 
 #[tauri::command]
@@ -1027,7 +1033,12 @@ pub fn save_layout(app: AppHandle, window: WebviewWindow, state: State<'_, AppSt
     }
     let json = serde_json::to_string(&layout).map_err(|e| e.to_string())?;
     state.db.kv_set("layout", &json).map_err(|e| e.to_string())?;
-    window_manager::emit_to_docks(&app, "layout:changed", serde_json::json!({ "source": window.label(), "layout": layout }));
+    let payload = serde_json::json!({ "source": window.label(), "layout": layout });
+    window_manager::emit_to_docks(&app, "layout:changed", payload.clone());
+    if app.get_webview_window("picker").is_some() {
+        let _ = app.emit_to("picker", "layout:changed", payload);
+    }
+    api_poller::refresh_missing(&app);
     Ok(())
 }
 
@@ -1418,11 +1429,11 @@ pub async fn end_app_task(hwnds: Vec<i64>) -> Result<(), String> {
 #[tauri::command]
 pub async fn launch_app_admin(path: String) -> Result<(), String> {
     blocking(move || {
-        check_target(&path)?;
-        if path.to_ascii_lowercase().ends_with(".url") {
+        let resolved = check_target(&path)?;
+        if resolved.to_ascii_lowercase().ends_with(".url") {
             return Err("internet shortcuts cannot run as administrator".into());
         }
-        apps_enum::launch_elevated(&path)
+        apps_enum::launch_elevated(&resolved)
     })
     .await
 }
@@ -1433,11 +1444,11 @@ pub async fn launch_app_admin(path: String) -> Result<(), String> {
 pub async fn uninstall_app(path: String, name: String) -> Result<String, String> {
     use crate::win32::uninstall::{Outcome, uninstall};
     blocking(move || {
-        check_target(&path)?;
-        if path.to_ascii_lowercase().ends_with(".url") {
+        let resolved = check_target(&path)?;
+        if resolved.to_ascii_lowercase().ends_with(".url") {
             return Err("internet shortcuts have no uninstaller".into());
         }
-        uninstall(&path, &name).map(|o| match o {
+        uninstall(&resolved, &name).map(|o| match o {
             Outcome::Started => "started",
             Outcome::Removed => "removed",
             Outcome::Settings => "settings",
@@ -1451,8 +1462,8 @@ pub async fn uninstall_app(path: String, name: String) -> Result<String, String>
 #[tauri::command]
 pub async fn browser_profiles(path: String) -> Result<Vec<apps_enum::BrowserProfile>, String> {
     blocking(move || {
-        check_target(&path)?;
-        Ok(apps_enum::browser_profiles(&path))
+        let resolved = check_target(&path)?;
+        Ok(apps_enum::browser_profiles(&resolved))
     })
     .await
 }
@@ -1461,8 +1472,8 @@ pub async fn browser_profiles(path: String) -> Result<Vec<apps_enum::BrowserProf
 #[tauri::command]
 pub async fn launch_browser_profile(path: String, profile: Option<String>) -> Result<(), String> {
     blocking(move || {
-        check_target(&path)?;
-        apps_enum::launch_browser_profile(&path, profile)
+        let resolved = check_target(&path)?;
+        apps_enum::launch_browser_profile(&resolved, profile)
     })
     .await
 }
